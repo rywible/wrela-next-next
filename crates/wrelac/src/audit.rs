@@ -1,10 +1,11 @@
-//! Pure-Rust WebAssembly binary opcode auditor.
+//! Pure-Rust WebAssembly binary opcode & section auditor.
 //!
-//! Decodes raw WebAssembly binaries (sections, imports, exports, code bodies,
-//! and `0xFD` SIMD128 prefix opcodes) and verifies the strict integer-only
-//! contract:
-//!   - 0 IEEE-754 floating-point instructions (scalar or SIMD)
+//! Decodes raw WebAssembly binaries (type, import, global, export, start, element,
+//! code, and data sections; core, `0xFC`, and `0xFD` SIMD128 opcodes) fail-closed and
+//! verifies the strict deterministic integer-only contract:
+//!   - 0 IEEE-754 floating-point instructions, types (`f32`/`f64`), or constant initializers
 //!   - 0 hardware division/remainder instructions
+//!   - 0 non-deterministic relaxed-SIMD instructions (FP or integer)
 //!   - 0 external imports
 
 use std::collections::BTreeMap;
@@ -19,13 +20,17 @@ pub struct AuditReport {
     pub exports: Vec<String>,
     pub forbidden_fp: usize,
     pub forbidden_div: usize,
+    pub forbidden_nondet: usize,
     pub forbidden_ops: BTreeMap<String, usize>,
     pub op_counts: BTreeMap<String, usize>,
 }
 
 impl AuditReport {
     pub fn is_compliant(&self) -> bool {
-        self.forbidden_fp == 0 && self.forbidden_div == 0 && self.imports.is_empty()
+        self.forbidden_fp == 0
+            && self.forbidden_div == 0
+            && self.forbidden_nondet == 0
+            && self.imports.is_empty()
     }
 }
 
@@ -49,51 +54,82 @@ impl<'a> Reader<'a> {
     }
 
     fn skip(&mut self, n: usize) -> Result<(), String> {
-        if self.p + n > self.d.len() {
+        let end = self
+            .p
+            .checked_add(n)
+            .ok_or_else(|| "integer overflow skipping WASM bytes".to_string())?;
+        if end > self.d.len() {
             return Err("unexpected EOF while skipping bytes".into());
         }
-        self.p += n;
+        self.p = end;
         Ok(())
     }
 
+    /// Fail-closed unsigned LEB128 u32 decoder (zero shift-overflow panics!).
     fn u32(&mut self) -> Result<u32, String> {
         let mut res: u32 = 0;
         let mut shift: u32 = 0;
-        loop {
+        for byte_idx in 0..5 {
             let b = self.u8()?;
+            if byte_idx == 4 {
+                if (b & 0x80) != 0 || (b & 0xF0) != 0 {
+                    return Err("malformed LEB128 u32 (overflow)".into());
+                }
+            }
             res |= ((b & 0x7F) as u32) << shift;
             if (b & 0x80) == 0 {
                 return Ok(res);
             }
             shift += 7;
-            if shift > 35 {
-                return Err("malformed LEB128 u32".into());
-            }
         }
+        Err("malformed LEB128 u32 (too many bytes)".into())
     }
 
-    fn skip_sleb(&mut self) -> Result<(), String> {
-        let mut shift = 0u32;
-        loop {
+    /// Fail-closed signed LEB128 decoder (max 10 bytes for s64).
+    fn skip_sleb(&mut self, max_bytes: usize) -> Result<(), String> {
+        for _ in 0..max_bytes {
             let b = self.u8()?;
             if (b & 0x80) == 0 {
                 return Ok(());
             }
-            shift += 7;
-            if shift > 70 {
-                return Err("malformed signed LEB128".into());
-            }
         }
+        Err("malformed signed LEB128 (too many bytes)".into())
     }
 
     fn str_bytes(&mut self) -> Result<String, String> {
         let n = self.u32()? as usize;
-        if self.p + n > self.d.len() {
+        let end = self
+            .p
+            .checked_add(n)
+            .ok_or_else(|| "WASM string length overflow".to_string())?;
+        if end > self.d.len() {
             return Err("unexpected EOF reading WASM string".into());
         }
-        let s = String::from_utf8_lossy(&self.d[self.p..self.p + n]).to_string();
-        self.p += n;
+        let s = String::from_utf8_lossy(&self.d[self.p..end]).to_string();
+        self.p = end;
         Ok(s)
+    }
+}
+
+fn check_valtype(
+    vt: u8,
+    ctx: &str,
+    forbidden_fp: &mut usize,
+    forbidden_ops: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    match vt {
+        0x7F | 0x7E | 0x7B | 0x70 | 0x6F => Ok(()), // i32, i64, v128, funcref, externref
+        0x7D => {
+            *forbidden_fp += 1;
+            *forbidden_ops.entry(format!("{ctx}.f32")).or_insert(0) += 1;
+            Ok(())
+        }
+        0x7C => {
+            *forbidden_fp += 1;
+            *forbidden_ops.entry(format!("{ctx}.f64")).or_insert(0) += 1;
+            Ok(())
+        }
+        _ => Err(format!("unknown WASM valtype 0x{vt:02X} in {ctx}")),
     }
 }
 
@@ -112,6 +148,13 @@ fn is_simd_fp(sub: u32) -> bool {
             | 257..=264
             | 269..=272
     )
+}
+
+/// All WASM relaxed-SIMD instructions (`0xFD 0x100..=0x114`) are hardware-dependent
+/// (implementation-defined on NaNs, rounding, lane-select masks, saturating dots) and
+/// must be rejected for strict cross-CPU determinism.
+fn is_relaxed_simd(sub: u32) -> bool {
+    sub >= 256
 }
 
 fn is_simd_memarg(sub: u32) -> bool {
@@ -168,6 +211,15 @@ fn simd_name(sub: u32) -> String {
         206 => "i64x2.add".into(),
         220 => "i64x2.extmul_low_i32x4_s".into(),
         221 => "i64x2.extmul_high_i32x4_s".into(),
+        256 => "i8x16.relaxed_swizzle".into(),
+        265 => "i8x16.relaxed_laneselect".into(),
+        266 => "i16x8.relaxed_laneselect".into(),
+        267 => "i32x4.relaxed_laneselect".into(),
+        268 => "i64x2.relaxed_laneselect".into(),
+        273 => "i16x8.relaxed_q15mulr_s".into(),
+        274 => "i16x8.relaxed_dot_i8x16_i7x16_s".into(),
+        275 => "i32x4.relaxed_dot_i8x16_i7x16_add_s".into(),
+        _ if sub >= 256 => format!("relaxed_simd_{sub}"),
         _ => format!("simd_{sub}"),
     }
 }
@@ -196,6 +248,8 @@ fn core_op_info(op: u8) -> (&'static str, &'static str, &'static str) {
         0x22 => ("local.tee", "u32", "var"),
         0x23 => ("global.get", "u32", "var"),
         0x24 => ("global.set", "u32", "var"),
+        0x25 => ("table.get", "u32", "var"),
+        0x26 => ("table.set", "u32", "var"),
         0x28 => ("i32.load", "memarg", "mem"),
         0x29 => ("i64.load", "memarg", "mem"),
         0x2A => ("f32.load", "memarg", "FORBIDDEN_FP"),
@@ -292,9 +346,166 @@ fn core_op_info(op: u8) -> (&'static str, &'static str, &'static str) {
         0xC2 => ("i64.extend8_s", "none", "int"),
         0xC3 => ("i64.extend16_s", "none", "int"),
         0xC4 => ("i64.extend32_s", "none", "int"),
+        0xD0 => ("ref.null", "u8", "ctrl"),
+        0xD1 => ("ref.is_null", "none", "ctrl"),
+        0xD2 => ("ref.func", "u32", "ctrl"),
         0x8B..=0xBF => ("fp.op", "none", "FORBIDDEN_FP"),
         _ => ("unknown", "unknown", "unknown"),
     }
+}
+
+/// Scans a WASM instruction stream (either a function body up to `end_pos` or a constant
+/// initializer expression terminated by `0x0B` at nesting depth 0).
+fn scan_expr_stream(
+    r: &mut Reader<'_>,
+    limit_pos: usize,
+    stop_at_end_op: bool,
+    op_counts: &mut BTreeMap<String, usize>,
+    forbidden_ops: &mut BTreeMap<String, usize>,
+    forbidden_fp: &mut usize,
+    forbidden_div: &mut usize,
+    forbidden_nondet: &mut usize,
+) -> Result<(), String> {
+    let mut depth: usize = 0;
+    while r.p < limit_pos {
+        let op = r.u8()?;
+        if op == 0xFD {
+            let sub = r.u32()?;
+            let nm = simd_name(sub);
+            *op_counts.entry(nm.clone()).or_insert(0) += 1;
+            if is_simd_fp(sub) {
+                *forbidden_fp += 1;
+                *forbidden_ops.entry(nm.clone()).or_insert(0) += 1;
+            } else if is_relaxed_simd(sub) {
+                *forbidden_nondet += 1;
+                *forbidden_ops.entry(nm).or_insert(0) += 1;
+            }
+            if is_simd_memarg(sub) {
+                r.u32()?;
+                r.u32()?;
+            } else if is_simd_memarg_lane(sub) {
+                r.u32()?;
+                r.u32()?;
+                r.u8()?;
+            } else if sub == 12 || sub == 13 {
+                r.skip(16)?;
+            } else if is_simd_lane(sub) {
+                r.u8()?;
+            }
+        } else if op == 0xFC {
+            let sub = r.u32()?;
+            let nm = format!("fc_{sub}");
+            *op_counts.entry(nm.clone()).or_insert(0) += 1;
+            match sub {
+                0..=7 => {
+                    *forbidden_fp += 1;
+                    *forbidden_ops.entry(nm).or_insert(0) += 1;
+                }
+                8 => {
+                    // memory.init: data_idx (u32), mem_idx (u8)
+                    r.u32()?;
+                    r.u8()?;
+                }
+                9 => {
+                    // data.drop: data_idx (u32)
+                    r.u32()?;
+                }
+                10 => {
+                    // memory.copy: dst_mem (u8), src_mem (u8)
+                    r.u8()?;
+                    r.u8()?;
+                }
+                11 => {
+                    // memory.fill: mem_idx (u8)
+                    r.u8()?;
+                }
+                12 | 14 => {
+                    // table.init (elem_idx, table_idx) | table.copy (dst_table, src_table)
+                    r.u32()?;
+                    r.u32()?;
+                }
+                13 | 15 | 16 | 17 => {
+                    // elem.drop | table.grow | table.size | table.fill
+                    r.u32()?;
+                }
+                _ => {
+                    return Err(format!("unknown 0xFC WASM sub-opcode {sub}"));
+                }
+            }
+        } else {
+            let (nm, imm, cat) = core_op_info(op);
+            if imm == "unknown" {
+                return Err(format!("unknown WASM opcode 0x{op:02X}"));
+            }
+            *op_counts.entry(nm.to_string()).or_insert(0) += 1;
+            if cat == "FORBIDDEN_FP" {
+                *forbidden_fp += 1;
+                *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
+            } else if cat == "FORBIDDEN_DIV" {
+                *forbidden_div += 1;
+                *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
+            }
+            match op {
+                0x02 | 0x03 | 0x04 => depth += 1,
+                0x0B => {
+                    if stop_at_end_op && depth == 0 {
+                        return Ok(());
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+            match imm {
+                "none" => {}
+                "u8" => {
+                    r.u8()?;
+                }
+                "blocktype" => {
+                    let bt = r.u8()?;
+                    if bt != 0x40 {
+                        if matches!(bt, 0x7F | 0x7E | 0x7D | 0x7C | 0x7B | 0x70 | 0x6F) {
+                            check_valtype(bt, "blocktype", forbidden_fp, forbidden_ops)?;
+                        } else if (bt & 0x80) != 0 {
+                            r.skip_sleb(5)?;
+                        }
+                    }
+                }
+                "u32" => {
+                    r.u32()?;
+                }
+                "u32_u32" | "memarg" => {
+                    r.u32()?;
+                    r.u32()?;
+                }
+                "s32" => {
+                    r.skip_sleb(5)?;
+                }
+                "s64" => {
+                    r.skip_sleb(10)?;
+                }
+                "f32" => r.skip(4)?,
+                "f64" => r.skip(8)?,
+                "br_table" => {
+                    let n = r.u32()?;
+                    for _ in 0..=n {
+                        r.u32()?;
+                    }
+                }
+                "vec_valtype" => {
+                    let n = r.u32()?;
+                    for _ in 0..n {
+                        let vt = r.u8()?;
+                        check_valtype(vt, "select_t", forbidden_fp, forbidden_ops)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if stop_at_end_op {
+        return Err("unterminated WASM constant expression (missing 0x0B end)".into());
+    }
+    Ok(())
 }
 
 pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
@@ -310,158 +521,245 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
     let mut forbidden_ops: BTreeMap<String, usize> = BTreeMap::new();
     let mut forbidden_fp = 0usize;
     let mut forbidden_div = 0usize;
+    let mut forbidden_nondet = 0usize;
     let mut n_funcs = 0usize;
 
     while r.p < data.len() {
         let sec_id = r.u8()?;
         let sec_len = r.u32()? as usize;
-        let sec_end = r.p + sec_len;
+        let sec_end = r
+            .p
+            .checked_add(sec_len)
+            .ok_or_else(|| "WASM section length overflow".to_string())?;
         if sec_end > data.len() {
             return Err("section extends past EOF".into());
         }
 
-        if sec_id == 2 {
-            // Import section
-            let cnt = r.u32()?;
-            for _ in 0..cnt {
-                let module = r.str_bytes()?;
-                let field = r.str_bytes()?;
-                imports.push(format!("{module}.{field}"));
-                let kind = r.u8()?;
-                match kind {
-                    0 => {
-                        r.u32()?;
+        match sec_id {
+            1 => {
+                // Type section: verify ALL parameter & result value types (reject f32/f64!)
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let form = r.u8()?;
+                    if form != 0x60 {
+                        return Err(format!("unsupported type form 0x{form:02X} in type section"));
                     }
-                    1 => {
-                        r.u8()?;
-                        let lim = r.u8()?;
-                        r.u32()?;
-                        if lim != 0 {
-                            r.u32()?;
-                        }
+                    let np = r.u32()?;
+                    for _ in 0..np {
+                        let vt = r.u8()?;
+                        check_valtype(vt, "param", &mut forbidden_fp, &mut forbidden_ops)?;
                     }
-                    2 => {
-                        let lim = r.u8()?;
-                        r.u32()?;
-                        if lim != 0 {
-                            r.u32()?;
-                        }
-                    }
-                    3 => {
-                        r.u8()?;
-                        r.u8()?;
-                    }
-                    _ => {}
-                }
-            }
-        } else if sec_id == 7 {
-            // Export section
-            let cnt = r.u32()?;
-            for _ in 0..cnt {
-                let name = r.str_bytes()?;
-                let _kind = r.u8()?;
-                let _idx = r.u32()?;
-                exports.push(name);
-            }
-        } else if sec_id == 10 {
-            // Code section
-            let cnt = r.u32()? as usize;
-            n_funcs = cnt;
-            for _ in 0..cnt {
-                let body_len = r.u32()? as usize;
-                let body_end = r.p + body_len;
-                let local_decls = r.u32()?;
-                for _ in 0..local_decls {
-                    r.u32()?;
-                    r.u8()?;
-                }
-                while r.p < body_end {
-                    let op = r.u8()?;
-                    if op == 0xFD {
-                        let sub = r.u32()?;
-                        let nm = simd_name(sub);
-                        *op_counts.entry(nm.clone()).or_insert(0) += 1;
-                        if is_simd_fp(sub) {
-                            forbidden_fp += 1;
-                            *forbidden_ops.entry(nm).or_insert(0) += 1;
-                        }
-                        if is_simd_memarg(sub) {
-                            r.u32()?;
-                            r.u32()?;
-                        } else if is_simd_memarg_lane(sub) {
-                            r.u32()?;
-                            r.u32()?;
-                            r.u8()?;
-                        } else if sub == 12 || sub == 13 {
-                            r.skip(16)?;
-                        } else if is_simd_lane(sub) {
-                            r.u8()?;
-                        }
-                    } else if op == 0xFC {
-                        let sub = r.u32()?;
-                        let nm = format!("fc_{sub}");
-                        *op_counts.entry(nm.clone()).or_insert(0) += 1;
-                        if sub <= 7 {
-                            forbidden_fp += 1;
-                            *forbidden_ops.entry(nm).or_insert(0) += 1;
-                        } else if sub == 8 {
-                            r.u32()?;
-                            r.u8()?;
-                        } else if sub == 9 || sub == 11 {
-                            r.u32()?;
-                        } else if sub == 10 {
-                            r.u8()?;
-                            r.u8()?;
-                        }
-                    } else {
-                        let (nm, imm, cat) = core_op_info(op);
-                        if imm == "unknown" {
-                            return Err(format!("unknown WASM opcode 0x{op:02X}"));
-                        }
-                        *op_counts.entry(nm.to_string()).or_insert(0) += 1;
-                        if cat == "FORBIDDEN_FP" {
-                            forbidden_fp += 1;
-                            *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
-                        } else if cat == "FORBIDDEN_DIV" {
-                            forbidden_div += 1;
-                            *forbidden_ops.entry(nm.to_string()).or_insert(0) += 1;
-                        }
-                        match imm {
-                            "none" => {}
-                            "blocktype" => {
-                                let bt = r.u8()?;
-                                if bt != 0x40 && (bt & 0x80) != 0 {
-                                    r.skip_sleb()?;
-                                }
-                            }
-                            "u32" => {
-                                r.u32()?;
-                            }
-                            "u32_u32" | "memarg" => {
-                                r.u32()?;
-                                r.u32()?;
-                            }
-                            "s32" | "s64" => {
-                                r.skip_sleb()?;
-                            }
-                            "f32" => r.skip(4)?,
-                            "f64" => r.skip(8)?,
-                            "br_table" => {
-                                let n = r.u32()?;
-                                for _ in 0..=n {
-                                    r.u32()?;
-                                }
-                            }
-                            "vec_valtype" => {
-                                let n = r.u32()?;
-                                r.skip(n as usize)?;
-                            }
-                            _ => {}
-                        }
+                    let nr = r.u32()?;
+                    for _ in 0..nr {
+                        let vt = r.u8()?;
+                        check_valtype(vt, "result", &mut forbidden_fp, &mut forbidden_ops)?;
                     }
                 }
-                r.p = body_end;
             }
+            2 => {
+                // Import section
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let module = r.str_bytes()?;
+                    let field = r.str_bytes()?;
+                    imports.push(format!("{module}.{field}"));
+                    let kind = r.u8()?;
+                    match kind {
+                        0 => {
+                            r.u32()?;
+                        }
+                        1 => {
+                            r.u8()?;
+                            let lim = r.u8()?;
+                            r.u32()?;
+                            if lim != 0 {
+                                r.u32()?;
+                            }
+                        }
+                        2 => {
+                            let lim = r.u8()?;
+                            r.u32()?;
+                            if lim != 0 {
+                                r.u32()?;
+                            }
+                        }
+                        3 => {
+                            let vt = r.u8()?;
+                            check_valtype(vt, "import_global", &mut forbidden_fp, &mut forbidden_ops)?;
+                            r.u8()?;
+                        }
+                        _ => return Err(format!("unknown import kind {kind}")),
+                    }
+                }
+            }
+            6 => {
+                // Global section: inspect valtype AND constant init expression (reject f32.const/f64.const!)
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let vt = r.u8()?;
+                    check_valtype(vt, "global", &mut forbidden_fp, &mut forbidden_ops)?;
+                    let _mutability = r.u8()?;
+                    scan_expr_stream(
+                        &mut r,
+                        sec_end,
+                        true,
+                        &mut op_counts,
+                        &mut forbidden_ops,
+                        &mut forbidden_fp,
+                        &mut forbidden_div,
+                        &mut forbidden_nondet,
+                    )?;
+                }
+            }
+            7 => {
+                // Export section
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let name = r.str_bytes()?;
+                    let _kind = r.u8()?;
+                    let _idx = r.u32()?;
+                    exports.push(name);
+                }
+            }
+            8 => {
+                // Start section: validate start function index
+                let _start_fn = r.u32()?;
+            }
+            9 => {
+                // Element section: parse flags & scan any offset/init expressions!
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let flags = r.u32()?;
+                    match flags {
+                        0 => {
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let n = r.u32()?;
+                            for _ in 0..n { r.u32()?; }
+                        }
+                        1 | 3 => {
+                            let _ek = r.u8()?;
+                            let n = r.u32()?;
+                            for _ in 0..n { r.u32()?; }
+                        }
+                        2 => {
+                            let _tbl = r.u32()?;
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let _ek = r.u8()?;
+                            let n = r.u32()?;
+                            for _ in 0..n { r.u32()?; }
+                        }
+                        4 => {
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let n = r.u32()?;
+                            for _ in 0..n {
+                                scan_expr_stream(
+                                    &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                )?;
+                            }
+                        }
+                        5 | 7 => {
+                            let _rt = r.u8()?;
+                            let n = r.u32()?;
+                            for _ in 0..n {
+                                scan_expr_stream(
+                                    &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                )?;
+                            }
+                        }
+                        6 => {
+                            let _tbl = r.u32()?;
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let _rt = r.u8()?;
+                            let n = r.u32()?;
+                            for _ in 0..n {
+                                scan_expr_stream(
+                                    &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                    &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                                )?;
+                            }
+                        }
+                        _ => return Err(format!("unknown element segment flags {flags}")),
+                    }
+                }
+            }
+            10 => {
+                // Code section: inspect all local value types and full instruction bodies
+                let cnt = r.u32()? as usize;
+                n_funcs = cnt;
+                for _ in 0..cnt {
+                    let body_len = r.u32()? as usize;
+                    let body_end = r
+                        .p
+                        .checked_add(body_len)
+                        .ok_or_else(|| "code body length overflow".to_string())?;
+                    if body_end > sec_end {
+                        return Err("code body extends past section end".into());
+                    }
+                    let local_decls = r.u32()?;
+                    for _ in 0..local_decls {
+                        let _n_locals = r.u32()?;
+                        let vt = r.u8()?;
+                        check_valtype(vt, "local", &mut forbidden_fp, &mut forbidden_ops)?;
+                    }
+                    scan_expr_stream(
+                        &mut r,
+                        body_end,
+                        false,
+                        &mut op_counts,
+                        &mut forbidden_ops,
+                        &mut forbidden_fp,
+                        &mut forbidden_div,
+                        &mut forbidden_nondet,
+                    )?;
+                    r.p = body_end;
+                }
+            }
+            11 => {
+                // Data section: scan active segment offset expressions!
+                let cnt = r.u32()?;
+                for _ in 0..cnt {
+                    let flags = r.u32()?;
+                    match flags {
+                        0 => {
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let len = r.u32()? as usize;
+                            r.skip(len)?;
+                        }
+                        1 => {
+                            let len = r.u32()? as usize;
+                            r.skip(len)?;
+                        }
+                        2 => {
+                            let _mem = r.u32()?;
+                            scan_expr_stream(
+                                &mut r, sec_end, true, &mut op_counts, &mut forbidden_ops,
+                                &mut forbidden_fp, &mut forbidden_div, &mut forbidden_nondet,
+                            )?;
+                            let len = r.u32()? as usize;
+                            r.skip(len)?;
+                        }
+                        _ => return Err(format!("unknown data segment flags {flags}")),
+                    }
+                }
+            }
+            _ => {}
         }
         r.p = sec_end;
     }
@@ -478,6 +776,7 @@ pub fn audit_wasm(data: &[u8]) -> Result<AuditReport, String> {
         exports,
         forbidden_fp,
         forbidden_div,
+        forbidden_nondet,
         forbidden_ops,
         op_counts,
     })

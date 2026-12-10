@@ -6,6 +6,25 @@ use wrelac::egraph::Profile;
 use wrelac::{CompileOptions, OptLevel};
 
 fn repo_path(rel: &str) -> PathBuf {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    for start in candidates {
+        for anc in start.ancestors() {
+            if anc.join("Cargo.toml").is_file() && anc.join("examples").is_dir() {
+                let p = anc.join(rel);
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 

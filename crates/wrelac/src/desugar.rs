@@ -321,6 +321,52 @@ struct DesugarCtx {
     tmp_id: usize,
 }
 
+#[derive(Debug, Clone)]
+struct SliceAliasKey {
+    root: String,
+    /// Exact byte half-open interval `[start, end)` within `root`, or `None` if dynamic/unknown.
+    range: Option<(u64, u64)>,
+    label: String,
+}
+
+impl SliceAliasKey {
+    fn may_alias(&self, other: &Self) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        match (self.range, other.range) {
+            (Some((a0, a1)), Some((b0, b1))) => a0 < b1 && b0 < a1,
+            _ => true,
+        }
+    }
+}
+
+fn check_slice_aliasing(
+    callee_name: &str,
+    mut_keys: &[SliceAliasKey],
+    imm_keys: &[SliceAliasKey],
+) -> Result<(), String> {
+    for i in 0..mut_keys.len() {
+        for j in (i + 1)..mut_keys.len() {
+            if mut_keys[i].may_alias(&mut_keys[j]) {
+                return Err(format!(
+                    "SLICE ALIASING VIOLATION in '{callee_name}': '{}' and '{}' may overlap as '&mut [...]'",
+                    mut_keys[i].label, mut_keys[j].label
+                ));
+            }
+        }
+        for ik in imm_keys {
+            if mut_keys[i].may_alias(ik) {
+                return Err(format!(
+                    "SLICE ALIASING VIOLATION in '{callee_name}': '{}' and '{}' may overlap as '&[...]' and '&mut [...]'",
+                    ik.label, mut_keys[i].label
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl DesugarCtx {
     fn fresh(&mut self, prefix: &str) -> String {
         self.tmp_id += 1;
@@ -432,13 +478,32 @@ impl DesugarCtx {
         let mut addr = Expr::Var(slice_var.to_string());
         if let Some(ie) = idx {
             let di = self.desugar_expr(ie, env, lin, out_stmts)?;
-            if let Expr::Int(c) = di {
+            let checked_idx = if self.bounds_checked {
+                let len_var = format!("{slice_var}__len");
+                if env.contains_key(&len_var) {
+                    let iv = self.bind_i32_tmp(di, "sbidx", env, out_stmts);
+                    out_stmts.push(Stmt::If {
+                        cond: Expr::Call("ge_u".into(), vec![iv.clone(), Expr::Var(len_var)]),
+                        then_blk: Block {
+                            stmts: vec![Stmt::ExprStmt(Expr::Call("trap".into(), vec![]))],
+                            tail: None,
+                        },
+                        else_blk: None,
+                    });
+                    iv
+                } else {
+                    di
+                }
+            } else {
+                di
+            };
+            if let Expr::Int(c) = checked_idx {
                 if c != 0 {
                     let off = (c as i64).wrapping_mul(elem_size as i64);
                     addr = Expr::Bin(BinOp::Add, Box::new(addr), Box::new(Expr::Int(off)));
                 }
             } else {
-                let scaled = scale_by_stride(di, elem_size);
+                let scaled = scale_by_stride(checked_idx, elem_size);
                 addr = Expr::Bin(BinOp::Add, Box::new(addr), Box::new(scaled));
             }
         }
@@ -473,7 +538,7 @@ impl DesugarCtx {
     }
 
     /// Lower a slice argument (`&BUF`, `&mut BUF`, `&BUF[r]`, `&s[off]`, or slice var `s`)
-    /// to an `i32` byte address and an optional aliasing key.
+    /// to `(byte_addr, elem_len, alias_key)`.
     fn desugar_slice_arg(
         &mut self,
         aexpr: &Expr,
@@ -483,7 +548,7 @@ impl DesugarCtx {
         env: &mut HashMap<String, Type>,
         lin: &mut LinState,
         out_stmts: &mut Vec<Stmt>,
-    ) -> Result<(Expr, Option<String>), String> {
+    ) -> Result<(Expr, Expr, Option<SliceAliasKey>), String> {
         // Direct slice variable forwarding: `foo(s)`
         if let Expr::Var(nm) = aexpr {
             if let Some(ty) = env.get(nm).cloned() {
@@ -500,7 +565,13 @@ impl DesugarCtx {
                                 want_elem, et
                             ));
                         }
-                        return Ok((Expr::Var(nm.clone()), Some(nm.clone())));
+                        let len_e = Expr::Var(format!("{nm}__len"));
+                        let key = SliceAliasKey {
+                            root: format!("slice:{nm}"),
+                            range: None,
+                            label: nm.clone(),
+                        };
+                        return Ok((Expr::Var(nm.clone()), len_e, Some(key)));
                     }
                     Type::SliceMut(et) => {
                         if *et != *want_elem {
@@ -509,7 +580,13 @@ impl DesugarCtx {
                                 want_elem, et
                             ));
                         }
-                        return Ok((Expr::Var(nm.clone()), Some(nm.clone())));
+                        let len_e = Expr::Var(format!("{nm}__len"));
+                        let key = SliceAliasKey {
+                            root: format!("slice:{nm}"),
+                            range: None,
+                            label: nm.clone(),
+                        };
+                        return Ok((Expr::Var(nm.clone()), len_e, Some(key)));
                     }
                     _ => {}
                 }
@@ -553,20 +630,82 @@ impl DesugarCtx {
                 ));
             }
             let bl_c = bl.clone();
-            let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
-            let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
-            // Build an aliasing key: distinguish constant leading indices like BUF[0] vs BUF[1]
-            let alias_key = if let Some(first) = idx_owned.first() {
-                if let Ok(cv) = eval_const(first, &self.consts) {
-                    format!("buf:{}[{cv}]", bl_c.name)
+            let mut idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
+            if idx_owned.len() > bl_c.dims.len() {
+                return Err(format!(
+                    "buffer '{}' has {} dimensions, indexed with {}",
+                    bl_c.name,
+                    bl_c.dims.len(),
+                    idx_owned.len()
+                ));
+            }
+            // Compute exact byte range for sound non-aliasing analysis
+            let mut all_const = true;
+            let mut const_vals = Vec::with_capacity(idx_owned.len());
+            for (di, ie) in idx_owned.iter().enumerate() {
+                if let Ok(cv) = eval_const(ie, &self.consts) {
+                    if cv >= 0 && (cv as u64) < (bl_c.dims[di] as u64) {
+                        const_vals.push(cv as u64);
+                    } else {
+                        all_const = false;
+                        break;
+                    }
                 } else {
-                    format!("buf:{}", bl_c.name)
+                    all_const = false;
+                    break;
                 }
+            }
+            let (range, label) = if idx_owned.is_empty() {
+                (Some((0u64, bl_c.total_bytes as u64)), format!("buf:{}", bl_c.name))
+            } else if all_const {
+                let mut start = 0u64;
+                let mut lbl = format!("buf:{}", bl_c.name);
+                for (di, &cv) in const_vals.iter().enumerate() {
+                    start += cv * (bl_c.strides[di] as u64);
+                    lbl.push_str(&format!("[{cv}]"));
+                }
+                let byte_len = if const_vals.len() < bl_c.dims.len() {
+                    bl_c.strides[const_vals.len() - 1] as u64
+                } else {
+                    let last_dim = bl_c.dims[bl_c.dims.len() - 1] as u64;
+                    let last_c = *const_vals.last().unwrap();
+                    (last_dim - last_c) * (bl_c.elem_size as u64)
+                };
+                (Some((start, start + byte_len)), lbl)
             } else {
-                format!("buf:{}", bl_c.name)
+                (None, format!("buf:{}[...]", bl_c.name))
             };
+            let alias_key = SliceAliasKey {
+                root: format!("buf:{}", bl_c.name),
+                range,
+                label,
+            };
+
+            // Compute slice element length for `--checked` mode without duplicating index side effects
+            let len_expr = if idx_owned.is_empty() {
+                Expr::Int((bl_c.total_bytes / bl_c.elem_size) as i64)
+            } else if idx_owned.len() < bl_c.dims.len() {
+                let sub_elems: u64 = bl_c.dims[idx_owned.len()..]
+                    .iter()
+                    .fold(1u64, |acc, &d| acc * (d as u64));
+                Expr::Int(sub_elems as i64)
+            } else {
+                let last_dim = bl_c.dims[bl_c.dims.len() - 1] as i64;
+                if let Some(&c_last) = const_vals.last().filter(|_| all_const) {
+                    Expr::Int(last_dim - (c_last as i64))
+                } else if self.bounds_checked {
+                    let last_e = idx_owned.pop().unwrap();
+                    let d_last = self.desugar_expr(&last_e, env, lin, out_stmts)?;
+                    let lv = self.bind_i32_tmp(d_last, "slen_i", env, out_stmts);
+                    idx_owned.push(lv.clone());
+                    Expr::Bin(BinOp::Sub, Box::new(Expr::Int(last_dim)), Box::new(lv))
+                } else {
+                    Expr::Int(last_dim)
+                }
+            };
+            let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
             let (addr, _) = self.build_buffer_addr(&bl_c, &idx_refs, None, env, lin, out_stmts)?;
-            return Ok((addr, Some(alias_key)));
+            return Ok((addr, len_expr, Some(alias_key)));
         }
 
         // Case 2: Existing slice or sub-slice `&s`, `&s[off]`, `&mut s[off]`
@@ -587,10 +726,37 @@ impl DesugarCtx {
                     et, want_elem
                 ));
             }
-            let idx_owned = idx_opt.cloned();
-            let (addr, _) =
-                self.build_slice_addr(&sv, &et, idx_owned.as_ref(), None, env, lin, out_stmts)?;
-            return Ok((addr, Some(sv)));
+            let len_var = format!("{sv}__len");
+            let (addr, len_expr) = if let Some(off_e) = idx_opt {
+                let d_off = self.desugar_expr(off_e, env, lin, out_stmts)?;
+                let ov = if self.bounds_checked {
+                    self.bind_i32_tmp(d_off, "soff", env, out_stmts)
+                } else {
+                    d_off
+                };
+                let (addr, _) =
+                    self.build_slice_addr(&sv, &et, Some(&ov), None, env, lin, out_stmts)?;
+                let len_e = if self.bounds_checked && env.contains_key(&len_var) {
+                    Expr::Bin(BinOp::Sub, Box::new(Expr::Var(len_var)), Box::new(ov))
+                } else {
+                    Expr::Int(0)
+                };
+                (addr, len_e)
+            } else {
+                let (addr, _) = self.build_slice_addr(&sv, &et, None, None, env, lin, out_stmts)?;
+                let len_e = if self.bounds_checked && env.contains_key(&len_var) {
+                    Expr::Var(len_var)
+                } else {
+                    Expr::Int(0)
+                };
+                (addr, len_e)
+            };
+            let key = SliceAliasKey {
+                root: format!("slice:{sv}"),
+                range: None,
+                label: sv,
+            };
+            return Ok((addr, len_expr, Some(key)));
         }
 
         Err(format!(
@@ -1349,8 +1515,8 @@ impl DesugarCtx {
         let mut sub_lin = LinState::default();
         let mut rename: HashMap<String, String> = HashMap::new();
         let mut owned_param_vars: Vec<String> = Vec::new();
-        let mut slice_mut_keys: HashSet<String> = HashSet::new();
-        let mut slice_imm_keys: HashSet<String> = HashSet::new();
+        let mut slice_mut_keys: Vec<SliceAliasKey> = Vec::new();
+        let mut slice_imm_keys: Vec<SliceAliasKey> = Vec::new();
 
         for ((pname, pty), aexpr) in fdef.params.iter().zip(args.iter()) {
             match pty {
@@ -1400,7 +1566,7 @@ impl DesugarCtx {
                 }
                 Type::Slice(et) | Type::SliceMut(et) => {
                     let want_mut = matches!(pty, Type::SliceMut(_));
-                    let (addr, alias_key) = self.desugar_slice_arg(
+                    let (addr, len_expr, alias_key) = self.desugar_slice_arg(
                         aexpr,
                         et,
                         want_mut,
@@ -1411,14 +1577,9 @@ impl DesugarCtx {
                     )?;
                     if let Some(k) = alias_key {
                         if want_mut {
-                            if !slice_mut_keys.insert(k.clone()) {
-                                return Err(format!(
-                                    "SLICE ALIASING VIOLATION in '{}': '{k}' passed mutably more than once",
-                                    fdef.name
-                                ));
-                            }
+                            slice_mut_keys.push(k);
                         } else {
-                            slice_imm_keys.insert(k);
+                            slice_imm_keys.push(k);
                         }
                     }
                     let mapped = format!("{tag}__{pname}");
@@ -1428,7 +1589,16 @@ impl DesugarCtx {
                         ty: Some(Type::I32),
                         expr: addr,
                     });
-                    sub_env.insert(mapped, pty.clone());
+                    sub_env.insert(mapped.clone(), pty.clone());
+                    if self.bounds_checked {
+                        let mapped_len = format!("{mapped}__len");
+                        out_stmts.push(Stmt::Let {
+                            name: mapped_len.clone(),
+                            ty: Some(Type::I32),
+                            expr: len_expr,
+                        });
+                        sub_env.insert(mapped_len, Type::I32);
+                    }
                 }
                 Type::Struct(sn) => {
                     let mapped = format!("{tag}__{pname}");
@@ -1467,14 +1637,7 @@ impl DesugarCtx {
             }
         }
 
-        for k in &slice_mut_keys {
-            if slice_imm_keys.contains(k) {
-                return Err(format!(
-                    "SLICE ALIASING VIOLATION in '{}': '{k}' borrowed simultaneously as '&[...]' and '&mut [...]'",
-                    fdef.name
-                ));
-            }
-        }
+        check_slice_aliasing(&fdef.name, &slice_mut_keys, &slice_imm_keys)?;
 
         Ok((tag, sub_env, sub_lin, rename, owned_param_vars))
     }
@@ -1560,6 +1723,62 @@ impl DesugarCtx {
                 Err("reference '&'/'&mut' is only valid as a direct borrow function argument".into())
             }
             Expr::Bin(op, a, b) => {
+                if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+                    let da = self.desugar_expr(a, env, lin, out_stmts)?;
+                    let mut lin_b = lin.clone();
+                    let mut b_stmts = Vec::new();
+                    let db = self.desugar_expr(b, env, &mut lin_b, &mut b_stmts)?;
+                    for (v, (sn, own, a0)) in &lin.resources {
+                        if *own == Ownership::Linear && *a0 {
+                            if let Some((_, _, a1)) = lin_b.resources.get(v) {
+                                if !*a1 {
+                                    return Err(format!(
+                                        "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed on RHS of short-circuit `{:?}`",
+                                        op
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for (v, (_, own, a0)) in lin.resources.iter_mut() {
+                        if *own == Ownership::Affine && *a0 {
+                            if let Some((_, _, a1)) = lin_b.resources.get(v) {
+                                if !*a1 {
+                                    *a0 = false;
+                                }
+                            }
+                        }
+                    }
+                    if b_stmts.is_empty() {
+                        return Ok(Expr::Bin(*op, Box::new(da), Box::new(db)));
+                    }
+                    let db_bool = Expr::Bin(BinOp::Ne, Box::new(db), Box::new(Expr::Int(0)));
+                    return Ok(match op {
+                        BinOp::LogAnd => Expr::IfExpr {
+                            cond: Box::new(da),
+                            then_blk: Block {
+                                stmts: b_stmts,
+                                tail: Some(Box::new(db_bool)),
+                            },
+                            else_blk: Block {
+                                stmts: vec![],
+                                tail: Some(Box::new(Expr::Int(0))),
+                            },
+                        },
+                        BinOp::LogOr => Expr::IfExpr {
+                            cond: Box::new(da),
+                            then_blk: Block {
+                                stmts: vec![],
+                                tail: Some(Box::new(Expr::Int(1))),
+                            },
+                            else_blk: Block {
+                                stmts: b_stmts,
+                                tail: Some(Box::new(db_bool)),
+                            },
+                        },
+                        _ => unreachable!(),
+                    });
+                }
                 let ta = self.expr_surface_ty(a, env);
                 let tb = self.expr_surface_ty(b, env);
                 let da = self.desugar_expr(a, env, lin, out_stmts)?;
@@ -1729,8 +1948,8 @@ impl DesugarCtx {
                             return Err(format!("function '{nm}' expects {} args, got {}", pshape.len(), args.len()));
                         }
                         let mut flat_args = Vec::new();
-                        let mut slice_mut_keys: HashSet<String> = HashSet::new();
-                        let mut slice_imm_keys: HashSet<String> = HashSet::new();
+                        let mut slice_mut_keys: Vec<SliceAliasKey> = Vec::new();
+                        let mut slice_imm_keys: Vec<SliceAliasKey> = Vec::new();
                         for ((_, pty), aexpr) in pshape.iter().zip(args.iter()) {
                             match pty {
                                 Type::Struct(sn) => {
@@ -1741,7 +1960,7 @@ impl DesugarCtx {
                                 }
                                 Type::Slice(et) | Type::SliceMut(et) => {
                                     let want_mut = matches!(pty, Type::SliceMut(_));
-                                    let (addr, alias_key) = self.desugar_slice_arg(
+                                    let (addr, len_expr, alias_key) = self.desugar_slice_arg(
                                         aexpr,
                                         et,
                                         want_mut,
@@ -1752,29 +1971,22 @@ impl DesugarCtx {
                                     )?;
                                     if let Some(k) = alias_key {
                                         if want_mut {
-                                            if !slice_mut_keys.insert(k.clone()) {
-                                                return Err(format!(
-                                                    "SLICE ALIASING VIOLATION in '{nm}': '{k}' passed mutably more than once"
-                                                ));
-                                            }
+                                            slice_mut_keys.push(k);
                                         } else {
-                                            slice_imm_keys.insert(k);
+                                            slice_imm_keys.push(k);
                                         }
                                     }
                                     flat_args.push(addr);
+                                    if self.bounds_checked {
+                                        flat_args.push(len_expr);
+                                    }
                                 }
                                 _ => {
                                     flat_args.push(self.desugar_expr(aexpr, env, lin, out_stmts)?);
                                 }
                             }
                         }
-                        for k in &slice_mut_keys {
-                            if slice_imm_keys.contains(k) {
-                                return Err(format!(
-                                    "SLICE ALIASING VIOLATION in '{nm}': '{k}' borrowed simultaneously as '&[...]' and '&mut [...]'"
-                                ));
-                            }
-                        }
+                        check_slice_aliasing(nm, &slice_mut_keys, &slice_imm_keys)?;
                         return Ok(Expr::Call(nm.clone(), flat_args));
                     }
                 }
@@ -1790,6 +2002,19 @@ impl DesugarCtx {
                 let mut lin_e = lin.clone();
                 let dt = self.desugar_block(then_blk, env, &mut lin_t)?;
                 let de = self.desugar_block(else_blk, env, &mut lin_e)?;
+                // Merge branches: linear values must agree; affine values consumed in either branch become consumed.
+                for (v, (sn, own, at)) in lin_t.resources.iter_mut() {
+                    if let Some((_, _, ae)) = lin_e.resources.get(v) {
+                        if *own == Ownership::Linear && *at != *ae {
+                            return Err(format!(
+                                "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed in only one branch of `if` expression"
+                            ));
+                        }
+                        if *own == Ownership::Affine && !*ae {
+                            *at = false;
+                        }
+                    }
+                }
                 *lin = lin_t;
                 Ok(Expr::IfExpr {
                     cond: Box::new(dc),
@@ -2201,11 +2426,8 @@ impl DesugarCtx {
             Stmt::While { cond, body, unroll } => {
                 let mut cond_pre = Vec::new();
                 let dc = self.desugar_expr(cond, env, lin, &mut cond_pre)?;
-                if !cond_pre.is_empty() {
-                    return Err("while condition cannot contain struct-expanding calls".into());
-                }
                 let mut lin_loop = lin.clone();
-                let db = self.desugar_block(body, env, &mut lin_loop)?;
+                let mut db = self.desugar_block(body, env, &mut lin_loop)?;
                 for (v, (sn, own, a0)) in &lin.resources {
                     if *own == Ownership::Linear && *a0 {
                         if let Some((_, _, a1)) = lin_loop.resources.get(v) {
@@ -2217,7 +2439,28 @@ impl DesugarCtx {
                         }
                     }
                 }
-                out.push(Stmt::While { cond: dc, body: db, unroll: *unroll });
+                if cond_pre.is_empty() {
+                    out.push(Stmt::While { cond: dc, body: db, unroll: *unroll });
+                } else {
+                    let mut loop_stmts = cond_pre;
+                    loop_stmts.push(Stmt::If {
+                        cond: Expr::Bin(BinOp::Eq, Box::new(dc), Box::new(Expr::Int(0))),
+                        then_blk: Block {
+                            stmts: vec![Stmt::Break],
+                            tail: None,
+                        },
+                        else_blk: None,
+                    });
+                    loop_stmts.append(&mut db.stmts);
+                    out.push(Stmt::While {
+                        cond: Expr::Int(1),
+                        body: Block {
+                            stmts: loop_stmts,
+                            tail: db.tail,
+                        },
+                        unroll: None,
+                    });
+                }
                 Ok(())
             }
             Stmt::Break => {
@@ -2972,6 +3215,15 @@ pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarRe
                         env.insert(flat_nm, fty.clone());
                     }
                 }
+                Type::Slice(_) | Type::SliceMut(_) => {
+                    flat_params.push((pname.clone(), Type::I32));
+                    env.insert(pname.clone(), pty.clone());
+                    if bounds_checked {
+                        let len_nm = format!("{pname}__len");
+                        flat_params.push((len_nm.clone(), Type::I32));
+                        env.insert(len_nm, Type::I32);
+                    }
+                }
                 _ => {
                     flat_params.push((pname.clone(), core_ty(pty)));
                     env.insert(pname.clone(), pty.clone());
@@ -3167,22 +3419,103 @@ fn expr_eq_syntactic(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-fn expr_mentions_place(haystack: &Expr, target: &Expr) -> bool {
-    if expr_eq_syntactic(haystack, target) {
+fn extract_place_info<'a>(e: &'a Expr) -> Option<(String, Vec<&'a Expr>, Option<&'a str>)> {
+    match e {
+        Expr::Var(nm) => Some((nm.clone(), vec![], None)),
+        Expr::Field(base, fname) => {
+            let (root, indices, _) = extract_place_info(base)?;
+            Some((root, indices, Some(fname.as_str())))
+        }
+        Expr::Index(base, idx) => {
+            let (root, mut indices, field) = extract_place_info(base)?;
+            indices.push(idx.as_ref());
+            Some((root, indices, field))
+        }
+        _ => None,
+    }
+}
+
+/// Conservative sound aliasing test between two memory/scalar places in `@reversible` functions.
+/// Returns `true` if `p1` and `p2` could refer to overlapping storage at runtime.
+fn places_may_alias(p1: &Expr, p2: &Expr, consts: &HashMap<String, (Type, i64)>) -> bool {
+    if expr_eq_syntactic(p1, p2) {
         return true;
     }
+    let (Some((r1, idx1, f1)), Some((r2, idx2, f2))) =
+        (extract_place_info(p1), extract_place_info(p2))
+    else {
+        return false;
+    };
+    if r1 != r2 {
+        return false;
+    }
+    // Distinct fields of the same struct element cannot alias even at equal indices.
+    if let (Some(fa), Some(fb)) = (f1, f2) {
+        if fa != fb {
+            return false;
+        }
+    }
+    // Distinct compile-time constant index in any shared dimension proves disjointness.
+    for (i1, i2) in idx1.iter().zip(idx2.iter()) {
+        if let (Ok(c1), Ok(c2)) = (eval_const(i1, consts), eval_const(i2, consts)) {
+            if c1 != c2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn expr_may_alias_place(
+    haystack: &Expr,
+    target: &Expr,
+    consts: &HashMap<String, (Type, i64)>,
+) -> bool {
+    if let Some((_, indices, _)) = extract_place_info(haystack) {
+        if places_may_alias(haystack, target, consts) {
+            return true;
+        }
+        // Only recurse into index sub-expressions (e.g. `s[s[0]]`), NOT the bare root buffer name.
+        return indices
+            .iter()
+            .any(|idx| expr_may_alias_place(idx, target, consts));
+    }
     match haystack {
-        Expr::Neg(x) | Expr::Ref(x) | Expr::RefMut(x) | Expr::Field(x, _) => expr_mentions_place(x, target),
-        Expr::Bin(_, a, b) | Expr::Index(a, b) => expr_mentions_place(a, target) || expr_mentions_place(b, target),
-        Expr::Call(_, args) => args.iter().any(|a| expr_mentions_place(a, target)),
-        Expr::StructLit(_, fs) => fs.iter().any(|(_, v)| expr_mentions_place(v, target)),
+        Expr::Neg(x) | Expr::Ref(x) | Expr::RefMut(x) | Expr::Field(x, _) => {
+            expr_may_alias_place(x, target, consts)
+        }
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+            expr_may_alias_place(a, target, consts) || expr_may_alias_place(b, target, consts)
+        }
+        Expr::Call(_, args) => args.iter().any(|a| expr_may_alias_place(a, target, consts)),
+        Expr::StructLit(_, fs) => fs.iter().any(|(_, v)| expr_may_alias_place(v, target, consts)),
         Expr::IfExpr { cond, then_blk, else_blk } => {
-            expr_mentions_place(cond, target)
-                || then_blk.tail.as_ref().map_or(false, |t| expr_mentions_place(t, target))
-                || else_blk.tail.as_ref().map_or(false, |t| expr_mentions_place(t, target))
+            expr_may_alias_place(cond, target, consts)
+                || then_blk
+                    .tail
+                    .as_ref()
+                    .map_or(false, |t| expr_may_alias_place(t, target, consts))
+                || else_blk
+                    .tail
+                    .as_ref()
+                    .map_or(false, |t| expr_may_alias_place(t, target, consts))
         }
         Expr::Int(_) | Expr::Var(_) | Expr::EnumLit(_, _, _) | Expr::Match { .. } => false,
     }
+}
+
+fn target_indices_may_alias_target(
+    target: &Expr,
+    consts: &HashMap<String, (Type, i64)>,
+) -> bool {
+    if let Some((_, indices, _)) = extract_place_info(target) {
+        for idx in indices {
+            if expr_may_alias_place(idx, target, consts) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn infer_rev_place_ty(
@@ -3290,38 +3623,44 @@ fn validate_reversible_fn(
                 }
             }
             Stmt::RevOp { op: RevOpKind::XorEq, target, rhs } => {
-                if expr_mentions_place(rhs, target) {
-                    if let Some((_, k)) = match_self_xorshift(target, rhs, consts) {
-                        let ty = infer_rev_place_ty(target, f, buffers, structs);
-                        let width = match ty {
-                            Type::I32 => 32,
-                            Type::I64 => 64,
-                            _ => {
-                                return Err(format!(
-                                    "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift requires i32 or i64 target (got {:?})",
-                                    f.name, ty
-                                ));
-                            }
-                        };
-                        if k <= 0 || k >= width {
+                if target_indices_may_alias_target(target, consts) {
+                    return Err(format!(
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': target index expression may alias target place (not bijective!)",
+                        f.name
+                    ));
+                }
+                if let Some((_, k)) = match_self_xorshift(target, rhs, consts) {
+                    let ty = infer_rev_place_ty(target, f, buffers, structs);
+                    let width = match ty {
+                        Type::I32 => 32,
+                        Type::I64 => 64,
+                        _ => {
                             return Err(format!(
-                                "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift amount {k} must be in 1..{}",
-                                f.name,
-                                width - 1
+                                "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift requires i32 or i64 target (got {:?})",
+                                f.name, ty
                             ));
                         }
-                    } else {
+                    };
+                    if k <= 0 || k >= width {
                         return Err(format!(
-                            "REVERSIBILITY VIOLATION in @reversible fn '{}': target place appears on RHS of '^=' (only bijective self-xorshift `x ^= x >>> k` or `x ^= x << k` is allowed!)",
-                            f.name
+                            "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift amount {k} must be in 1..{}",
+                            f.name,
+                            width - 1
                         ));
                     }
+                } else if expr_may_alias_place(rhs, target, consts) {
+                    return Err(format!(
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': RHS of '^=' may alias target place (only bijective self-xorshift `x ^= x >>> k` or `x ^= x << k`, or provably disjoint indices, are allowed!)",
+                        f.name
+                    ));
                 }
             }
             Stmt::RevOp { target, rhs, .. } => {
-                if expr_mentions_place(rhs, target) {
+                if target_indices_may_alias_target(target, consts)
+                    || expr_may_alias_place(rhs, target, consts)
+                {
                     return Err(format!(
-                        "REVERSIBILITY VIOLATION in @reversible fn '{}': target place appears on RHS of reversible update (not bijective!)",
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': RHS or index expression may alias target place of reversible update (not bijective!)",
                         f.name
                     ));
                 }
@@ -3362,7 +3701,9 @@ fn synthesize_inverse_fn(
                     rhs: Expr::Int(inv_val),
                 });
             }
-            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs } if expr_mentions_place(rhs, target) => {
+            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs }
+                if match_self_xorshift(target, rhs, consts).is_some() =>
+            {
                 // Invert `x ^= x >>> k` or `x ^= x << k` via doubling chain: k, 2k, 4k, ... < width
                 let (shift_op, k) = match_self_xorshift(target, rhs, consts).expect("validated xorshift");
                 let ty = infer_rev_place_ty(target, f, buffers, structs);

@@ -1,8 +1,16 @@
 # RESULTS.md — Measured Benchmark & Causal Ablation Report
 
-All numbers below were produced directly by `./target/release/wrela-bench 3`
-(`seeds = [101, 138, 175]`, strictly disjoint train vs. test episode seeds,
-counter-based deterministic `fmix32` sensor/wind/camera jitter enabled, zero oracle leaks).
+> [!WARNING]
+> **Audit & Remediation Status (Active — Waves R1 → R3):**
+> An independent 5-reviewer audit identified serious integrity, methodology, and compiler/runtime issues across the historical results below. Until Waves **R1–R3** are completed and every affected benchmark is re-run cleanly, **historical ML / "metacognition" / scaling claims below MUST NOT be treated as validated findings.** Specifically:
+> - **Oracle leaks (A1–A10, remediating in Wave R2):** Stage 4 planner reads true `ep.restitution_q16` (A1); curtain `tick_budget_remaining` and `compute[1]` pass through hidden `tick_budget_override` (A2); mirror camera renders a linear speed-scale beacon with dedicated material ID 10 (A3); M11A receives true physics/threshold booleans (A4); M7D receives `compute_rollout_budget` and true gravity/wind (A5); M12B checks the true truth table rather than executing the synthesized formula (A6); "field" and bit-flux senses expose exact force constants and global state popcount (A7); Phase 2B U3/U2 and Phase 2A U1 include exact 3D coordinates, host-computed residuals/tables, or latent variables (A8); raycast pixels carry semantic material IDs and ideal radial-velocity rays (A9); M8 grab uses teacher threshold `dist < 1.80` and env `code_buf` (A10).
+> - **Undisclosed classical scaffolding (B, remediating in Wave R2):** Stage 2–3 / structural / scaling inner sims duplicate `world3d.Wrela` physics with a 72-rollout grid search; M12A/U3 fill fixed force templates and discard cartridge trajectories; M8 uses a hand-coded phase/subgoal state machine; M5/M6/M7/M10B/M11B use scripted PD controllers; Phase 3B uses macro actions and heuristic local navigation.
+> - **Confounded ablations & baselines (C, remediating in Wave R3):** Curtain/passive ablations evaluate a single ON-trained model on unseen zero/unmatched-noise inputs; `last_sim_residual_q16` and `last_inner_compile_us` are always 0; Phase 3B-1 vs 2A used different test seeds and step counts; Phase 3B-2B anchor retention evaluated worlds present in distillation data; "PAIRED regret" used `4p(1-p)`; quantized arms used different activation (`hard_tanh + VecSD`) and LR/WD than FP32; M12 lacked brute-force/trivial baselines.
+> - **Small-n statistics without CIs or validation splits (D, remediating in Wave R3):** Many test sets contain 10–60 unique episodes reused across seeds with no confidence intervals, paired significance tests, or held-out validation splits.
+> - **Theoretical vs. serialized bit-rates & offline float eval (E, remediating in Wave R3):** `W(F4)` `0.6875 b/e` and Ternary `1.585 b/e` MB columns are theoretical formulas excluding per-row scales while exporters serialize 2-bit ternary codes; task accuracy is measured on float STE models rather than deployed Q16 WASM policies.
+> - **Compiler/runtime/auditor fixes (F–J):** Actively being remediated in **Wave R1** (this commit series).
+
+Historical benchmark logs below (predating Waves R2–R3 remediation):
 
 ## Stage 1 — Embodied 3D Landing Prediction (16×12 Raycast Eyes Only)
 

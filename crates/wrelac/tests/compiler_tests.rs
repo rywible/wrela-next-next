@@ -12,6 +12,26 @@ use wrelac::egraph::Profile;
 use wrelac::{compile_file, compile_in_memory, compile_source, CompileOptions, OptLevel};
 
 fn repo_path(rel: &str) -> PathBuf {
+    // Relocation-safe runtime discovery: prefer walking up from CWD / exe before compile-time fallback.
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    for start in candidates {
+        for anc in start.ancestors() {
+            if anc.join("Cargo.toml").is_file() && anc.join("examples").is_dir() {
+                let p = anc.join(rel);
+                if p.exists() {
+                    return p;
+                }
+            }
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
@@ -278,7 +298,8 @@ fn auditor_detects_forbidden_fp_div_and_imports() {
     m2.section(&c2);
     let rep_fp = audit_wasm(&m2.finish()).expect("valid wasm bytes");
     assert!(!rep_fp.is_compliant());
-    assert_eq!(rep_fp.forbidden_fp, 1);
+    // 2 f32 params + 1 f32 result in TypeSection + 1 f32.add instruction in CodeSection = 4
+    assert_eq!(rep_fp.forbidden_fp, 4);
 
     // Build a synthetic WASM binary with an external import.
     let mut m3 = Module::new();
@@ -708,4 +729,143 @@ fn compiles_in_memory_vfs_and_checked_bounds_mode() {
     let err = compile_source(oob_const, "oob.Wrela", &opts)
         .expect_err("constant OOB index must fail under --checked");
     assert!(err.contains("BOUNDS ERROR"), "got: {err}");
+}
+
+#[test]
+fn section_h_static_safety_hardening_rejects_unsound_programs() {
+    let opts = CompileOptions::default();
+
+    // H1: Linear value consumed in only one branch of `Expr::IfExpr` must fail!
+    let bad_ifexpr_lin = "
+        linear struct Tok { id: i32 }
+        @consume
+        inline fn use_tok(t: Tok) -> i32 { t.id }
+        export fn bad(cond: i32) -> i32 {
+            let t: Tok = Tok { id: 7 };
+            let v: i32 = if cond != 0 { use_tok(t) } else { 0 };
+            v
+        }
+    ";
+    let e_lin = compile_source(bad_ifexpr_lin, "lin_ifexpr.Wrela", &opts)
+        .expect_err("linear mismatch in IfExpr must fail");
+    assert!(e_lin.contains("LINEAR BRANCH MISMATCH"), "got: {e_lin}");
+
+    // H2a: Whole-buffer `&mut m` + sub-slice `&mut m[0]` must fail aliasing check!
+    let bad_slice_overlap = "
+        buffer m[2][4]: i32;
+        fn touch(a: &mut [i32], b: &mut [i32]) { a[0] = b[0]; }
+        export fn bad() { touch(&mut m, &mut m[0]); }
+    ";
+    let e_ov1 = compile_source(bad_slice_overlap, "slice_ov1.Wrela", &opts)
+        .expect_err("&mut m and &mut m[0] must fail aliasing");
+    assert!(e_ov1.contains("SLICE ALIASING VIOLATION"), "got: {e_ov1}");
+
+    // H2b: Whole-buffer `&m` + sub-slice `&mut m[0]` (shared + mut overlap) must fail!
+    let bad_slice_rw = "
+        buffer m[2][4]: i32;
+        fn touch(a: &[i32], b: &mut [i32]) { b[0] = a[0]; }
+        export fn bad() { touch(&m, &mut m[0]); }
+    ";
+    let e_ov2 = compile_source(bad_slice_rw, "slice_ov2.Wrela", &opts)
+        .expect_err("&m and &mut m[0] must fail aliasing");
+    assert!(e_ov2.contains("SLICE ALIASING VIOLATION"), "got: {e_ov2}");
+
+    // H2c: 1D tail slices `&mut a[0]` and `&mut a[1]` overlap on a[1..4] and must fail!
+    let bad_slice_1d = "
+        buffer a[4]: i32;
+        fn touch(x: &mut [i32], y: &mut [i32]) { x[1] = y[0]; }
+        export fn bad() { touch(&mut a[0], &mut a[1]); }
+    ";
+    let e_ov3 = compile_source(bad_slice_1d, "slice_ov3.Wrela", &opts)
+        .expect_err("1D overlapping slices &mut a[0] and &mut a[1] must fail");
+    assert!(e_ov3.contains("SLICE ALIASING VIOLATION"), "got: {e_ov3}");
+
+    // H3: `@reversible` with dynamic potentially-aliasing indices `t[i] += t[j]` must fail!
+    let bad_rev_alias = "
+        buffer t[8]: i32;
+        @reversible
+        fn bad_rev(i: i32, j: i32) {
+            t[i] += t[j];
+        }
+    ";
+    let e_rev = compile_source(bad_rev_alias, "rev_alias.Wrela", &opts)
+        .expect_err("potentially aliasing t[i] += t[j] in @reversible must fail");
+    assert!(e_rev.contains("REVERSIBILITY VIOLATION"), "got: {e_rev}");
+}
+
+#[test]
+fn section_i_auditor_hardening_and_builtin_arity_validation() {
+    use wasm_encoder::{ConstExpr, GlobalSection, GlobalType};
+
+    // I1: f64 global + f64.const initializer (no code section!) must be flagged
+    let mut m_glob = Module::new();
+    let mut gs = GlobalSection::new();
+    gs.global(
+        GlobalType { val_type: ValType::F64, mutable: false, shared: false },
+        &ConstExpr::f64_const(3.14),
+    );
+    m_glob.section(&gs);
+    let rep_g = audit_wasm(&m_glob.finish()).expect("valid wasm");
+    assert!(!rep_g.is_compliant());
+    assert!(rep_g.forbidden_fp >= 2, "expected global valtype + f64.const flagged, got {}", rep_g.forbidden_fp);
+
+    // I2: f32 local declaration inside CodeSection (even with 0 FP instructions) must be flagged
+    let mut m_loc = Module::new();
+    let mut ts = TypeSection::new();
+    ts.ty().function(vec![], vec![]);
+    let mut fs = FunctionSection::new();
+    fs.function(0);
+    let mut cs = CodeSection::new();
+    let mut f = Function::new(vec![(1, ValType::F32)]);
+    f.instruction(&Instruction::End);
+    cs.function(&f);
+    m_loc.section(&ts);
+    m_loc.section(&fs);
+    m_loc.section(&cs);
+    let rep_l = audit_wasm(&m_loc.finish()).expect("valid wasm");
+    assert!(!rep_l.is_compliant());
+    assert!(rep_l.forbidden_fp >= 1);
+
+    // I3: Relaxed-SIMD integer opcode (`0xFD 0x100` i8x16.relaxed_swizzle) must be rejected as nondet!
+    let mut relaxed_wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    // Type section: 1 fn (v128, v128) -> v128
+    relaxed_wasm.extend_from_slice(&[0x01, 0x07, 0x01, 0x60, 0x02, 0x7B, 0x7B, 0x01, 0x7B]);
+    // Function section: 1 fn -> type 0
+    relaxed_wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+    // Code section: local.get 0, local.get 1, 0xFD 0x80 0x02 (sub=256), end
+    let body = [0x00u8, 0x20, 0x00, 0x20, 0x01, 0xFD, 0x80, 0x02, 0x0B];
+    relaxed_wasm.push(0x0A);
+    relaxed_wasm.push((body.len() + 2) as u8);
+    relaxed_wasm.push(0x01);
+    relaxed_wasm.push(body.len() as u8);
+    relaxed_wasm.extend_from_slice(&body);
+    let rep_rel = audit_wasm(&relaxed_wasm).expect("valid relaxed-simd wasm");
+    assert!(!rep_rel.is_compliant());
+    assert_eq!(rep_rel.forbidden_nondet, 1, "expected 1 relaxed-SIMD op, got {:?}", rep_rel);
+
+    // I4: `0xFC 14` (table.copy dst_tbl src_tbl) immediates must be consumed so following `i32.div_s` is caught!
+    let mut fc_wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    fc_wasm.extend_from_slice(&[0x01, 0x07, 0x01, 0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F]);
+    fc_wasm.extend_from_slice(&[0x03, 0x02, 0x01, 0x00]);
+    // body: 0 locals, 0xFC 14 0x00 0x00 (table.copy 0 0), local.get 0, local.get 1, i32.div_s (0x6D), end
+    let fc_body = [0x00u8, 0xFC, 0x0E, 0x00, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6D, 0x0B];
+    fc_wasm.push(0x0A);
+    fc_wasm.push((fc_body.len() + 2) as u8);
+    fc_wasm.push(0x01);
+    fc_wasm.push(fc_body.len() as u8);
+    fc_wasm.extend_from_slice(&fc_body);
+    let rep_fc = audit_wasm(&fc_wasm).expect("valid 0xFC wasm");
+    assert!(!rep_fc.is_compliant());
+    assert_eq!(rep_fc.forbidden_div, 1, "expected i32.div_s after 0xFC 14 to be caught");
+
+    // I5: Malformed overlong 6-byte LEB128 must fail closed with `Err`, NEVER panic!
+    let bad_leb = [0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    assert!(audit_wasm(&bad_leb).is_err(), "overlong LEB128 must return Err without panicking");
+
+    // I6: Wrong builtin arities and out-of-range SIMD lanes must return clean Err, NEVER panic!
+    let opts = CompileOptions::default();
+    assert!(compile_source("export fn f() -> i32 { clz() }", "b1.Wrela", &opts).is_err());
+    assert!(compile_source("export fn f(x: i32) -> i32 { select(x) }", "b2.Wrela", &opts).is_err());
+    assert!(compile_source("export fn f(x: i32) -> i32 { i32x4_extract(i32x4_splat(x), 99) }", "b3.Wrela", &opts).is_err());
+    assert!(compile_source("export fn f(x: i32) -> i32 { i8x16_extract_u(i8x16_splat(x), 16) }", "b4.Wrela", &opts).is_err());
 }

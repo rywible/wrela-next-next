@@ -8,6 +8,11 @@ description = "Pure-Rust trainer for embodied 3D simulation, inner-simulator cal
 name = "wrela-bench"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt-in macOS Accelerate.framework BLAS (`cblas_sgemm`). Default builds use 100% pure-Rust GEMM.
+accelerate = []
+
 [dependencies]
 rayon = "1.12"
 serde.workspace = true

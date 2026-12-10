@@ -234,7 +234,7 @@ fn main() {
     if show_audit {
         if let Some(rep) = &out.audit {
             println!(
-                "[AUDIT PASS] {} bytes | {} funcs | {} insns | {} distinct opcodes | 0 FP | 0 DIV/REM | 0 imports | exports={:?}",
+                "[AUDIT PASS] {} bytes | {} funcs | {} insns | {} distinct opcodes | 0 FP | 0 DIV/REM | 0 relaxed-SIMD | 0 imports | exports={:?}",
                 rep.binary_bytes,
                 rep.n_funcs,
                 rep.total_insns,

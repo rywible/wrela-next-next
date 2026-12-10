@@ -1370,3 +1370,96 @@ fn milestone11_multibody_magnus_switches_door_and_diffusion_grid() {
         obs_d.thermal[0]
     );
 }
+
+#[test]
+fn section_j_observe_is_state_pure_and_snapshot_restores_host_and_run_triggers() {
+    use wrela_runtime::env3d::{DroneAction, DronePerturbation};
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::On).unwrap();
+    let ep = EpisodeConfig::default();
+
+    // J1: Calling observe() 0x vs 5x must NOT mutate physical `state_hash`!
+    let _ = host
+        .reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    let h_before = host.state_hash().unwrap();
+    for _ in 0..5 {
+        let _ = host.observe().unwrap();
+    }
+    let h_after = host.state_hash().unwrap();
+    assert_eq!(
+        h_before, h_after,
+        "observe() MUST be pure with respect to physical state_hash (0x vs 5x observe)"
+    );
+
+    // J2: Full snapshot/restore must restore state + input buffers + host `last_run_trigger` & `scramble_seed`,
+    //     replay bit-identically, and still fire physical `RUN` triggers after rollback!
+    let fly_to = |host: &mut World3DHost, tx: f32, ty: f32, tz: f32, ticks: usize| {
+        let mut fired = false;
+        for _ in 0..ticks {
+            let dp = host.drone_proprio().unwrap();
+            let px = dp.pos[0] as f32 / 65536.0;
+            let py = dp.pos[1] as f32 / 65536.0;
+            let pz = dp.pos[2] as f32 / 65536.0;
+            let vx = dp.vel[0] as f32 / 65536.0;
+            let vy = dp.vel[1] as f32 / 65536.0;
+            let vz = dp.vel[2] as f32 / 65536.0;
+            let ax = ((tx - px) * 28.0 - vx * 7.5).clamp(-22.0, 22.0);
+            let ay = ((ty - py) * 28.0 - vy * 7.5).clamp(-22.0, 22.0);
+            let az = ((tz - pz) * 28.0 - vz * 7.5).clamp(-22.0, 22.0);
+            let (_, _, run_ev) = host
+                .step_drone(
+                    &engine,
+                    DroneAction {
+                        thrust_x_q16: (ax * 65536.0) as i32,
+                        thrust_y_q16: (ay * 65536.0) as i32,
+                        thrust_z_q16: (az * 65536.0) as i32,
+                        d_yaw_bam: 0,
+                        d_pitch_bam: 0,
+                        grab: false,
+                    },
+                )
+                .unwrap();
+            if run_ev.is_some() {
+                fired = true;
+            }
+        }
+        fired
+    };
+
+    // Position drone right in front of RUN key (kid 19: x=-0.99, y=1.93) and snapshot BEFORE pressing RUN
+    fly_to(&mut host, -0.99, 1.93, 1.20, 28);
+    let snap_pre_run = host.snapshot_state().unwrap();
+    let h_pre_run = host.state_hash().unwrap();
+
+    // Press RUN -> triggers event #1 and advances state
+    let fired_1 = fly_to(&mut host, -0.99, 1.93, 1.54, 18);
+    assert!(fired_1, "first physical RUN press must trigger compile/parse event");
+    let h_post_run_1 = host.state_hash().unwrap();
+
+    // Roll back to `snap_pre_run` -> state hash matches AND pressing RUN again MUST STILL FIRE!
+    host.restore_state(&snap_pre_run).unwrap();
+    assert_eq!(host.state_hash().unwrap(), h_pre_run);
+    let fired_2 = fly_to(&mut host, -0.99, 1.93, 1.54, 18);
+    assert!(
+        fired_2,
+        "physical RUN press MUST still fire after snapshot rollback (last_run_trigger restored)"
+    );
+    assert_eq!(
+        host.state_hash().unwrap(),
+        h_post_run_1,
+        "forward replay after snapshot rollback must be bit-identical"
+    );
+
+    // Scramble seed determinism across resets: identical episode seed yields identical scrambled curtain
+    let mut h_scr = World3DHost::new(&engine, CurtainMode::Scrambled).unwrap();
+    let o1 = h_scr.reset(ep, PerturbationConfig::default()).unwrap();
+    let _ = h_scr.observe().unwrap();
+    let o2 = h_scr.reset(ep, PerturbationConfig::default()).unwrap();
+    assert_eq!(
+        o1.curtain.unwrap().outer_state_hash,
+        o2.curtain.unwrap().outer_state_hash,
+        "reset() must reset scramble_seed deterministically per episode"
+    );
+}

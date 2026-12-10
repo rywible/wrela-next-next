@@ -758,7 +758,10 @@ pub fn run_phase3a_suite(engine: &WrelaEngine) -> Result<Phase3AReport, String> 
     };
 
     let summary_bar = format!(
-        "200/200 AUDIT PASS (0 FP/0 DIV/0 IMP) | MED COMPILE={:.1}MS | MED WASM={}B | 1C={:.0} TICKS/S | {}C={:.0} TICKS/S",
+        "{}/{} AUDIT {} (0 FP/0 DIV/0 IMP) | MED COMPILE={:.1}MS | MED WASM={}B | 1C={:.0} TICKS/S | {}C={:.0} TICKS/S",
+        audit_ok,
+        num_universes,
+        if audit_ok == num_universes { "PASS" } else { "FAIL" },
         median_compile_ms,
         median_wasm_bytes,
         ticks_per_sec_1core,

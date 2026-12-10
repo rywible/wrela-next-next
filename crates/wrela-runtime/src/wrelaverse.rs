@@ -4,8 +4,8 @@
 //! freestanding, pure-integer `.Wrela` WebAssembly cartridge verified by `wrelac --audit`
 //! (`0 FP, 0 DIV/REM, 0 external imports`).
 //!
-//! Features 8 emergent local integer conservation & causal rules:
-//!   1. Universal force fields (gravity, wind, height shear, Magnus, quad drag, updraft/buoyancy)
+//! Features 8 emergent local integer physics & causal rules:
+//!   1. Universal force fields (gravity, wind, height shear, velocity-coupled lateral force, quad drag, updraft/buoyancy)
 //!   2. Local thermal conduction & radiative coupling driving IR eye + 6-face hull thermal skin
 //!   3. Emergent phase transitions (Ice+Heat -> Water; Water+Fire -> Steam + Extinguish Fire; Water+Cryo -> Ice)
 //!   4. Impulse fracture (`fragility_q16` -> shatter Glass + loud acoustic impulse spike)
@@ -177,7 +177,7 @@ pub struct ForceFieldSpec {
     pub gravity_y_q16: i32,
     pub wind_x_q16: i32,
     pub shear_z_q16: i32,
-    pub magnus_q16: i32,
+    pub vel_lat_k_q16: i32,
     pub quad_drag_q16: i32,
     pub buoyancy_q16: i32,
 }
@@ -188,7 +188,7 @@ impl Default for ForceFieldSpec {
             gravity_y_q16: -642_253, // -9.8 m/s^2
             wind_x_q16: 0,
             shear_z_q16: 0,
-            magnus_q16: 0,
+            vel_lat_k_q16: 0,
             quad_drag_q16: 4_096,
             buoyancy_q16: 196_608, // +3.0 m/s^2 fire/gas updraft
         }
@@ -390,13 +390,13 @@ impl WrelaVerseSpec {
         let grav_table = [-425_984, -642_253, -819_200, -524_288]; // -6.5, -9.8, -12.5, -8.0 m/s^2
         let wind_table = [0, 163_840, -163_840, 229_376, -229_376, 98_304, -98_304, 0];
         let shear_table = [0, 0, 196_608, -196_608];
-        let magnus_table = [0, 0, 32_768, -32_768];
+        let vel_lat_table = [0, 0, 32_768, -32_768];
         let drag_table = [2_048, 4_096, 8_192, 12_288];
         let forces = ForceFieldSpec {
             gravity_y_q16: grav_table[g[4] % 4],
             wind_x_q16: wind_table[g[5] % 8],
             shear_z_q16: shear_table[g[6] % 4],
-            magnus_q16: magnus_table[(g[6] >> 2) % 4],
+            vel_lat_k_q16: vel_lat_table[(g[6] >> 2) % 4],
             quad_drag_q16: drag_table[g[7] % 4],
             buoyancy_q16: m_to_q16(2.8 + 0.4 * ((g[7] >> 2) % 4) as f32),
         };
@@ -1004,7 +1004,7 @@ impl WrelaVerseSpec {
         s.forces.gravity_y_q16 = -262_144; // low-g chamber (-4.0 m/s^2)
         s.forces.wind_x_q16 = 0;
         s.forces.shear_z_q16 = 0;
-        s.forces.magnus_q16 = 0;
+        s.forces.vel_lat_k_q16 = 0;
         s.forces.quad_drag_q16 = 1_024;
         s.portals[0] = PortalSpec {
             z_q16: m_to_q16(4.0),
@@ -1376,7 +1376,7 @@ const P1_WIRED: i32 = {p1_wired};
 const GRAV_Y: i32 = {grav_y};
 const WIND_X: i32 = {wind_x};
 const SHEAR_Z: i32 = {shear_z};
-const MAGNUS_K: i32 = {magnus_k};
+const VEL_LAT_K: i32 = {vel_lat_k};
 const DRAG_K: i32 = {drag_k};
 const BUOY_Y: i32 = {buoy_y};
 
@@ -1468,6 +1468,27 @@ fn inv_q16(val: i32) -> i32 {{
         if lsh > 14 {{ r = 1073741824; }} else {{ r = r << lsh; }}
     }}
     return select(neg != 0, 0 - r, r);
+}}
+
+// Pure-integer Q16 square root (0 DIV, 0 MUL): exact bit-by-bit restoring sqrt(x) << 8.
+fn isqrt_q16(x: i32) -> i32 {{
+    if x <= 0 {{ return 0; }}
+    let mut res: i32 = 0;
+    let mut bit: i32 = 1073741824;
+    let mut rem: i32 = x;
+    while bit > rem {{
+        bit = bit >> 2;
+    }}
+    while bit != 0 {{
+        if rem >= res + bit {{
+            rem = rem - (res + bit);
+            res = (res >> 1) + bit;
+        }} else {{
+            res = res >> 1;
+        }}
+        bit = bit >> 2;
+    }}
+    return res << 8;
 }}
 
 // Pure-integer Q16 sine on BAM [0..65536) (0 DIV/REM, max err < 0.0003!)
@@ -1573,20 +1594,28 @@ export fn apply_probe() -> i32 {{
     return 0;
 }}
 
-// Midpoint opaque-curtain / solid-opaque occlusion check for Photocell (0 DIV!)
+// 4-point segment opaque-curtain / solid-opaque occlusion check for Photocell (t = 1/5..4/5, 0 DIV!)
 fn ray_clear_opaque(x0: i32, z0: i32, x1: i32, z1: i32) -> i32 {{
-    let mx: i32 = (x0 + x1) >> 1;
-    let mz: i32 = (z0 + z1) >> 1;
-    let mut k: i32 = 0;
-    while k < 8 {{
-        let kb: i32 = k << 4;
-        if ent[kb] != 0 && ent[kb + 9] != 3 && ent[kb + 13] >= 50000 && ent[kb + 15] == 6 {{
-            let r: i32 = ent_r[k];
-            if abs_i32(mx - ent[kb + 1]) < r && abs_i32(mz - ent[kb + 3]) < r {{
-                return 0;
+    let dx: i32 = x1 - x0;
+    let dz: i32 = z1 - z0;
+    let mut step: i32 = 1;
+    while step <= 4 {{
+        // Exact Q16 fractions: step * 13107 ~= step / 5
+        let t_q16: i32 = step * 13107;
+        let mx: i32 = x0 + q16_mul(dx, t_q16);
+        let mz: i32 = z0 + q16_mul(dz, t_q16);
+        let mut k: i32 = 0;
+        while k < 8 {{
+            let kb: i32 = k << 4;
+            if ent[kb] != 0 && ent[kb + 9] != 3 && ent[kb + 13] >= 50000 && ent[kb + 15] == 6 {{
+                let r: i32 = ent_r[k];
+                if abs_i32(mx - ent[kb + 1]) < r && abs_i32(mz - ent[kb + 3]) < r {{
+                    return 0;
+                }}
             }}
+            k += 1;
         }}
-        k += 1;
+        step += 1;
     }}
     return 1;
 }}
@@ -1841,9 +1870,9 @@ export fn step_physics() -> i32 {{
                 if SHEAR_Z != 0 {{
                     if ent[ib + 2] > 81920 {{ ax = ax + SHEAR_Z; }} else {{ ax = ax - (SHEAR_Z >> 1); }}
                 }}
-                // Magnus spin curve
-                if MAGNUS_K != 0 {{
-                    ax = ax + q16_mul(ent[ib + 6], MAGNUS_K);
+                // Velocity-coupled lateral force (a_x += k * v_z)
+                if VEL_LAT_K != 0 {{
+                    ax = ax + q16_mul(ent[ib + 6], VEL_LAT_K);
                 }}
                 // Quadratic drag
                 if DRAG_K != 0 {{
@@ -1859,9 +1888,10 @@ export fn step_physics() -> i32 {{
                     }}
                 }}
 
-                // EMERGENT RULE 5: Electrostatic / Magnetic Charge Force (0 DIV via inv_q16!)
+                // EMERGENT RULE 5: True 1/r^2 Electrostatic / Magnetic Charge Force scaled by 1/mass (0 DIV!)
                 let qi: i32 = ent[ib + 12];
                 if qi != 0 {{
+                    let inv_m: i32 = inv_q16(ent[ib + 7]);
                     let mut c: i32 = 0;
                     while c < 8 {{
                         if c != i {{
@@ -1872,12 +1902,13 @@ export fn step_physics() -> i32 {{
                                 let dy: i32 = ent[ib + 2] - ent[cb + 2];
                                 let dz: i32 = ent[ib + 3] - ent[cb + 3];
                                 let d2: i32 = q16_mul(dx, dx) + q16_mul(dy, dy) + q16_mul(dz, dz) + 24576;
-                                let inv_d2: i32 = inv_q16(d2);
-                                // Positive q_i*q_j repels (+dx); negative attracts (-dx)!
-                                let fmag: i32 = q16_mul(q16_mul(qi, qj), inv_d2);
-                                ax = ax + q16_mul(fmag, dx);
-                                ay = ay + (q16_mul(fmag, dy) >> 1);
-                                az = az + q16_mul(fmag, dz);
+                                let r_q16: i32 = isqrt_q16(d2);
+                                let inv_r3: i32 = q16_mul(inv_q16(d2), inv_q16(r_q16));
+                                // Positive q_i*q_j repels (+dx); negative attracts (-dx); a = F/m with |F| ~ q_i*q_j / r^2
+                                let amag: i32 = clamp_i32(q16_mul(q16_mul(q16_mul(qi, qj), inv_r3), inv_m), -2621440, 2621440);
+                                ax = ax + q16_mul(amag, dx);
+                                ay = ay + q16_mul(amag, dy);
+                                az = az + q16_mul(amag, dz);
                             }}
                         }}
                         c += 1;
@@ -2287,7 +2318,7 @@ export fn render_sensors() -> i32 {{
         grav_y = spec.forces.gravity_y_q16,
         wind_x = spec.forces.wind_x_q16,
         shear_z = spec.forces.shear_z_q16,
-        magnus_k = spec.forces.magnus_q16,
+        vel_lat_k = spec.forces.vel_lat_k_q16,
         drag_k = spec.forces.quad_drag_q16,
         buoy_y = spec.forces.buoyancy_q16,
         morph_id = spec.morphology as i32,
@@ -2496,11 +2527,54 @@ impl WrelaVerseHost {
     }
 
     pub fn snapshot_state(&self) -> Result<Vec<u8>, String> {
-        self.cart.snapshot_state()
+        let state = self.cart.state_bytes()?;
+        let inp_seg = self.cart.layout().input;
+        let input = if inp_seg.len > 0 {
+            self.cart.read_bytes(inp_seg.base, inp_seg.len)?
+        } else {
+            &[]
+        };
+        let mut out = Vec::with_capacity(state.len() + input.len() + 8);
+        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        out.extend_from_slice(state);
+        out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        out.extend_from_slice(input);
+        Ok(out)
     }
 
     pub fn restore_state(&mut self, snap: &[u8]) -> Result<(), String> {
-        self.cart.restore_state(snap)
+        let state_len_expected = self.cart.layout().state.len as usize;
+        if snap.len() == state_len_expected {
+            return self.cart.restore_state(snap);
+        }
+        if snap.len() < 8 {
+            return Err(format!("invalid WrelaVerseHost snapshot length: {}", snap.len()));
+        }
+        let mut pos = 0usize;
+        let slen = u32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]) as usize;
+        pos += 4;
+        if pos + slen + 4 > snap.len() {
+            return Err("corrupted WrelaVerseHost snapshot (state truncated)".into());
+        }
+        self.cart.restore_state(&snap[pos..pos + slen])?;
+        pos += slen;
+
+        let ilen = u32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ilen != snap.len() {
+            return Err("corrupted WrelaVerseHost snapshot (input length mismatch)".into());
+        }
+        if ilen > 0 {
+            let inp_seg = self.cart.layout().input;
+            if ilen != inp_seg.len as usize {
+                return Err(format!(
+                    "WrelaVerseHost input segment length mismatch: got {ilen}, expected {}",
+                    inp_seg.len
+                ));
+            }
+            self.cart.write_bytes(inp_seg.base, &snap[pos..pos + ilen])?;
+        }
+        Ok(())
     }
 
     pub fn apply_probe(&mut self, probe: WrelaVerseProbe) -> Result<bool, String> {

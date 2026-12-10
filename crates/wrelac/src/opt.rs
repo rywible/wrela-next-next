@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
+use crate::builtins::{is_load_builtin, is_pure_builtin, is_store_builtin};
 use crate::desugar::BufferLayout;
 
 #[derive(Debug, Default, Clone)]
@@ -42,7 +43,10 @@ pub fn optimize_core(prog: &Program, buffers: &[BufferLayout]) -> (Program, OptS
 
     let mut fresh = 0usize;
     for f in &mut out.fns {
-        // Skip optimizing bodies of tiny non-exported inline-only helpers? No, keep all valid.
+        // Pass 0: Uniquely alpha-rename every local `let` binding so lexical shadowing
+        // can NEVER alias outer bindings across constant-if folding, DSE, LICM, or mem2reg!
+        f.body = uniquify_block(&f.body, &HashMap::new(), &mut fresh);
+
         // Pass 1: Inline-before-opt (up to 4 rounds for nested @reversible like st_cz -> st_h/st_cnot)
         for _ in 0..4 {
             let before = stats.inlined_calls;
@@ -54,6 +58,9 @@ pub fn optimize_core(prog: &Program, buffers: &[BufferLayout]) -> (Program, OptS
 
         // Pass 1b: Explicit `@unroll(N)` loop unrolling (before fold + mem2reg + MemArg.offset!)
         f.body = unroll_block(&f.body, &mut fresh, &mut stats);
+
+        // Re-uniquify after inlining/unrolling so every downstream pass sees globally unique locals!
+        f.body = uniquify_block(&f.body, &HashMap::new(), &mut fresh);
 
         // Pass 2+3: Fold, SIMD peepholes, const/copy prop, dead branches, DCE (2 rounds)
         for _ in 0..2 {
@@ -89,44 +96,74 @@ pub fn optimize_core(prog: &Program, buffers: &[BufferLayout]) -> (Program, OptS
 }
 
 // ============================================================================
-// Pureness & Helpers
+// Pass 0: Globally Unique Local Alpha-Renaming (Eliminates All Shadowing Bugs)
 // ============================================================================
 
-fn is_pure_builtin(nm: &str) -> bool {
-    matches!(
-        nm,
-        "i32" | "i64" | "u64" | "abs" | "min" | "max" | "select" | "clz" | "ctz" | "popcnt"
-            | "lt_u" | "le_u" | "gt_u" | "ge_u"
-            | "v128_const" | "lut16" | "v128_and" | "v128_andnot" | "v128_or" | "v128_xor"
-            | "v128_not" | "v128_any_true" | "v128_select"
-            | "i8x16_splat" | "i8x16_swizzle" | "i8x16_add" | "i8x16_sub" | "i8x16_shr_u"
-            | "i8x16_min_s" | "i8x16_max_s" | "i8x16_bitmask" | "i8x16_extract_s"
-            | "i8x16_extract_u" | "i8x16_replace" | "i8x16_narrow_i16x8_u"
-            | "i16x8_splat" | "i16x8_add" | "i16x8_sub" | "i16x8_add_sat_s" | "i16x8_sub_sat_s"
-            | "i16x8_min_s" | "i16x8_max_s" | "i16x8_shl" | "i16x8_shr_s" | "i16x8_shr_u"
-            | "i16x8_extract_s" | "i16x8_extract_u" | "i16x8_replace" | "i16x8_narrow_i32x4_s"
-            | "i16x8_extend_lo_i8x16_s" | "i16x8_extend_hi_i8x16_s"
-            | "i16x8_extend_lo_i8x16_u" | "i16x8_extend_hi_i8x16_u" | "i16x8_q15mulr_sat_s"
-            | "i32x4_splat" | "i32x4_make" | "i32x4_extract" | "i32x4_replace"
-            | "i32x4_add" | "i32x4_sub" | "i32x4_mul" | "i32x4_shl" | "i32x4_shr_s"
-            | "i32x4_shr_u" | "i32x4_min" | "i32x4_max" | "u32x4_max" | "i32x4_abs"
-            | "i32x4_neg" | "i32x4_lt" | "i32x4_le" | "i32x4_gt" | "i32x4_bitmask"
-            | "i32x4_pack64" | "u32x4_ext_lo_u16" | "u32x4_ext_hi_u16"
-            | "i64x2_splat" | "i64x2_make" | "i64x2_extract" | "i64x2_extmul_lo"
-            | "i64x2_extmul_hi" | "i64x2_add" | "i64x2_shr_s" | "i64x2_ge"
-    )
+fn uniquify_expr(e: &Expr, env: &HashMap<String, String>, fresh: &mut usize) -> Expr {
+    match e {
+        Expr::Int(v) => Expr::Int(*v),
+        Expr::Var(v) => Expr::Var(env.get(v).cloned().unwrap_or_else(|| v.clone())),
+        Expr::Neg(x) => Expr::Neg(Box::new(uniquify_expr(x, env, fresh))),
+        Expr::Bin(op, a, b) => Expr::Bin(
+            *op,
+            Box::new(uniquify_expr(a, env, fresh)),
+            Box::new(uniquify_expr(b, env, fresh)),
+        ),
+        Expr::Call(nm, args) => Expr::Call(
+            nm.clone(),
+            args.iter().map(|a| uniquify_expr(a, env, fresh)).collect(),
+        ),
+        Expr::IfExpr { cond, then_blk, else_blk } => Expr::IfExpr {
+            cond: Box::new(uniquify_expr(cond, env, fresh)),
+            then_blk: uniquify_block(then_blk, env, fresh),
+            else_blk: uniquify_block(else_blk, env, fresh),
+        },
+        other => other.clone(),
+    }
 }
 
-fn is_load_builtin(nm: &str) -> bool {
-    matches!(
-        nm,
-        "load8u" | "load16u" | "load32" | "load64" | "v128_load" | "v128_load32_splat" | "v128_load64_splat"
-    )
+fn uniquify_block(b: &Block, env: &HashMap<String, String>, fresh: &mut usize) -> Block {
+    let mut local_env = env.clone();
+    let mut stmts = Vec::with_capacity(b.stmts.len());
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { name, ty, expr } => {
+                let ne = uniquify_expr(expr, &local_env, fresh);
+                *fresh += 1;
+                let nn = format!("__l{}_{name}", *fresh);
+                local_env.insert(name.clone(), nn.clone());
+                stmts.push(Stmt::Let { name: nn, ty: ty.clone(), expr: ne });
+            }
+            Stmt::Assign { name, expr } => {
+                let ne = uniquify_expr(expr, &local_env, fresh);
+                let nn = local_env.get(name).cloned().unwrap_or_else(|| name.clone());
+                stmts.push(Stmt::Assign { name: nn, expr: ne });
+            }
+            Stmt::ExprStmt(e) => stmts.push(Stmt::ExprStmt(uniquify_expr(e, &local_env, fresh))),
+            Stmt::If { cond, then_blk, else_blk } => stmts.push(Stmt::If {
+                cond: uniquify_expr(cond, &local_env, fresh),
+                then_blk: uniquify_block(then_blk, &local_env, fresh),
+                else_blk: else_blk.as_ref().map(|eb| uniquify_block(eb, &local_env, fresh)),
+            }),
+            Stmt::While { cond, body, unroll } => stmts.push(Stmt::While {
+                cond: uniquify_expr(cond, &local_env, fresh),
+                body: uniquify_block(body, &local_env, fresh),
+                unroll: *unroll,
+            }),
+            Stmt::Return(o) => stmts.push(Stmt::Return(
+                o.as_ref().map(|e| uniquify_expr(e, &local_env, fresh)),
+            )),
+            Stmt::Break => stmts.push(Stmt::Break),
+            other => stmts.push(other.clone()),
+        }
+    }
+    let tail = b.tail.as_ref().map(|t| Box::new(uniquify_expr(t, &local_env, fresh)));
+    Block { stmts, tail }
 }
 
-fn is_store_builtin(nm: &str) -> bool {
-    matches!(nm, "store8" | "store16" | "store32" | "store64" | "v128_store")
-}
+// ============================================================================
+// Pureness & Helpers
+// ============================================================================
 
 fn is_pure_no_mem(e: &Expr) -> bool {
     match e {
@@ -146,25 +183,6 @@ fn block_is_pure_no_mem(b: &Block) -> bool {
         Stmt::Let { expr, .. } => is_pure_no_mem(expr),
         _ => false,
     }) && b.tail.as_deref().map(is_pure_no_mem).unwrap_or(true)
-}
-
-fn is_pure_may_load(e: &Expr) -> bool {
-    match e {
-        Expr::Int(_) | Expr::Var(_) => true,
-        Expr::Neg(x) => is_pure_may_load(x),
-        Expr::Bin(_, a, b) => is_pure_may_load(a) && is_pure_may_load(b),
-        Expr::Call(nm, args) => {
-            (is_pure_builtin(nm) || is_load_builtin(nm)) && args.iter().all(is_pure_may_load)
-        }
-        Expr::IfExpr { cond, then_blk, else_blk } => {
-            is_pure_may_load(cond)
-                && then_blk.stmts.is_empty()
-                && else_blk.stmts.is_empty()
-                && then_blk.tail.as_deref().map(is_pure_may_load).unwrap_or(true)
-                && else_blk.tail.as_deref().map(is_pure_may_load).unwrap_or(true)
-        }
-        _ => false,
-    }
 }
 
 fn block_has_return(b: &Block) -> bool {
@@ -245,18 +263,56 @@ fn collect_block_vars(b: &Block, out: &mut HashSet<String>) {
     }
 }
 
+fn collect_mutated_and_defined_expr(e: &Expr, mut_vars: &mut HashSet<String>, def_vars: &mut HashSet<String>) {
+    match e {
+        Expr::Neg(x) | Expr::Ref(x) | Expr::RefMut(x) | Expr::Field(x, _) => {
+            collect_mutated_and_defined_expr(x, mut_vars, def_vars);
+        }
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+            collect_mutated_and_defined_expr(a, mut_vars, def_vars);
+            collect_mutated_and_defined_expr(b, mut_vars, def_vars);
+        }
+        Expr::Call(_, args) => {
+            for a in args {
+                collect_mutated_and_defined_expr(a, mut_vars, def_vars);
+            }
+        }
+        Expr::IfExpr { cond, then_blk, else_blk } => {
+            collect_mutated_and_defined_expr(cond, mut_vars, def_vars);
+            collect_mutated_and_defined(then_blk, mut_vars, def_vars);
+            collect_mutated_and_defined(else_blk, mut_vars, def_vars);
+        }
+        _ => {}
+    }
+}
+
 fn collect_mutated_and_defined(b: &Block, mut_vars: &mut HashSet<String>, def_vars: &mut HashSet<String>) {
     for s in &b.stmts {
         match s {
-            Stmt::Let { name, .. } => { def_vars.insert(name.clone()); }
-            Stmt::Assign { name, .. } => { mut_vars.insert(name.clone()); }
-            Stmt::If { then_blk, else_blk, .. } => {
+            Stmt::Let { name, expr, .. } => {
+                def_vars.insert(name.clone());
+                collect_mutated_and_defined_expr(expr, mut_vars, def_vars);
+            }
+            Stmt::Assign { name, expr } => {
+                mut_vars.insert(name.clone());
+                collect_mutated_and_defined_expr(expr, mut_vars, def_vars);
+            }
+            Stmt::ExprStmt(expr) => collect_mutated_and_defined_expr(expr, mut_vars, def_vars),
+            Stmt::If { cond, then_blk, else_blk } => {
+                collect_mutated_and_defined_expr(cond, mut_vars, def_vars);
                 collect_mutated_and_defined(then_blk, mut_vars, def_vars);
                 if let Some(eb) = else_blk { collect_mutated_and_defined(eb, mut_vars, def_vars); }
             }
-            Stmt::While { body, .. } => collect_mutated_and_defined(body, mut_vars, def_vars),
+            Stmt::While { cond, body, .. } => {
+                collect_mutated_and_defined_expr(cond, mut_vars, def_vars);
+                collect_mutated_and_defined(body, mut_vars, def_vars);
+            }
+            Stmt::Return(Some(e)) => collect_mutated_and_defined_expr(e, mut_vars, def_vars),
             _ => {}
         }
+    }
+    if let Some(t) = &b.tail {
+        collect_mutated_and_defined_expr(t, mut_vars, def_vars);
     }
 }
 
@@ -363,22 +419,35 @@ fn inline_expr(
     cur_fn: &str,
     fresh: &mut usize,
     hoist: &mut Vec<Stmt>,
+    allow_hoist: bool,
     stats: &mut OptStats,
 ) -> Expr {
     match e {
         Expr::Int(_) | Expr::Var(_) => e.clone(),
-        Expr::Neg(x) => Expr::Neg(Box::new(inline_expr(x, inline_map, cur_fn, fresh, hoist, stats))),
-        Expr::Bin(op, a, b) => Expr::Bin(
-            *op,
-            Box::new(inline_expr(a, inline_map, cur_fn, fresh, hoist, stats)),
-            Box::new(inline_expr(b, inline_map, cur_fn, fresh, hoist, stats)),
-        ),
+        Expr::Neg(x) => Expr::Neg(Box::new(inline_expr(
+            x, inline_map, cur_fn, fresh, hoist, allow_hoist, stats,
+        ))),
+        Expr::Bin(op, a, b) => {
+            let na = inline_expr(a, inline_map, cur_fn, fresh, hoist, allow_hoist, stats);
+            // NEVER hoist inlined argument evaluations across short-circuit `&&`/`||` or past a
+            // preceding side-effecting/trapping LHS expression!
+            let b_allow = allow_hoist
+                && !matches!(op, BinOp::LogAnd | BinOp::LogOr)
+                && is_pure_no_mem(&na);
+            let nb = inline_expr(b, inline_map, cur_fn, fresh, hoist, b_allow, stats);
+            Expr::Bin(*op, Box::new(na), Box::new(nb))
+        }
         Expr::Call(nm, args) => {
-            let nargs: Vec<Expr> = args
-                .iter()
-                .map(|a| inline_expr(a, inline_map, cur_fn, fresh, hoist, stats))
-                .collect();
-            if nm != cur_fn {
+            let mut arg_allow = allow_hoist;
+            let mut nargs = Vec::with_capacity(args.len());
+            for a in args {
+                let na = inline_expr(a, inline_map, cur_fn, fresh, hoist, arg_allow, stats);
+                if !is_pure_no_mem(&na) {
+                    arg_allow = false;
+                }
+                nargs.push(na);
+            }
+            if allow_hoist && nm != cur_fn {
                 if let Some(fdef) = inline_map.get(nm) {
                     if fdef.ret != Type::Void
                         && nargs.len() == fdef.params.len()
@@ -408,7 +477,7 @@ fn inline_expr(
             Expr::Call(nm.clone(), nargs)
         }
         Expr::IfExpr { cond, then_blk, else_blk } => Expr::IfExpr {
-            cond: Box::new(inline_expr(cond, inline_map, cur_fn, fresh, hoist, stats)),
+            cond: Box::new(inline_expr(cond, inline_map, cur_fn, fresh, hoist, allow_hoist, stats)),
             then_blk: inline_block(then_blk, inline_map, cur_fn, fresh, stats),
             else_blk: inline_block(else_blk, inline_map, cur_fn, fresh, stats),
         },
@@ -429,10 +498,15 @@ fn inline_block(
             Stmt::ExprStmt(Expr::Call(nm, args)) if nm != cur_fn && inline_map.contains_key(nm) => {
                 let fdef = &inline_map[nm];
                 if fdef.ret == Type::Void && args.len() == fdef.params.len() {
-                    let nargs: Vec<Expr> = args
-                        .iter()
-                        .map(|a| inline_expr(a, inline_map, cur_fn, fresh, &mut out_stmts, stats))
-                        .collect();
+                    let mut arg_allow = true;
+                    let mut nargs = Vec::with_capacity(args.len());
+                    for a in args {
+                        let na = inline_expr(a, inline_map, cur_fn, fresh, &mut out_stmts, arg_allow, stats);
+                        if !is_pure_no_mem(&na) {
+                            arg_allow = false;
+                        }
+                        nargs.push(na);
+                    }
                     *fresh += 1;
                     let tag = format!("__i{}", *fresh);
                     let mut ren = HashMap::new();
@@ -451,23 +525,23 @@ fn inline_block(
                     stats.inlined_calls += 1;
                     continue;
                 }
-                let e = inline_expr(&Expr::Call(nm.clone(), args.clone()), inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let e = inline_expr(&Expr::Call(nm.clone(), args.clone()), inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 out_stmts.push(Stmt::ExprStmt(e));
             }
             Stmt::Let { name, ty, expr } => {
-                let ne = inline_expr(expr, inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let ne = inline_expr(expr, inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 out_stmts.push(Stmt::Let { name: name.clone(), ty: ty.clone(), expr: ne });
             }
             Stmt::Assign { name, expr } => {
-                let ne = inline_expr(expr, inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let ne = inline_expr(expr, inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 out_stmts.push(Stmt::Assign { name: name.clone(), expr: ne });
             }
             Stmt::ExprStmt(e) => {
-                let ne = inline_expr(e, inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let ne = inline_expr(e, inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 out_stmts.push(Stmt::ExprStmt(ne));
             }
             Stmt::If { cond, then_blk, else_blk } => {
-                let nc = inline_expr(cond, inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let nc = inline_expr(cond, inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 let tb = inline_block(then_blk, inline_map, cur_fn, fresh, stats);
                 let eb = else_blk.as_ref().map(|b| inline_block(b, inline_map, cur_fn, fresh, stats));
                 out_stmts.push(Stmt::If { cond: nc, then_blk: tb, else_blk: eb });
@@ -478,7 +552,7 @@ fn inline_block(
                 out_stmts.push(Stmt::While { cond: cond.clone(), body: nb, unroll: *unroll });
             }
             Stmt::Return(Some(e)) => {
-                let ne = inline_expr(e, inline_map, cur_fn, fresh, &mut out_stmts, stats);
+                let ne = inline_expr(e, inline_map, cur_fn, fresh, &mut out_stmts, true, stats);
                 out_stmts.push(Stmt::Return(Some(ne)));
             }
             other => out_stmts.push(other.clone()),
@@ -487,7 +561,7 @@ fn inline_block(
     let tail = b
         .tail
         .as_ref()
-        .map(|t| Box::new(inline_expr(t, inline_map, cur_fn, fresh, &mut out_stmts, stats)));
+        .map(|t| Box::new(inline_expr(t, inline_map, cur_fn, fresh, &mut out_stmts, true, stats)));
     Block { stmts: out_stmts, tail }
 }
 
@@ -542,8 +616,8 @@ fn fold_expr(e: &mut Expr, stats: &mut OptStats) {
                         }
                     }
                 }
-                // Reassociate `(x + c1) + y` -> `(x + y) + c1` when `y` is non-const
-                if !matches!(**b, Expr::Int(_)) {
+                // Reassociate `(x + c1) + y` -> `(x + y) + c1` ONLY when pure (preserves side-effect order!)
+                if !matches!(**b, Expr::Int(_)) && is_pure_no_mem(a) && is_pure_no_mem(b) {
                     if let Expr::Bin(BinOp::Add, x, c1_box) = a.as_mut() {
                         if let Expr::Int(c1) = **c1_box {
                             if safe_small_int(c1) {
@@ -560,8 +634,8 @@ fn fold_expr(e: &mut Expr, stats: &mut OptStats) {
                         }
                     }
                 }
-                // Reassociate `x + (y + c1)` -> `(x + y) + c1`
-                if !matches!(**a, Expr::Int(_)) {
+                // Reassociate `x + (y + c1)` -> `(x + y) + c1` ONLY when pure
+                if !matches!(**a, Expr::Int(_)) && is_pure_no_mem(a) && is_pure_no_mem(b) {
                     if let Expr::Bin(BinOp::Add, y, c1_box) = b.as_mut() {
                         if let Expr::Int(c1) = **c1_box {
                             if safe_small_int(c1) {
@@ -917,17 +991,48 @@ fn prop_block(
     }
 }
 
+fn count_defs_expr(e: &Expr, counts: &mut HashMap<String, usize>) {
+    match e {
+        Expr::Neg(x) | Expr::Ref(x) | Expr::RefMut(x) | Expr::Field(x, _) => count_defs_expr(x, counts),
+        Expr::Bin(_, a, b) | Expr::Index(a, b) => {
+            count_defs_expr(a, counts);
+            count_defs_expr(b, counts);
+        }
+        Expr::Call(_, args) => {
+            for a in args { count_defs_expr(a, counts); }
+        }
+        Expr::IfExpr { cond, then_blk, else_blk } => {
+            count_defs_expr(cond, counts);
+            count_defs(then_blk, counts);
+            count_defs(else_blk, counts);
+        }
+        _ => {}
+    }
+}
+
 fn count_defs(b: &Block, counts: &mut HashMap<String, usize>) {
     for s in &b.stmts {
         match s {
-            Stmt::Let { name, .. } => *counts.entry(name.clone()).or_insert(0) += 1,
-            Stmt::If { then_blk, else_blk, .. } => {
+            Stmt::Let { name, expr, .. } => {
+                *counts.entry(name.clone()).or_insert(0) += 1;
+                count_defs_expr(expr, counts);
+            }
+            Stmt::Assign { expr, .. } | Stmt::ExprStmt(expr) => count_defs_expr(expr, counts),
+            Stmt::If { cond, then_blk, else_blk } => {
+                count_defs_expr(cond, counts);
                 count_defs(then_blk, counts);
                 if let Some(eb) = else_blk { count_defs(eb, counts); }
             }
-            Stmt::While { body, .. } => count_defs(body, counts),
+            Stmt::While { cond, body, .. } => {
+                count_defs_expr(cond, counts);
+                count_defs(body, counts);
+            }
+            Stmt::Return(Some(e)) => count_defs_expr(e, counts),
             _ => {}
         }
+    }
+    if let Some(t) = &b.tail {
+        count_defs_expr(t, counts);
     }
 }
 
@@ -936,7 +1041,8 @@ fn dce_block(b: &mut Block, used: &HashSet<String>, mutated: &HashSet<String>, s
     for mut s in std::mem::take(&mut b.stmts) {
         match &mut s {
             Stmt::Let { name, expr, .. } => {
-                if !used.contains(name) && !mutated.contains(name) && is_pure_may_load(expr) {
+                // Sound DCE: NEVER eliminate potentially trapping memory loads (`is_pure_no_mem` only)!
+                if !used.contains(name) && !mutated.contains(name) && is_pure_no_mem(expr) {
                     stats.dead_lets += 1;
                     continue;
                 }
@@ -1181,39 +1287,90 @@ fn resolve_addr_expr(e: &Expr, addr_defs: &HashMap<String, Expr>, depth: usize) 
     }
 }
 
-fn buf_interval_of_const(addr: u32, buffers: &[BufferLayout]) -> Option<(u32, u32)> {
+fn buf_interval_of_const(addr: u32, size: u32, buffers: &[BufferLayout]) -> Option<(u32, u32)> {
+    let end = addr.checked_add(size)?;
     for b in buffers {
-        if addr >= b.base && addr < b.base + b.total_bytes {
+        if addr >= b.base && end <= b.base + b.total_bytes {
             return Some((b.base, b.base + b.total_bytes));
         }
     }
     None
 }
 
-fn buf_interval_of_expr(e: &Expr, buffers: &[BufferLayout], addr_defs: &HashMap<String, Expr>) -> Option<(u32, u32)> {
-    let re = resolve_addr_expr(e, addr_defs, 0);
-    buf_interval_of_resolved(&re, buffers)
+/// Returns `Some(max_u32)` ONLY when `e` is mathematically proven to be in `[0, max_u32]`.
+fn expr_nonneg_upper_bound(e: &Expr) -> Option<u64> {
+    match e {
+        Expr::Int(v) if *v >= 0 && *v <= 0x0FFF_FFFF => Some(*v as u64),
+        Expr::Bin(BinOp::And, a, b) => {
+            if let Expr::Int(m) = b.as_ref() {
+                if *m >= 0 && *m <= 0x0FFF_FFFF { return Some(*m as u64); }
+            }
+            if let Expr::Int(m) = a.as_ref() {
+                if *m >= 0 && *m <= 0x0FFF_FFFF { return Some(*m as u64); }
+            }
+            None
+        }
+        Expr::Bin(BinOp::Shl, a, b) => {
+            if let Expr::Int(sh) = b.as_ref() {
+                if *sh >= 0 && *sh <= 16 {
+                    let ub = expr_nonneg_upper_bound(a)?;
+                    let shifted = ub.checked_shl(*sh as u32)?;
+                    if shifted <= 0x0FFF_FFFF { return Some(shifted); }
+                }
+            }
+            None
+        }
+        Expr::Bin(BinOp::Add, a, b) => {
+            let ua = expr_nonneg_upper_bound(a)?;
+            let ub = expr_nonneg_upper_bound(b)?;
+            let sum = ua.checked_add(ub)?;
+            if sum <= 0x0FFF_FFFF { Some(sum) } else { None }
+        }
+        _ => None,
+    }
 }
 
-fn buf_interval_of_resolved(e: &Expr, buffers: &[BufferLayout]) -> Option<(u32, u32)> {
+fn buf_interval_of_expr(e: &Expr, size: u32, buffers: &[BufferLayout], addr_defs: &HashMap<String, Expr>) -> Option<(u32, u32)> {
+    let re = resolve_addr_expr(e, addr_defs, 0);
+    buf_interval_of_resolved(&re, size, buffers)
+}
+
+/// Sound alias interval: NEVER assumes an arbitrary unchecked variable index stays in-bounds!
+/// Only returns a buffer interval when the address is a constant inside `b`, OR `base + bounded_offset`
+/// where `0 <= bounded_offset` and `base + max_offset + size <= b.base + b.total_bytes`.
+fn buf_interval_of_resolved(e: &Expr, size: u32, buffers: &[BufferLayout]) -> Option<(u32, u32)> {
     match e {
-        Expr::Int(v) if *v >= 0 => buf_interval_of_const(*v as u32, buffers),
+        Expr::Int(v) if *v >= 0 && (*v as u64) <= u32::MAX as u64 => {
+            buf_interval_of_const(*v as u32, size, buffers)
+        }
         Expr::Bin(BinOp::Add, a, b) => {
-            if let Expr::Int(v) = **b {
-                if v >= 4096 {
-                    if let Some(iv) = buf_interval_of_const(v as u32, buffers) {
-                        return Some(iv);
+            if let Expr::Int(base_v) = **a {
+                if base_v >= 4096 {
+                    if let Some(max_off) = expr_nonneg_upper_bound(b) {
+                        let base_u = base_v as u32;
+                        let max_end = (base_u as u64).checked_add(max_off)?.checked_add(size as u64)?;
+                        for buf in buffers {
+                            if base_u >= buf.base && max_end <= (buf.base as u64) + (buf.total_bytes as u64) {
+                                return Some((buf.base, buf.base + buf.total_bytes));
+                            }
+                        }
                     }
                 }
             }
-            if let Expr::Int(v) = **a {
-                if v >= 4096 {
-                    if let Some(iv) = buf_interval_of_const(v as u32, buffers) {
-                        return Some(iv);
+            if let Expr::Int(base_v) = **b {
+                if base_v >= 4096 {
+                    if let Some(max_off) = expr_nonneg_upper_bound(a) {
+                        let base_u = base_v as u32;
+                        let max_end = (base_u as u64).checked_add(max_off)?.checked_add(size as u64)?;
+                        for buf in buffers {
+                            if base_u >= buf.base && max_end <= (buf.base as u64) + (buf.total_bytes as u64) {
+                                return Some((buf.base, buf.base + buf.total_bytes));
+                            }
+                        }
                     }
                 }
             }
-            buf_interval_of_resolved(a, buffers).or_else(|| buf_interval_of_resolved(b, buffers))
+            None
         }
         _ => None,
     }
@@ -1271,6 +1428,30 @@ impl MemKind {
             Self::V128 => Type::V128,
         }
     }
+    fn byte_size(self) -> u32 {
+        match self {
+            Self::I32 => 4,
+            Self::I64 => 8,
+            Self::V128 => 16,
+        }
+    }
+}
+
+fn mem_builtin_size(nm: &str) -> u32 {
+    match nm {
+        "load8u" | "store8" => 1,
+        "load16u" | "store16" => 2,
+        "load32" | "store32" | "v128_load32_splat" => 4,
+        "load64" | "store64" | "v128_load64_splat" => 8,
+        "v128_load" | "v128_store" => 16,
+        _ => 16,
+    }
+}
+
+fn const_ranges_overlap(a0: u32, sz_a: u32, b0: u32, sz_b: u32) -> bool {
+    let a1 = (a0 as u64) + (sz_a as u64);
+    let b1 = (b0 as u64) + (sz_b as u64);
+    (a0 as u64) < b1 && (b0 as u64) < a1
 }
 
 #[derive(Default)]
@@ -1302,7 +1483,7 @@ fn scan_loop_mem_expr(
                             return;
                         }
                     }
-                    scan.other_intervals.push(buf_interval_of_expr(a0, buffers, addr_defs));
+                    scan.other_intervals.push(buf_interval_of_expr(a0, mk.byte_size(), buffers, addr_defs));
                 }
             } else if let Some(mk) = MemKind::from_store(nm) {
                 if let Some(a0) = args.first() {
@@ -1316,10 +1497,11 @@ fn scan_loop_mem_expr(
                             return;
                         }
                     }
-                    scan.other_intervals.push(buf_interval_of_expr(a0, buffers, addr_defs));
+                    scan.other_intervals.push(buf_interval_of_expr(a0, mk.byte_size(), buffers, addr_defs));
                 }
             } else if is_load_builtin(nm) || is_store_builtin(nm) {
-                scan.other_intervals.push(args.first().and_then(|a| buf_interval_of_expr(a, buffers, addr_defs)));
+                let sz = mem_builtin_size(nm);
+                scan.other_intervals.push(args.first().and_then(|a| buf_interval_of_expr(a, sz, buffers, addr_defs)));
             } else if !is_pure_builtin(nm) {
                 scan.has_impure_call = true;
             }
@@ -1482,7 +1664,7 @@ fn loop_mem2reg_block(
                 let mut promoted: HashMap<u32, (String, MemKind)> = HashMap::new();
                 let mut pre = Vec::new();
                 let mut post = Vec::new();
-                if !scan.has_impure_call {
+                if !scan.has_impure_call && !block_has_break(body) {
                     let mut addrs: Vec<u32> = scan.const_accesses.keys().copied().collect();
                     addrs.sort();
                     for addr in addrs {
@@ -1490,8 +1672,15 @@ fn loop_mem2reg_block(
                         if !consistent || count < 1 {
                             continue;
                         }
-                        let my_iv = buf_interval_of_const(addr, buffers);
+                        let my_iv = buf_interval_of_const(addr, mk.byte_size(), buffers);
                         if my_iv.is_none() {
+                            continue;
+                        }
+                        // Ensure no other distinct constant access overlaps this byte range!
+                        let overlaps_other_const = scan.const_accesses.iter().any(|(&oa, &(omk, _, _, _))| {
+                            oa != addr && const_ranges_overlap(addr, mk.byte_size(), oa, omk.byte_size())
+                        });
+                        if overlaps_other_const {
                             continue;
                         }
                         let disjoint_all = scan
@@ -1560,10 +1749,10 @@ struct CachedSlot {
 fn may_alias_slot(
     slot: &CachedSlot,
     addr_iv: Option<(u32, u32)>,
-    const_addr: Option<u32>,
+    const_addr: Option<(u32, u32)>,
 ) -> bool {
-    if let (Some(c1), Some(c2)) = (slot.const_addr, const_addr) {
-        return c1 == c2;
+    if let (Some(c1), Some((c2, sz2))) = (slot.const_addr, const_addr) {
+        return const_ranges_overlap(c1, slot.kind.byte_size(), c2, sz2);
     }
     !intervals_disjoint(slot.interval, addr_iv)
 }
@@ -1573,23 +1762,32 @@ fn forward_loads_expr(
     buffers: &[BufferLayout],
     addr_defs: &HashMap<String, Expr>,
     known: &mut HashMap<String, CachedSlot>,
-    pending_stores: &mut HashMap<String, (usize, Option<(u32, u32)>, Option<u32>)>,
+    pending_stores: &mut HashMap<String, (usize, Option<(u32, u32)>, Option<(u32, u32)>)>,
     hoist: &mut Vec<Stmt>,
+    allow_hoist: bool,
     fresh: &mut usize,
     stats: &mut OptStats,
 ) -> Expr {
     match e {
         Expr::Call(nm, args) => {
-            let nargs: Vec<Expr> = args
-                .iter()
-                .map(|a| forward_loads_expr(a, buffers, addr_defs, known, pending_stores, hoist, fresh, stats))
-                .collect();
+            let mut arg_allow = allow_hoist;
+            let mut nargs = Vec::with_capacity(args.len());
+            for a in args {
+                let na = forward_loads_expr(
+                    a, buffers, addr_defs, known, pending_stores, hoist, arg_allow, fresh, stats,
+                );
+                if !is_pure_no_mem(&na) {
+                    arg_allow = false;
+                }
+                nargs.push(na);
+            }
             if let Some(mk) = MemKind::from_load(nm) {
                 if let Some(addr_expr) = nargs.first() {
                     let res_addr = resolve_addr_expr(addr_expr, addr_defs, 0);
-                    let addr_iv = buf_interval_of_resolved(&res_addr, buffers);
+                    let sz = mk.byte_size();
+                    let addr_iv = buf_interval_of_resolved(&res_addr, sz, buffers);
                     let caddr = match res_addr {
-                        Expr::Int(v) if v >= 0 => Some(v as u32),
+                        Expr::Int(v) if v >= 0 && (v as u64) <= u32::MAX as u64 => Some(v as u32),
                         _ => None,
                     };
                     if let Some(akey) = expr_key(&res_addr) {
@@ -1602,43 +1800,49 @@ fn forward_loads_expr(
                         }
                         // Real memory load will be emitted: any possibly-aliasing pending store is now observed!
                         pending_stores.retain(|_, &mut (_, siv, sc)| {
-                            if let (Some(a), Some(b)) = (sc, caddr) {
-                                a != b
+                            if let (Some((sa, ssz)), Some(ba)) = (sc, caddr) {
+                                !const_ranges_overlap(sa, ssz, ba, sz)
                             } else {
                                 intervals_disjoint(siv, addr_iv)
                             }
                         });
-                        *fresh += 1;
-                        let lv = format!("__ld_{}", *fresh);
-                        let mut avars = HashSet::new();
-                        collect_expr_vars(&res_addr, &mut avars);
-                        hoist.push(Stmt::Let {
-                            name: lv.clone(),
-                            ty: Some(mk.ast_ty()),
-                            expr: Expr::Call(nm.clone(), nargs),
-                        });
-                        known.insert(
-                            akey,
-                            CachedSlot {
-                                var: lv.clone(),
-                                kind: mk,
-                                interval: addr_iv,
-                                const_addr: caddr,
-                                addr_vars: avars,
-                            },
-                        );
-                        return Expr::Var(lv);
+                        // NEVER hoist a load across a short-circuit (`&&`/`||`) or past a preceding
+                        // side-effecting call (`bump() + buf[0]`)!
+                        if allow_hoist && arg_allow {
+                            *fresh += 1;
+                            let lv = format!("__ld_{}", *fresh);
+                            let mut avars = HashSet::new();
+                            collect_expr_vars(&res_addr, &mut avars);
+                            hoist.push(Stmt::Let {
+                                name: lv.clone(),
+                                ty: Some(mk.ast_ty()),
+                                expr: Expr::Call(nm.clone(), nargs),
+                            });
+                            known.insert(
+                                akey,
+                                CachedSlot {
+                                    var: lv.clone(),
+                                    kind: mk,
+                                    interval: addr_iv,
+                                    const_addr: caddr,
+                                    addr_vars: avars,
+                                },
+                            );
+                            return Expr::Var(lv);
+                        }
+                        return Expr::Call(nm.clone(), nargs);
                     }
                     pending_stores.retain(|_, &mut (_, siv, sc)| {
-                        if let (Some(a), Some(b)) = (sc, caddr) {
-                            a != b
+                        if let (Some((sa, ssz)), Some(ba)) = (sc, caddr) {
+                            !const_ranges_overlap(sa, ssz, ba, sz)
                         } else {
                             intervals_disjoint(siv, addr_iv)
                         }
                     });
                 }
             } else if is_load_builtin(nm) {
-                let addr_iv = nargs.first().and_then(|a| buf_interval_of_expr(a, buffers, addr_defs));
+                let sz = mem_builtin_size(nm);
+                let addr_iv = nargs.first().and_then(|a| buf_interval_of_expr(a, sz, buffers, addr_defs));
                 pending_stores.retain(|_, &mut (_, siv, _)| intervals_disjoint(siv, addr_iv));
             } else if !is_pure_builtin(nm) {
                 known.clear();
@@ -1647,15 +1851,41 @@ fn forward_loads_expr(
             Expr::Call(nm.clone(), nargs)
         }
         Expr::Neg(x) => Expr::Neg(Box::new(forward_loads_expr(
-            x, buffers, addr_defs, known, pending_stores, hoist, fresh, stats,
+            x, buffers, addr_defs, known, pending_stores, hoist, allow_hoist, fresh, stats,
         ))),
-        Expr::Bin(op, a, b) => Expr::Bin(
-            *op,
-            Box::new(forward_loads_expr(a, buffers, addr_defs, known, pending_stores, hoist, fresh, stats)),
-            Box::new(forward_loads_expr(b, buffers, addr_defs, known, pending_stores, hoist, fresh, stats)),
-        ),
+        Expr::Bin(op, a, b) => {
+            let na = forward_loads_expr(
+                a, buffers, addr_defs, known, pending_stores, hoist, allow_hoist, fresh, stats,
+            );
+            if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+                // Short-circuit barrier: RHS is conditionally evaluated!
+                // NEVER hoist loads out of RHS, and snapshot/conservatively invalidate after RHS.
+                let mut rhs_known = known.clone();
+                let mut rhs_pending = pending_stores.clone();
+                let mut dummy_hoist = Vec::new();
+                let nb = forward_loads_expr(
+                    b, buffers, addr_defs, &mut rhs_known, &mut rhs_pending, &mut dummy_hoist, false, fresh, stats,
+                );
+                debug_assert!(dummy_hoist.is_empty());
+                if !is_pure_no_mem(&nb) {
+                    known.clear();
+                    pending_stores.clear();
+                }
+                Expr::Bin(*op, Box::new(na), Box::new(nb))
+            } else {
+                // Side-effect barrier: if LHS may mutate memory or trap (`bump() + buf[0]`),
+                // NEVER hoist any load from RHS before LHS!
+                let b_allow = allow_hoist && is_pure_no_mem(&na);
+                let nb = forward_loads_expr(
+                    b, buffers, addr_defs, known, pending_stores, hoist, b_allow, fresh, stats,
+                );
+                Expr::Bin(*op, Box::new(na), Box::new(nb))
+            }
+        }
         Expr::IfExpr { cond, then_blk, else_blk } => {
-            let nc = forward_loads_expr(cond, buffers, addr_defs, known, pending_stores, hoist, fresh, stats);
+            let nc = forward_loads_expr(
+                cond, buffers, addr_defs, known, pending_stores, hoist, allow_hoist, fresh, stats,
+            );
             known.clear();
             pending_stores.clear();
             Expr::IfExpr {
@@ -1677,15 +1907,16 @@ fn local_mem2reg_block(
 ) -> Block {
     let mut out: Vec<Option<Stmt>> = Vec::with_capacity(b.stmts.len());
     let mut known: HashMap<String, CachedSlot> = HashMap::new();
-    let mut pending_stores: HashMap<String, (usize, Option<(u32, u32)>, Option<u32>)> = HashMap::new();
+    let mut pending_stores: HashMap<String, (usize, Option<(u32, u32)>, Option<(u32, u32)>)> = HashMap::new();
 
     for s in &b.stmts {
         let mut hoist = Vec::new();
         match s {
             Stmt::ExprStmt(Expr::Call(nm, args)) if args.len() == 2 && MemKind::from_store(nm).is_some() => {
                 let mk = MemKind::from_store(nm).unwrap();
-                let addr_e = forward_loads_expr(&args[0], buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
-                let val_e = forward_loads_expr(&args[1], buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
+                let addr_e = forward_loads_expr(&args[0], buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats);
+                let val_allow = is_pure_no_mem(&addr_e);
+                let val_e = forward_loads_expr(&args[1], buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, val_allow, fresh, stats);
                 for h in hoist { out.push(Some(h)); }
 
                 let val_var = match &val_e {
@@ -1703,18 +1934,24 @@ fn local_mem2reg_block(
                 };
 
                 let res_addr = resolve_addr_expr(&addr_e, addr_defs, 0);
-                let addr_iv = buf_interval_of_resolved(&res_addr, buffers);
+                let sz = mk.byte_size();
+                let addr_iv = buf_interval_of_resolved(&res_addr, sz, buffers);
                 let caddr = match res_addr {
-                    Expr::Int(v) if v >= 0 => Some(v as u32),
+                    Expr::Int(v) if v >= 0 && (v as u64) <= u32::MAX as u64 => Some(v as u32),
                     _ => None,
                 };
-                known.retain(|_, slot| !may_alias_slot(slot, addr_iv, caddr));
+                known.retain(|_, slot| !may_alias_slot(slot, addr_iv, caddr.map(|c| (c, sz))));
 
                 let akey_opt = expr_key(&res_addr);
                 if let Some(ref akey) = akey_opt {
-                    if let Some((prev_idx, _, _)) = pending_stores.remove(akey) {
-                        out[prev_idx] = None;
-                        stats.dead_stores += 1;
+                    if let Some((prev_idx, _, prev_c)) = pending_stores.get(akey).copied() {
+                        // Only eliminate previous dead store if same exact address & same width (no partial overwrite)!
+                        let same_width = prev_c.map(|(_, psz)| psz == sz).unwrap_or(true);
+                        if same_width {
+                            pending_stores.remove(akey);
+                            out[prev_idx] = None;
+                            stats.dead_stores += 1;
+                        }
                     }
                 }
                 let store_idx = out.len();
@@ -1735,39 +1972,44 @@ fn local_mem2reg_block(
                             addr_vars: avars,
                         },
                     );
-                    pending_stores.insert(akey, (store_idx, addr_iv, caddr));
+                    pending_stores.insert(akey, (store_idx, addr_iv, caddr.map(|c| (c, sz))));
                 }
             }
             Stmt::ExprStmt(Expr::Call(nm, args)) if is_store_builtin(nm) => {
-                let nargs: Vec<Expr> = args
-                    .iter()
-                    .map(|a| forward_loads_expr(a, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats))
-                    .collect();
+                let mut arg_allow = true;
+                let mut nargs = Vec::with_capacity(args.len());
+                for a in args {
+                    let na = forward_loads_expr(a, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, arg_allow, fresh, stats);
+                    if !is_pure_no_mem(&na) { arg_allow = false; }
+                    nargs.push(na);
+                }
                 for h in hoist { out.push(Some(h)); }
-                let addr_iv = nargs.first().and_then(|a| buf_interval_of_expr(a, buffers, addr_defs));
+                let sz = mem_builtin_size(nm);
+                let addr_iv = nargs.first().and_then(|a| buf_interval_of_expr(a, sz, buffers, addr_defs));
                 known.retain(|_, slot| !may_alias_slot(slot, addr_iv, None));
+                pending_stores.clear();
                 out.push(Some(Stmt::ExprStmt(Expr::Call(nm.clone(), nargs))));
             }
             Stmt::Let { name, ty, expr } => {
-                let ne = forward_loads_expr(expr, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
+                let ne = forward_loads_expr(expr, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats);
                 for h in hoist { out.push(Some(h)); }
                 known.retain(|_, slot| slot.var != *name && !slot.addr_vars.contains(name));
                 out.push(Some(Stmt::Let { name: name.clone(), ty: ty.clone(), expr: ne }));
             }
             Stmt::Assign { name, expr } => {
-                let ne = forward_loads_expr(expr, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
+                let ne = forward_loads_expr(expr, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats);
                 for h in hoist { out.push(Some(h)); }
                 known.retain(|_, slot| slot.var != *name && !slot.addr_vars.contains(name));
                 pending_stores.clear();
                 out.push(Some(Stmt::Assign { name: name.clone(), expr: ne }));
             }
             Stmt::ExprStmt(e) => {
-                let ne = forward_loads_expr(e, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
+                let ne = forward_loads_expr(e, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats);
                 for h in hoist { out.push(Some(h)); }
                 out.push(Some(Stmt::ExprStmt(ne)));
             }
             Stmt::If { cond, then_blk, else_blk } => {
-                let nc = forward_loads_expr(cond, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats);
+                let nc = forward_loads_expr(cond, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats);
                 for h in hoist { out.push(Some(h)); }
                 known.clear();
                 pending_stores.clear();
@@ -1789,7 +2031,7 @@ fn local_mem2reg_block(
             Stmt::Return(opt) => {
                 let nr = opt
                     .as_ref()
-                    .map(|e| forward_loads_expr(e, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, fresh, stats));
+                    .map(|e| forward_loads_expr(e, buffers, addr_defs, &mut known, &mut pending_stores, &mut hoist, true, fresh, stats));
                 for h in hoist { out.push(Some(h)); }
                 known.clear();
                 pending_stores.clear();
@@ -1805,7 +2047,7 @@ fn local_mem2reg_block(
     let mut tail_hoist = Vec::new();
     let tail = b.tail.as_ref().map(|t| {
         Box::new(forward_loads_expr(
-            t, buffers, addr_defs, &mut known, &mut pending_stores, &mut tail_hoist, fresh, stats,
+            t, buffers, addr_defs, &mut known, &mut pending_stores, &mut tail_hoist, true, fresh, stats,
         ))
     });
     for h in tail_hoist { out.push(Some(h)); }
@@ -1911,7 +2153,21 @@ fn unroll_block(b: &Block, fresh: &mut usize, stats: &mut OptStats) -> Block {
                                                 let mut m = HashSet::new();
                                                 let mut d = HashSet::new();
                                                 collect_mutated_and_defined(&prefix_blk, &mut m, &mut d);
-                                                if !m.contains(iv) && !d.contains(iv) {
+                                                let mut lim_vars = HashSet::new();
+                                                collect_expr_vars(limit, &mut lim_vars);
+                                                let span_ok = ((*n as i64) - 1)
+                                                    .checked_mul(step)
+                                                    .map(|k| k > 0 && k <= (1 << 28))
+                                                    .unwrap_or(false);
+                                                // Limit MUST be pure-no-mem AND loop-invariant AND step*N cannot overflow!
+                                                if span_ok
+                                                    && !m.contains(iv)
+                                                    && !d.contains(iv)
+                                                    && is_pure_no_mem(limit)
+                                                    && !lim_vars.contains(iv)
+                                                    && lim_vars.is_disjoint(&m)
+                                                    && lim_vars.is_disjoint(&d)
+                                                {
                                                     Some((iv.clone(), limit.as_ref().clone(), step, prefix_blk))
                                                 } else {
                                                     None
@@ -1953,15 +2209,26 @@ fn unroll_block(b: &Block, fresh: &mut usize, stats: &mut OptStats) -> Block {
                             Box::new(Expr::Int(nf * step)),
                         ),
                     });
-                    let fast_cond = Expr::Bin(
-                        BinOp::LtS,
-                        Box::new(Expr::Bin(
-                            BinOp::Add,
-                            Box::new(Expr::Var(iv.clone())),
-                            Box::new(Expr::Int((nf - 1) * step)),
-                        )),
-                        Box::new(limit),
-                    );
+                    // Overflow-free fast-loop guard (never wraps signed i32 for any iv or limit!):
+                    let span = (nf - 1) * step;
+                    let fast_cond = match &limit {
+                        Expr::Int(lim_c) if *lim_c >= (i32::MIN as i64) + span && *lim_c <= (i32::MAX as i64) => {
+                            Expr::Bin(
+                                BinOp::LtS,
+                                Box::new(Expr::Var(iv.clone())),
+                                Box::new(Expr::Int(*lim_c - span)),
+                            )
+                        }
+                        _ => Expr::Bin(
+                            BinOp::LtS,
+                            Box::new(Expr::Bin(
+                                BinOp::Add,
+                                Box::new(Expr::Call("i64".into(), vec![Expr::Var(iv.clone())])),
+                                Box::new(Expr::Int(span)),
+                            )),
+                            Box::new(Expr::Call("i64".into(), vec![limit])),
+                        ),
+                    };
                     out.push(Stmt::While {
                         cond: fast_cond,
                         body: Block { stmts: unrolled_stmts, tail: None },

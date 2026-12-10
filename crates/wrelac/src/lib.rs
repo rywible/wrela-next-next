@@ -7,6 +7,7 @@
 
 pub mod ast;
 pub mod audit;
+pub mod builtins;
 pub mod desugar;
 pub mod egraph;
 pub mod imp;
@@ -122,8 +123,8 @@ pub fn compile_program(prog: &Program, opts: &CompileOptions) -> Result<CompileO
             let rep = audit_wasm(&wasm_bytes)?;
             if !rep.is_compliant() {
                 return Err(format!(
-                    "WASM audit failed: fp={}, div={}, imports={:?}",
-                    rep.forbidden_fp, rep.forbidden_div, rep.imports
+                    "WASM audit failed: fp={}, div={}, nondet={}, imports={:?}, ops={:?}",
+                    rep.forbidden_fp, rep.forbidden_div, rep.forbidden_nondet, rep.imports, rep.forbidden_ops
                 ));
             }
             Some(rep)

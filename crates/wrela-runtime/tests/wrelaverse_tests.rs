@@ -286,4 +286,20 @@ fn procedural_seeds_and_architect_genomes_pass_audit_and_solvability_100pct() {
     assert_ne!(h0, h1);
     host.restore_state(&snap).unwrap();
     assert_eq!(host.state_hash().unwrap(), h0, "WrelaVerse state rollback must be bit-exact!");
+    // Forward replay after rollback must reproduce `h1` bit-identically!
+    for _ in 0..10 {
+        host.step_physics_only(WrelaVerseAction {
+            ax_q16: m_to_q16(4.0),
+            ay_q16: m_to_q16(-2.0),
+            az_q16: m_to_q16(5.0),
+            d_yaw_bam: 256,
+            grab: false,
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        host.state_hash().unwrap(),
+        h1,
+        "WrelaVerse forward replay after snapshot restore must be bit-exact!"
+    );
 }

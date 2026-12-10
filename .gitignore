@@ -1,6 +1,8 @@
 /target
 *.wasm
 .DS_Store
+__pycache__/
+*.pyc
 colab_data/
 *.pt
 *.pth

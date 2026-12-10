@@ -30,18 +30,46 @@ fn mem_off(align: u32, offset: u64) -> MemArg {
     }
 }
 
-fn expr_may_be_negative(e: &Expr) -> bool {
+/// Returns true ONLY when `e` is mathematically proven to evaluate to an `i32` in `[0, max_u32]`,
+/// guaranteeing `(e as u32 as u64) + offset == ((e.wrapping_add(offset)) as u32 as u64)` without wrap.
+fn expr_provably_nonneg_bounded(e: &Expr, max_u32: u64) -> bool {
     match e {
-        Expr::Int(v) => *v < 0,
-        Expr::Neg(_) => true,
-        Expr::Bin(BinOp::Sub, _, _) => true,
-        Expr::Bin(_, a, b) => expr_may_be_negative(a) || expr_may_be_negative(b),
-        Expr::Call(nm, args) => {
-            if nm == "select" && args.len() == 3 {
-                expr_may_be_negative(&args[1]) || expr_may_be_negative(&args[2])
+        Expr::Int(v) => *v >= 0 && (*v as u64) <= max_u32,
+        Expr::Bin(BinOp::And, a, b) => {
+            if let Expr::Int(m) = b.as_ref() {
+                *m >= 0 && (*m as u64) <= max_u32
+            } else if let Expr::Int(m) = a.as_ref() {
+                *m >= 0 && (*m as u64) <= max_u32
             } else {
-                args.iter().any(expr_may_be_negative)
+                false
             }
+        }
+        Expr::Bin(BinOp::ShrU, _, b) => {
+            if let Expr::Int(sh) = b.as_ref() {
+                if *sh >= 1 && *sh < 32 {
+                    let hi = u32::MAX >> (*sh as u32);
+                    (hi as u64) <= max_u32
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        Expr::Bin(BinOp::Shl, a, b) => {
+            if let Expr::Int(sh) = b.as_ref() {
+                if *sh >= 0 && *sh <= 16 {
+                    expr_provably_nonneg_bounded(a, max_u32 >> (*sh as u32))
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        Expr::Bin(BinOp::Add, a, b) => {
+            let half = max_u32 / 2;
+            expr_provably_nonneg_bounded(a, half) && expr_provably_nonneg_bounded(b, half)
         }
         _ => false,
     }
@@ -50,7 +78,11 @@ fn expr_may_be_negative(e: &Expr) -> bool {
 fn split_mem_addr<'a>(e: &'a Expr) -> (&'a Expr, u64) {
     if let Expr::Bin(BinOp::Add, a, b) = e {
         if let Expr::Int(k) = b.as_ref() {
-            if *k > 0 && *k <= 0x0FFF_FFFF && !matches!(a.as_ref(), Expr::Int(_)) && !expr_may_be_negative(a) {
+            if *k > 0
+                && *k <= 0x0FFF_FFFF
+                && !matches!(a.as_ref(), Expr::Int(_))
+                && expr_provably_nonneg_bounded(a, 0x3FFF_FFFF)
+            {
                 let (base, inner_off) = split_mem_addr(a);
                 return (base, inner_off + (*k as u64));
             }
@@ -228,6 +260,16 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn infer_expr_ty(&self, e: &Expr, hint: Option<WTy>) -> Result<WTy, String> {
+        let empty = HashMap::new();
+        self.infer_expr_ty_overlay(e, hint, &empty)
+    }
+
+    fn infer_expr_ty_overlay(
+        &self,
+        e: &Expr,
+        hint: Option<WTy>,
+        overlay: &HashMap<String, WTy>,
+    ) -> Result<WTy, String> {
         match e {
             Expr::Int(v) => {
                 if hint == Some(WTy::I64) || *v > i32::MAX as i64 || *v < i32::MIN as i64 {
@@ -236,18 +278,22 @@ impl<'a> FnCompiler<'a> {
                     Ok(WTy::I32)
                 }
             }
-            Expr::Var(nm) => self
-                .lookup(nm)
-                .map(|(_, t)| t)
-                .ok_or_else(|| format!("unbound variable '{nm}'")),
-            Expr::Neg(x) => self.infer_expr_ty(x, hint),
+            Expr::Var(nm) => {
+                if let Some(&t) = overlay.get(nm) {
+                    return Ok(t);
+                }
+                self.lookup(nm)
+                    .map(|(_, t)| t)
+                    .ok_or_else(|| format!("unbound variable '{nm}'"))
+            }
+            Expr::Neg(x) => self.infer_expr_ty_overlay(x, hint, overlay),
             Expr::Bin(op, a, b) => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::LtS | BinOp::LeS | BinOp::GtS | BinOp::GeS
                 | BinOp::LogAnd | BinOp::LogOr => Ok(WTy::I32),
-                BinOp::Shl | BinOp::ShrS | BinOp::ShrU => self.infer_expr_ty(a, hint),
+                BinOp::Shl | BinOp::ShrS | BinOp::ShrU => self.infer_expr_ty_overlay(a, hint, overlay),
                 _ => {
-                    let ta = self.infer_expr_ty(a, hint)?;
-                    let tb = self.infer_expr_ty(b, Some(ta))?;
+                    let ta = self.infer_expr_ty_overlay(a, hint, overlay)?;
+                    let tb = self.infer_expr_ty_overlay(b, Some(ta), overlay)?;
                     if ta == WTy::I64 || tb == WTy::I64 {
                         Ok(WTy::I64)
                     } else {
@@ -257,12 +303,24 @@ impl<'a> FnCompiler<'a> {
             },
             Expr::IfExpr { then_blk, .. } => {
                 if let Some(t) = &then_blk.tail {
-                    self.infer_expr_ty(t, hint)
+                    let mut inner = overlay.clone();
+                    for st in &then_blk.stmts {
+                        if let Stmt::Let { name, ty, expr } = st {
+                            let lt = match ty {
+                                Some(t_ast) => WTy::from_ast(t_ast)?,
+                                None => self.infer_expr_ty_overlay(expr, None, &inner)?,
+                            };
+                            inner.insert(name.clone(), lt);
+                        }
+                    }
+                    self.infer_expr_ty_overlay(t, hint, &inner)
                 } else {
                     Ok(WTy::Void)
                 }
             }
-            Expr::Call(nm, args) => match nm.as_str() {
+            Expr::Call(nm, args) => {
+                crate::builtins::validate_builtin_call(nm, args)?;
+                match nm.as_str() {
                 "i64" | "u64" | "load64" | "i64x2_extract" => Ok(WTy::I64),
                 "i32" | "load32" | "load16u" | "load8u"
                 | "lt_u" | "le_u" | "gt_u" | "ge_u"
@@ -286,15 +344,15 @@ impl<'a> FnCompiler<'a> {
                 | "i64x2_splat" | "i64x2_make" | "i64x2_extmul_lo" | "i64x2_extmul_hi"
                 | "i64x2_add" | "i64x2_shr_s" | "i64x2_ge" | "i32x4_pack64" => Ok(WTy::V128),
                 "store32" | "store16" | "store8" | "store64" | "v128_store" | "trap" => Ok(WTy::Void),
-                "clz" | "ctz" | "popcnt" | "abs" => self.infer_expr_ty(&args[0], hint),
+                "clz" | "ctz" | "popcnt" | "abs" => self.infer_expr_ty_overlay(&args[0], hint, overlay),
                 "min" | "max" => {
-                    let ta = self.infer_expr_ty(&args[0], hint)?;
-                    let tb = self.infer_expr_ty(&args[1], Some(ta))?;
+                    let ta = self.infer_expr_ty_overlay(&args[0], hint, overlay)?;
+                    let tb = self.infer_expr_ty_overlay(&args[1], Some(ta), overlay)?;
                     Ok(if ta == WTy::I64 || tb == WTy::I64 { WTy::I64 } else { WTy::I32 })
                 }
                 "select" => {
-                    let ta = self.infer_expr_ty(&args[1], hint)?;
-                    let tb = self.infer_expr_ty(&args[2], Some(ta))?;
+                    let ta = self.infer_expr_ty_overlay(&args[1], hint, overlay)?;
+                    let tb = self.infer_expr_ty_overlay(&args[2], Some(ta), overlay)?;
                     Ok(if ta == WTy::I64 || tb == WTy::I64 { WTy::I64 } else { WTy::I32 })
                 }
                 _ => self
@@ -302,7 +360,8 @@ impl<'a> FnCompiler<'a> {
                     .get(nm)
                     .map(|s| s.ret)
                     .ok_or_else(|| format!("unknown function '{nm}'")),
-            },
+                }
+            }
             Expr::StructLit(s, _) => Err(format!("struct literal '{s}' not lowered before core IR")),
             Expr::Field(_, f) => Err(format!("field access '.{f}' not lowered before core IR")),
             Expr::Index(_, _) => Err("buffer index '[...]' not lowered before core IR".into()),
@@ -316,50 +375,13 @@ impl<'a> FnCompiler<'a> {
         match e {
             Expr::Int(_) | Expr::Var(_) => true,
             Expr::Neg(x) => self.is_pure_opaque_expr(x),
-            Expr::Bin(_, a, b) => self.is_pure_opaque_expr(a) && self.is_pure_opaque_expr(b),
+            Expr::Bin(op, a, b) => {
+                !matches!(op, BinOp::LogAnd | BinOp::LogOr)
+                    && self.is_pure_opaque_expr(a)
+                    && self.is_pure_opaque_expr(b)
+            }
             Expr::Call(nm, args) => {
-                let pure_builtin = matches!(
-                    nm.as_str(),
-                    "i32"
-                        | "i64"
-                        | "u64"
-                        | "load32"
-                        | "load16u"
-                        | "load8u"
-                        | "load64"
-                        | "clz"
-                        | "ctz"
-                        | "popcnt"
-                        | "abs"
-                        | "min"
-                        | "max"
-                        | "select"
-                        | "lt_u"
-                        | "le_u"
-                        | "gt_u"
-                        | "ge_u"
-                        | "v128_load"
-                        | "v128_load32_splat"
-                        | "v128_load64_splat"
-                        | "v128_const"
-                        | "lut16"
-                        | "i32x4_extract"
-                        | "i32x4_bitmask"
-                        | "i8x16_bitmask"
-                        | "v128_any_true"
-                        | "i8x16_extract_s"
-                        | "i8x16_extract_u"
-                        | "i16x8_extract_s"
-                        | "i16x8_extract_u"
-                        | "i64x2_extract"
-                ) || nm.starts_with("i8x16_")
-                    || nm.starts_with("i16x8_")
-                    || nm.starts_with("i32x4_")
-                    || nm.starts_with("u32x4_")
-                    || nm.starts_with("i64x2_")
-                    || nm.starts_with("v128_");
-                pure_builtin
-                    && nm != "v128_store"
+                crate::builtins::is_pure_builtin(nm)
                     && args.iter().all(|a| self.is_pure_opaque_expr(a))
             }
             _ => false,
@@ -1055,7 +1077,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn emit_call(&mut self, nm: &str, args: &[Expr], want: WTy) -> Result<(), String> {
-        let _ = 0;
+        crate::builtins::validate_builtin_call(nm, args)?;
         match nm {
             "trap" => {
                 self.insns.push(Instruction::Unreachable);

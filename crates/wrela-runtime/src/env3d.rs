@@ -1391,6 +1391,8 @@ impl World3DHost {
         self.monitor_status = 0;
         self.last_run_trigger = 0;
         self.last_sim_residual_q16 = 0;
+        self.scramble_seed = 0x517c_c1b7_2722_0a95u64
+            ^ (ep.noise.ep_seed as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         self.cart.set_fuel(self.fuel_per_step)?;
 
         let cfg1 = [
@@ -1501,6 +1503,8 @@ impl World3DHost {
         self.monitor_status = 0;
         self.last_run_trigger = 0;
         self.last_sim_residual_q16 = 0;
+        self.scramble_seed = 0x517c_c1b7_2722_0a95u64
+            ^ (ep.noise.ep_seed as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         self.cart.set_fuel(self.fuel_per_step)?;
 
         let cfg1 = [
@@ -1878,11 +1882,102 @@ impl World3DHost {
     }
 
     pub fn snapshot_state(&self) -> Result<Vec<u8>, String> {
-        self.cart.snapshot_state()
+        let state = self.cart.state_bytes()?;
+        let inp_seg = self.cart.layout().input;
+        let input = if inp_seg.len > 0 {
+            self.cart.read_bytes(inp_seg.base, inp_seg.len)?
+        } else {
+            &[]
+        };
+        let out_seg = self.cart.layout().output;
+        let output = if out_seg.len > 0 {
+            self.cart.read_bytes(out_seg.base, out_seg.len)?
+        } else {
+            &[]
+        };
+        let mut out = Vec::with_capacity(state.len() + input.len() + output.len() + 32);
+        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        out.extend_from_slice(state);
+        out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        out.extend_from_slice(input);
+        out.extend_from_slice(&(output.len() as u32).to_le_bytes());
+        out.extend_from_slice(output);
+        out.extend_from_slice(&self.last_run_trigger.to_le_bytes());
+        out.extend_from_slice(&self.monitor_status.to_le_bytes());
+        out.extend_from_slice(&self.last_sim_residual_q16.to_le_bytes());
+        out.extend_from_slice(&self.scramble_seed.to_le_bytes());
+        Ok(out)
     }
 
     pub fn restore_state(&mut self, snap: &[u8]) -> Result<(), String> {
-        self.cart.restore_state(snap)
+        let state_len_expected = self.cart.layout().state.len as usize;
+        // Support both full host+state+input+output snapshot and raw state-only snapshot
+        if snap.len() == state_len_expected {
+            return self.cart.restore_state(snap);
+        }
+        if snap.len() < 32 {
+            return Err(format!("invalid World3DHost snapshot length: {}", snap.len()));
+        }
+        let mut pos = 0usize;
+        let slen = u32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]) as usize;
+        pos += 4;
+        if pos + slen + 4 > snap.len() {
+            return Err("corrupted World3DHost snapshot (state truncated)".into());
+        }
+        self.cart.restore_state(&snap[pos..pos + slen])?;
+        pos += slen;
+
+        let ilen = u32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ilen + 4 > snap.len() {
+            return Err("corrupted World3DHost snapshot (input truncated)".into());
+        }
+        if ilen > 0 {
+            let inp_seg = self.cart.layout().input;
+            if ilen != inp_seg.len as usize {
+                return Err(format!(
+                    "input segment length mismatch: got {ilen}, expected {}",
+                    inp_seg.len
+                ));
+            }
+            self.cart.write_bytes(inp_seg.base, &snap[pos..pos + ilen])?;
+        }
+        pos += ilen;
+
+        let olen = u32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]) as usize;
+        pos += 4;
+        if pos + olen + 20 != snap.len() {
+            return Err("corrupted World3DHost snapshot (output/meta length mismatch)".into());
+        }
+        if olen > 0 {
+            let out_seg = self.cart.layout().output;
+            if olen != out_seg.len as usize {
+                return Err(format!(
+                    "output segment length mismatch: got {olen}, expected {}",
+                    out_seg.len
+                ));
+            }
+            self.cart.write_bytes(out_seg.base, &snap[pos..pos + olen])?;
+        }
+        pos += olen;
+
+        self.last_run_trigger = i32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]);
+        pos += 4;
+        self.monitor_status = i32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]);
+        pos += 4;
+        self.last_sim_residual_q16 = i32::from_le_bytes([snap[pos], snap[pos + 1], snap[pos + 2], snap[pos + 3]]);
+        pos += 4;
+        self.scramble_seed = u64::from_le_bytes([
+            snap[pos],
+            snap[pos + 1],
+            snap[pos + 2],
+            snap[pos + 3],
+            snap[pos + 4],
+            snap[pos + 5],
+            snap[pos + 6],
+            snap[pos + 7],
+        ]);
+        Ok(())
     }
 
     /// Host-only evaluation metrics (NEVER pass to agent policies!).

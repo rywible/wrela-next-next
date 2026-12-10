@@ -176,6 +176,14 @@ impl Cartridge {
         Ok(())
     }
 
+    /// Read-only view of the entire linear memory (covers state, input, table, output, scratch).
+    pub fn all_memory_bytes(&self) -> Result<&[u8], String> {
+        let Some(m) = self.memory else {
+            return Ok(&[]);
+        };
+        Ok(m.data(&self.store))
+    }
+
     /// Zero-copy read-only view of the contiguous `state` segment.
     pub fn state_bytes(&self) -> Result<&[u8], String> {
         if self.layout.state.len == 0 {
@@ -424,38 +432,120 @@ fn vals_bit_equal(a: &[Val], b: &[Val]) -> bool {
     true
 }
 
+fn classify_trap(err: &str) -> &'static str {
+    let low = err.to_ascii_lowercase();
+    if low.contains("out of fuel") || low.contains("all fuel consumed") {
+        "out_of_fuel"
+    } else if low.contains("out of bounds") {
+        "out_of_bounds"
+    } else if low.contains("unreachable") {
+        "unreachable"
+    } else if low.contains("overflow") {
+        "overflow"
+    } else {
+        "other_trap"
+    }
+}
+
+fn next_rng(rng: &mut u64) -> u64 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    *rng
+}
+
 fn gen_args(params: &[ValType], seed_idx: usize, rng: &mut u64) -> Option<Vec<Val>> {
-    let edge_i32 = [0i32, 1, -1, 2, 7, 42, 255, 1024, -4096, 65536];
+    let edge_i32 = [
+        0i32,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        4,
+        7,
+        16,
+        42,
+        255,
+        1024,
+        -4096,
+        65536,
+        100_000_000,
+        -100_000_000,
+        i32::MAX,
+        i32::MIN,
+    ];
+    let edge_i64 = [
+        0i64,
+        1,
+        -1,
+        2,
+        -2,
+        42,
+        i32::MAX as i64,
+        i32::MIN as i64,
+        i64::MAX,
+        i64::MIN,
+    ];
     let mut args = Vec::with_capacity(params.len());
     for (pi, pt) in params.iter().enumerate() {
-        *rng ^= *rng << 13;
-        *rng ^= *rng >> 7;
-        *rng ^= *rng << 17;
+        let r = next_rng(rng);
         match pt {
             ValType::I32 => {
                 let v = if seed_idx < edge_i32.len() {
                     edge_i32[(seed_idx + pi) % edge_i32.len()]
+                } else if (seed_idx & 1) == 0 {
+                    // Mix small in-bounds values with full-range 32-bit randoms
+                    (r as i32) & 0x3F
                 } else {
-                    (*rng as i32) & 0xFFFF
+                    r as i32
                 };
                 args.push(Val::I32(v));
             }
             ValType::I64 => {
-                let v = if seed_idx == 0 {
-                    0i64
-                } else if seed_idx == 1 {
-                    1i64
-                } else if seed_idx == 2 {
-                    -1i64
+                let v = if seed_idx < edge_i64.len() {
+                    edge_i64[(seed_idx + pi) % edge_i64.len()]
                 } else {
-                    *rng as i64
+                    r as i64
                 };
                 args.push(Val::I64(v));
+            }
+            ValType::V128 => {
+                let r2 = next_rng(rng);
+                let v: u128 = match seed_idx {
+                    0 => 0u128,
+                    1 => u128::MAX,
+                    2 => 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128,
+                    _ => (r as u128) | ((r2 as u128) << 64),
+                };
+                args.push(Val::V128(v.into()));
             }
             _ => return None,
         }
     }
     Some(args)
+}
+
+fn fill_random_inputs(
+    c0: &mut Cartridge,
+    c2: &mut Cartridge,
+    layout: &MemoryLayout,
+    seed_idx: usize,
+    rng: &mut u64,
+) -> Result<(), String> {
+    if layout.input.len == 0 || seed_idx == 0 {
+        return Ok(());
+    }
+    let len = layout.input.len as usize;
+    let mut buf = vec![0u8; len];
+    for chunk in buf.chunks_mut(8) {
+        let r = next_rng(rng).to_le_bytes();
+        let n = chunk.len();
+        chunk.copy_from_slice(&r[..n]);
+    }
+    c0.write_bytes(layout.input.base, &buf)?;
+    c2.write_bytes(layout.input.base, &buf)?;
+    Ok(())
 }
 
 fn verify_compiled_pair(
@@ -465,6 +555,10 @@ fn verify_compiled_pair(
     cfg: &VerifyConfig,
 ) -> Result<VerifyReport, String> {
     if out_o0.layout.state != out_o2.layout.state
+        || out_o0.layout.input != out_o2.layout.input
+        || out_o0.layout.table != out_o2.layout.table
+        || out_o0.layout.output != out_o2.layout.output
+        || out_o0.layout.scratch != out_o2.layout.scratch
         || out_o0.layout.buffers.len() != out_o2.layout.buffers.len()
     {
         return Err(format!("{label}: -O0 and -O2 produced different memory layouts"));
@@ -498,6 +592,18 @@ fn verify_compiled_pair(
     let mut traps_matched = 0usize;
     let mut state_hashes_matched = 0usize;
 
+    let init_pair = |c0: &mut Cartridge, c2: &mut Cartridge, skip_nm: &str| -> Result<(), String> {
+        for init_nm in &init_names {
+            if init_nm != skip_nm {
+                c0.set_fuel(cfg.fuel_per_call)?;
+                c2.set_fuel(cfg.fuel_per_call)?;
+                let _ = c0.call_raw(init_nm, &[]);
+                let _ = c2.call_raw(init_nm, &[]);
+            }
+        }
+        Ok(())
+    };
+
     for (fname, params, _results) in &f0 {
         if matches!(fname.as_str(), "state_ptr" | "state_len" | "state_hash") {
             continue;
@@ -511,29 +617,32 @@ fn verify_compiled_pair(
         // Fresh instances per function so state doesn't leak unpredictably across exports
         c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
         c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
-        for init_nm in &init_names {
-            if init_nm != fname {
-                c0.set_fuel(cfg.fuel_per_call)?;
-                c2.set_fuel(cfg.fuel_per_call)?;
-                let _ = c0.call_raw(init_nm, &[]);
-                let _ = c2.call_raw(init_nm, &[]);
-            }
-        }
+        init_pair(&mut c0, &mut c2, fname)?;
 
-        let iterations = if params.is_empty() { 1 } else { cfg.seeds.max(1) };
+        let iterations = if params.is_empty() {
+            if out_o0.layout.input.len > 0 { 4 } else { 1 }
+        } else {
+            cfg.seeds.max(1)
+        };
         for s in 0..iterations {
             let args = gen_args(params, s, &mut rng).unwrap();
+            fill_random_inputs(&mut c0, &mut c2, &out_o0.layout, s, &mut rng)?;
             c0.set_fuel(cfg.fuel_per_call)?;
             c2.set_fuel(cfg.fuel_per_call)?;
             let r0 = c0.call_raw(fname, &args);
             let r2 = c2.call_raw(fname, &args);
-            calls_verified += 1;
 
             match (r0, r2) {
                 (Ok(v0), Ok(v2)) => {
+                    calls_verified += 1;
                     if !vals_bit_equal(&v0, &v2) {
                         return Err(format!(
                             "{label}: -O0 vs -O2 RETURN MISMATCH in '{fname}'({args:?}): -O0={v0:?}, -O2={v2:?}"
+                        ));
+                    }
+                    if c0.all_memory_bytes()? != c2.all_memory_bytes()? {
+                        return Err(format!(
+                            "{label}: -O0 vs -O2 LINEAR MEMORY MISMATCH after '{fname}'({args:?})"
                         ));
                     }
                     if has_state {
@@ -546,25 +655,129 @@ fn verify_compiled_pair(
                                 "{label}: -O0 vs -O2 STATE HASH MISMATCH after '{fname}'({args:?}): -O0={h0:#x}, -O2={h2:#x}"
                             ));
                         }
-                        if c0.state_bytes()? != c2.state_bytes()? {
-                            return Err(format!(
-                                "{label}: -O0 vs -O2 STATE BYTES MISMATCH after '{fname}'({args:?})"
-                            ));
-                        }
                         state_hashes_matched += 1;
                     }
                 }
-                (Err(_), Err(_)) => {
+                (Err(e0), Err(e2)) => {
+                    let k0 = classify_trap(&e0);
+                    let k2 = classify_trap(&e2);
+                    if k0 == "out_of_fuel" || k2 == "out_of_fuel" {
+                        // Fuel exhaustion is execution-budget dependent; reset pair and continue.
+                        c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
+                        c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
+                        init_pair(&mut c0, &mut c2, fname)?;
+                        continue;
+                    }
+                    calls_verified += 1;
+                    if k0 != k2 {
+                        return Err(format!(
+                            "{label}: -O0 vs -O2 TRAP KIND MISMATCH in '{fname}'({args:?}): -O0={k0} ({e0}), -O2={k2} ({e2})"
+                        ));
+                    }
                     traps_matched += 1;
+                    // Re-sync instances after a trap so partial trap writes don't skew later seeds
+                    c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
+                    c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
+                    init_pair(&mut c0, &mut c2, fname)?;
                 }
                 (Ok(v0), Err(e2)) => {
+                    if classify_trap(&e2) == "out_of_fuel" {
+                        c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
+                        c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
+                        init_pair(&mut c0, &mut c2, fname)?;
+                        continue;
+                    }
                     return Err(format!(
                         "{label}: -O0 returned {v0:?} but -O2 TRAPPED in '{fname}'({args:?}): {e2}"
                     ));
                 }
                 (Err(e0), Ok(v2)) => {
+                    if classify_trap(&e0) == "out_of_fuel" {
+                        c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
+                        c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
+                        init_pair(&mut c0, &mut c2, fname)?;
+                        continue;
+                    }
                     return Err(format!(
                         "{label}: -O0 TRAPPED ({e0}) but -O2 returned {v2:?} in '{fname}'({args:?})"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Multi-step stateful sequence across exports to catch cross-call state/output/scratch drift
+    let seq_funcs: Vec<&(String, Vec<ValType>, Vec<ValType>)> = f0
+        .iter()
+        .filter(|(nm, params, _)| {
+            !matches!(nm.as_str(), "state_ptr" | "state_len" | "state_hash")
+                && !nm.starts_with("init")
+                && gen_args(params, 0, &mut rng).is_some()
+        })
+        .collect();
+    if !seq_funcs.is_empty() {
+        c0 = engine.load_compiled(out_o0, cfg.fuel_per_call)?;
+        c2 = engine.load_compiled(out_o2, cfg.fuel_per_call)?;
+        init_pair(&mut c0, &mut c2, "")?;
+        let seq_steps = 12usize.min(cfg.seeds.max(4));
+        for step in 0..seq_steps {
+            let pick = (next_rng(&mut rng) as usize) % seq_funcs.len();
+            let (fname, params, _) = seq_funcs[pick];
+            let args = gen_args(params, step + 1, &mut rng).unwrap();
+            fill_random_inputs(&mut c0, &mut c2, &out_o0.layout, step + 1, &mut rng)?;
+            c0.set_fuel(cfg.fuel_per_call)?;
+            c2.set_fuel(cfg.fuel_per_call)?;
+            let r0 = c0.call_raw(fname, &args);
+            let r2 = c2.call_raw(fname, &args);
+            match (r0, r2) {
+                (Ok(v0), Ok(v2)) => {
+                    calls_verified += 1;
+                    if !vals_bit_equal(&v0, &v2) {
+                        return Err(format!(
+                            "{label}: multi-step RETURN MISMATCH at step {step} in '{fname}'({args:?}): -O0={v0:?}, -O2={v2:?}"
+                        ));
+                    }
+                    if c0.all_memory_bytes()? != c2.all_memory_bytes()? {
+                        return Err(format!(
+                            "{label}: multi-step LINEAR MEMORY MISMATCH at step {step} after '{fname}'({args:?})"
+                        ));
+                    }
+                    if has_state {
+                        c0.set_fuel(cfg.fuel_per_call)?;
+                        c2.set_fuel(cfg.fuel_per_call)?;
+                        if c0.state_hash()? != c2.state_hash()? {
+                            return Err(format!(
+                                "{label}: multi-step STATE HASH MISMATCH at step {step} after '{fname}'({args:?})"
+                            ));
+                        }
+                        state_hashes_matched += 1;
+                    }
+                }
+                (Err(e0), Err(e2)) => {
+                    let k0 = classify_trap(&e0);
+                    let k2 = classify_trap(&e2);
+                    if k0 == "out_of_fuel" || k2 == "out_of_fuel" {
+                        break;
+                    }
+                    calls_verified += 1;
+                    if k0 != k2 {
+                        return Err(format!(
+                            "{label}: multi-step TRAP KIND MISMATCH at step {step} in '{fname}'({args:?}): -O0={k0}, -O2={k2}"
+                        ));
+                    }
+                    traps_matched += 1;
+                    break;
+                }
+                (Ok(_), Err(e2)) if classify_trap(&e2) == "out_of_fuel" => break,
+                (Err(e0), Ok(_)) if classify_trap(&e0) == "out_of_fuel" => break,
+                (Ok(v0), Err(e2)) => {
+                    return Err(format!(
+                        "{label}: multi-step -O0 returned {v0:?} but -O2 TRAPPED at step {step} in '{fname}'({args:?}): {e2}"
+                    ));
+                }
+                (Err(e0), Ok(v2)) => {
+                    return Err(format!(
+                        "{label}: multi-step -O0 TRAPPED ({e0}) but -O2 returned {v2:?} at step {step} in '{fname}'({args:?})"
                     ));
                 }
             }

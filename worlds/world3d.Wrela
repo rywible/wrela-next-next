@@ -72,9 +72,11 @@ state buffer diff_smell[1024]: i32;
 scratch buffer diff_tmp[1024]: i32;
 scratch buffer diff_solid[1024]: i32;
 
-// Previous first-person eye frame for event-change stream (`eye_event[192]`)
-state buffer prev_eye_depth[192]: i32;
-state buffer prev_eye_shade[192]: i32;
+// Previous first-person eye frame for event-change stream (`eye_event[192]`) — observer-only scratch
+// so `observe()` / `render_eyes()` NEVER mutates the physical `state` segment or `state_hash`.
+scratch buffer prev_eye_depth[192]: i32;
+scratch buffer prev_eye_shade[192]: i32;
+scratch buffer obs_meta[4]: i32;
 
 // Per-ray transient hit record: [0]=t_q16, [1]=mat, [2]=shade, [3..6]=nx,ny,nz, [6..9]=obj_vx,obj_vy,obj_vz
 scratch buffer ray_hit[9]: i32;
@@ -279,6 +281,7 @@ export fn reset_world() {
     world_state[29] = law_cfg[1];
     world_state[30] = law_cfg[2];
     world_state[31] = 0;
+    obs_meta[0] = 0;
     // Embodied drone initial pose at (start_dx, start_dy, start_dz) (default (0, 1.50m, 0.60m)), facing +Z
     let start_dx: i32 = sense_cfg2[6];
     let start_dy: i32 = select(sense_cfg2[7] > 0, sense_cfg2[7], AGENT_Y);
@@ -2636,7 +2639,7 @@ export fn render_eyes() -> i32 {
     let eye_ox: i32 = select(is_drone != 0, world_state[32], 0);
     let eye_oy: i32 = select(is_drone != 0, world_state[33], AGENT_Y);
     let eye_oz: i32 = select(is_drone != 0, world_state[34], AGENT_Z);
-    let has_prev: i32 = world_state[31];
+    let has_prev: i32 = obs_meta[0];
 
     let mut ball_rays: i32 = 0;
     let mut goal_rays: i32 = 0;
@@ -2710,7 +2713,7 @@ export fn render_eyes() -> i32 {
         }
         py += 1;
     }
-    world_state[31] = 1;
+    obs_meta[0] = 1;
 
     // Honest proprioception ONLY (no oracle coordinates!)
     proprio[0] = world_state[22]; // tick

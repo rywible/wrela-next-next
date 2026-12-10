@@ -32,12 +32,12 @@ fn dot_i32(a: &[i32], b: &[i32], n: i32) -> i32 {
     sum
 }
 
-// Reusable in-place reversible transform over a mutable typed slice.
+// Reusable in-place reversible transform over provably disjoint elements of a mutable typed slice.
 @reversible
-fn slice_feistel(buf: &mut [i32], i: i32, j: i32, key: i32) {
-    buf[i] ^= (buf[j] + key);
-    buf[j] += (buf[i] ^ 0x1357);
-    swap(buf[i], buf[j]);
+fn slice_feistel(buf: &mut [i32], key: i32) {
+    buf[0] ^= (buf[1] + key);
+    buf[1] += (buf[0] ^ 0x1357);
+    swap(buf[0], buf[1]);
 }
 
 // Struct-returning `if`-expression on typed struct slices.
@@ -85,8 +85,8 @@ export fn run_slice_demo() -> i32 {
     // Reversible roundtrip on slice row 0
     let before0: i32 = rows[0][0];
     let before1: i32 = rows[0][1];
-    slice_feistel(&mut rows[0], 0, 1, 99);
-    inv_slice_feistel(&mut rows[0], 0, 1, 99);
+    slice_feistel(&mut rows[0], 99);
+    inv_slice_feistel(&mut rows[0], 99);
     let rev_err: i32 = (rows[0][0] ^ before0) | (rows[0][1] ^ before1);
     d + rev_err
 }

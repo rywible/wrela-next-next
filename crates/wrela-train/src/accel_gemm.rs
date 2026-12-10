@@ -1,16 +1,15 @@
-//! Apple M4 AMX Hardware-Accelerated GEMM (`Accelerate.framework` `cblas_sgemm`)
-//! & Batched GEMM `W(F4)` (`0.6875 b/e`) / Ternary (`1.585 b/e`) Quantizers.
+//! Optional Hardware-Accelerated GEMM (`Accelerate.framework` `cblas_sgemm` behind `--features accelerate`)
+//! & Pure-Rust `rayon` GEMM + Batched `W(F4)` (`0.6875 b/e`) / Ternary (`1.585 b/e`) Quantizers.
 //!
-//! On macOS Apple Silicon (M4), links directly to Apple's system `Accelerate.framework`
-//! with ZERO external crate dependencies, driving the M4 AMX matrix coprocessor at
-//! ~1.5–2.5+ TFLOPS FP32. Includes a clean `rayon` CPU fallback for non-macOS targets.
+//! Default builds use 100% pure-Rust `rayon` GEMM with zero native FFI.
+//! On macOS with `--features accelerate`, links to system `Accelerate.framework` `cblas_sgemm`.
 //!
 //! Key algorithmic innovation for `W(F4)` at `10M+` parameters:
 //!   Instead of a scalar loop over 1,024 codewords per 16-element block, we tile
-//!   `W` into `[chunk_blocks x 16]` blocks and run ONE AMX `cblas_sgemm`:
+//!   `W` into `[chunk_blocks x 16]` blocks and run ONE batched `sgemm`:
 //!       `dots [chunk_blocks x 1024] = W_blocks [chunk_blocks x 16] @ CB_T [16 x 1024]`
 //!   followed by parallel `rayon` row-wise argmax of `(dot^2) * inv_norm2[k]` and exact
-//!   optimal row-scale computation — quantizing 10M parameters to `W(F4)` in ~15–25 ms!
+//!   optimal row-scale computation.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -19,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::quant::{wf4_codebook, QuantMode, QuantizedMatrix};
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn cblas_sgemm(
@@ -40,11 +39,11 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
 const CBLAS_ROW_MAJOR: i32 = 101;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
 const CBLAS_NO_TRANS: i32 = 111;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
 const CBLAS_TRANS: i32 = 112;
 
 /// Row-major FP32 general matrix multiplication:
@@ -73,7 +72,7 @@ pub fn accel_sgemm(
     debug_assert_eq!(b.len(), k * n);
     debug_assert_eq!(c.len(), m * n);
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
     unsafe {
         let ta = if trans_a { CBLAS_TRANS } else { CBLAS_NO_TRANS };
         let tb = if trans_b { CBLAS_TRANS } else { CBLAS_NO_TRANS };
@@ -98,30 +97,33 @@ pub fn accel_sgemm(
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", feature = "accelerate")))]
     {
         c.par_chunks_mut(n).enumerate().for_each(|(i, c_row)| {
-            if beta == 0.0 {
-                for x in c_row.iter_mut() {
-                    *x = 0.0;
-                }
-            } else if beta != 1.0 {
-                for x in c_row.iter_mut() {
-                    *x *= beta;
+            let mut acc = vec![0.0f64; n];
+            if beta != 0.0 {
+                let b64 = beta as f64;
+                for j in 0..n {
+                    acc[j] = (c_row[j] as f64) * b64;
                 }
             }
+            let alpha64 = alpha as f64;
             for p in 0..k {
-                let a_val = alpha * if trans_a { a[p * m + i] } else { a[i * k + p] };
+                let a_val = alpha64
+                    * (if trans_a { a[p * m + i] } else { a[i * k + p] }) as f64;
                 if !trans_b {
                     let b_row = &b[p * n..(p + 1) * n];
                     for j in 0..n {
-                        c_row[j] += a_val * b_row[j];
+                        acc[j] += a_val * (b_row[j] as f64);
                     }
                 } else {
                     for j in 0..n {
-                        c_row[j] += a_val * b[j * k + p];
+                        acc[j] += a_val * (b[j * k + p] as f64);
                     }
                 }
+            }
+            for j in 0..n {
+                c_row[j] = acc[j] as f32;
             }
         });
     }
@@ -147,7 +149,7 @@ fn wf4_codebook_unit_f32_t() -> &'static [f32] {
     })
 }
 
-/// Fast Apple M4 AMX-accelerated `W(F4)` (`0.6875 b/e`) quantization matching `quant::quantize_matrix`
+/// Fast batched-GEMM `W(F4)` (`0.6875 b/e`) quantization matching `quant::quantize_matrix`
 /// bit-for-bit on codeword selection, signs, and per-row optimal scales!
 pub fn quantize_wf4_gemm(w: &[f32], rows: usize, cols: usize) -> (QuantizedMatrix, Vec<f32>) {
     let cb = wf4_codebook();
@@ -203,7 +205,7 @@ pub fn quantize_wf4_gemm(w: &[f32], rows: usize, cols: usize) -> (QuantizedMatri
             }
         }
 
-        // ONE AMX GEMM call computes ALL `n_blk x 1024` inner products simultaneously!
+        // ONE batched GEMM call computes ALL `n_blk x 1024` inner products simultaneously!
         accel_sgemm(
             n_blk,
             n_cb,
@@ -424,12 +426,12 @@ pub struct HardwareTelemetry {
     pub ternary_10m_quant_ms: f64,
 }
 
-/// Measure real sustained Apple M4 AMX `sgemm` GFLOPS and 10,000,000-param `W(F4)` + Ternary quantization ms.
+/// Measure sustained `sgemm` GFLOPS and 10,000,000-param `W(F4)` + Ternary quantization ms.
 pub fn benchmark_m4_hardware() -> HardwareTelemetry {
-    let backend = if cfg!(target_os = "macos") {
-        "Apple M4 AMX (Accelerate cblas_sgemm)".to_string()
+    let backend = if cfg!(all(target_os = "macos", feature = "accelerate")) {
+        "macOS Accelerate cblas_sgemm".to_string()
     } else {
-        "Rayon CPU Fallback".to_string()
+        "Pure-Rust Rayon CPU GEMM".to_string()
     };
 
     // 1. Sustained FP32 SGEMM throughput (1024 x 1024 x 1024 x 6 runs)
@@ -459,7 +461,7 @@ pub fn benchmark_m4_hardware() -> HardwareTelemetry {
         .collect();
     let mut deq = vec![0.0f32; rows * cols];
 
-    // Warmup codebook + AMX
+    // Warmup codebook + GEMM backend
     quantize_dequant_into(&w10m[..2000 * 64], 64, 2000, QuantMode::WF4, &mut deq[..2000 * 64]);
 
     let tw = Instant::now();
