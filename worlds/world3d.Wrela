@@ -1,0 +1,641 @@
+// worlds/world3d.Wrela — Deterministic integer-only 3D physics room & raycast eye renderer.
+// 0 FP, 0 DIV/REM, 0 external imports. Fixed-point Q16 meters (65536 = 1.0 m), dt = 1/32 s.
+//
+// Room dimensions:
+//   X in [-4.0, +4.0] m  ([-262144, +262144])
+//   Y in [ 0.0, +4.0] m  ([      0, +262144])
+//   Z in [ 0.0, +8.0] m  ([      0, +524288])
+
+use "../std/math.Wrela";
+
+const ONE: i32 = 65536;
+const ROOM_HALF_X: i32 = 262144; // 4.0 m
+const ROOM_MAX_Y: i32 = 262144;  // 4.0 m
+const ROOM_MAX_Z: i32 = 524288;  // 8.0 m
+const BALL_R: i32 = 16384;       // 0.25 m
+const AGENT_Y: i32 = 98304;      // 1.50 m eye height
+const AGENT_Z: i32 = 39322;      // 0.60 m from front wall
+
+// Persistent world state (contiguous segment: auto-exports state_ptr, state_len, state_hash)
+// [0..3]  ball x, y, z
+// [3..6]  ball vx, vy, vz
+// [6..9]  goal gx, gz, goal_radius
+// [9..13] barrier bx0, bx1, by1, bz0  (bz1 = bz0 + 26214)
+// [13..16] ramp rx0, rx1, ramp_slope_q16 (active for z in [144179, 275251])
+// [16..20] physics: gravity_y, wind_x, restitution_q16, drag_q16
+// [20..24] agent_yaw, launched, tick, ball_bounces
+// [24..28] last_cmd_yaw, last_cmd_pitch, last_cmd_speed, effective_aim_yaw
+state buffer world_state[28]: i32;
+
+// Host-written inputs (compile-time read-only inside .Wrela)
+// reset_cfg[0..16]:
+//   0: ball_x, 1: ball_y, 2: ball_z, 3: ball_vx, 4: ball_vy, 5: ball_vz
+//   6: goal_x, 7: goal_z, 8: goal_r
+//   9: barrier_x0, 10: barrier_x1, 11: barrier_y1, 12: barrier_z0
+//   13: gravity_y, 14: wind_x, 15: restitution_q16
+// reset_cfg2[0..4]:
+//   0: drag_q16, 1: ramp_x0, 2: ramp_x1, 3: ramp_slope_q16
+input buffer reset_cfg[16]: i32;
+input buffer reset_cfg2[4]: i32;
+
+// agent_cmd[0..4]: 0: cmd_kind (0=observe/look, 1=launch), 1: yaw_bam, 2: pitch_bam, 3: speed_q16
+input buffer agent_cmd[4]: i32;
+
+// perturb_cfg[0..4]: 0: motor_yaw_bias_bam, 1: cam_yaw_offset_bam, 2: motor_speed_scale_q16, 3: unused
+input buffer perturb_cfg[4]: i32;
+
+// First-person eye outputs (16 x 12 = 192 rays)
+output buffer eye_depth[192]: i32;
+output buffer eye_mat[192]: i32;
+output buffer eye_shade[192]: i32;
+
+// External third-person mirror camera outputs (16 x 12 = 192 rays, shows agent body + true aim)
+output buffer mirror_depth[192]: i32;
+output buffer mirror_mat[192]: i32;
+output buffer mirror_shade[192]: i32;
+
+// Honest proprioception ONLY (zero oracle object coordinates)
+// [0]: tick, [1]: launched, [2]: cmd_yaw, [3]: cmd_pitch, [4]: cmd_speed,
+// [5]: ball_rays_seen, [6]: goal_rays_seen, [7]: min_ball_depth_q12
+output buffer proprio[8]: i32;
+
+// Host-side evaluation metrics ONLY (never fed to agent policies)
+// [0..3]: ball x, y, z, [3]: dist_to_goal_q16, [4]: hit_goal (0/1), [5]: ball_bounces
+output buffer eval_metrics[6]: i32;
+
+inline fn q16_mul(a: i32, b: i32) -> i32 {
+    i32((i64(a) * i64(b)) >> 16)
+}
+
+inline fn q14_to_q16(v: i32) -> i32 {
+    v << 2
+}
+
+fn vec3_norm_q16(x: i32, y: i32, z: i32) -> i32 {
+    let n2: i64 = i64(x) * i64(x) + i64(y) * i64(y) + i64(z) * i64(z);
+    let len: i32 = i32(isqrt64_exact(n2));
+    if len < 64 { 64 } else { len }
+}
+
+@init
+export fn init_world() {
+    init_math_tables();
+}
+
+export fn reset_world() {
+    let mut i: i32 = 0;
+    while i < 13 {
+        world_state[i] = reset_cfg[i];
+        i += 1;
+    }
+    // Ramp parameters
+    world_state[13] = reset_cfg2[1];
+    world_state[14] = reset_cfg2[2];
+    world_state[15] = reset_cfg2[3];
+    // Physics parameters
+    world_state[16] = reset_cfg[13]; // gravity_y
+    world_state[17] = reset_cfg[14]; // wind_x
+    world_state[18] = reset_cfg[15]; // restitution_q16
+    world_state[19] = select(reset_cfg2[0] > 0, reset_cfg2[0], 65208); // drag (~0.995)
+    // Agent & counters
+    world_state[20] = 0;
+    world_state[21] = 0;
+    world_state[22] = 0;
+    world_state[23] = 0;
+    world_state[24] = 0;
+    world_state[25] = 0;
+    world_state[26] = 0;
+    world_state[27] = 0;
+    update_eval_metrics();
+}
+
+fn update_eval_metrics() {
+    let bx: i32 = world_state[0];
+    let by: i32 = world_state[1];
+    let bz: i32 = world_state[2];
+    let gx: i32 = world_state[6];
+    let gz: i32 = world_state[7];
+    let gr: i32 = world_state[8];
+    let dx: i64 = i64(bx - gx);
+    let dz: i64 = i64(bz - gz);
+    let dist: i32 = i32(isqrt64_exact(dx * dx + dz * dz));
+    eval_metrics[0] = bx;
+    eval_metrics[1] = by;
+    eval_metrics[2] = bz;
+    eval_metrics[3] = dist;
+    eval_metrics[4] = select(dist <= gr && by <= (BALL_R + 16384), 1, 0);
+    eval_metrics[5] = world_state[23];
+}
+
+// Advance deterministic 3D rigid-ball physics by one 1/32 s tick.
+export fn step_physics() -> i32 {
+    // Handle agent launch command (irreversible once fired!)
+    let cmd_kind: i32 = agent_cmd[0];
+    let cmd_yaw: i32 = agent_cmd[1];
+    let cmd_pitch: i32 = agent_cmd[2];
+    let cmd_speed: i32 = agent_cmd[3];
+
+    world_state[20] = cmd_yaw;
+    world_state[24] = cmd_yaw;
+    world_state[25] = cmd_pitch;
+    world_state[26] = cmd_speed;
+
+    let motor_bias: i32 = perturb_cfg[0];
+    let speed_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
+    let eff_yaw: i32 = cmd_yaw + motor_bias;
+    world_state[27] = eff_yaw;
+
+    if cmd_kind == 1 && world_state[21] == 0 {
+        world_state[21] = 1; // Irreversible launch committed
+        let eff_speed: i32 = q16_mul(cmd_speed, speed_scale);
+        let sy: i32 = q14_to_q16(sin_c1_q14(eff_yaw));
+        let cy: i32 = q14_to_q16(cos_c1_q14(eff_yaw));
+        let sp: i32 = q14_to_q16(sin_c1_q14(cmd_pitch));
+        let cp: i32 = q14_to_q16(cos_c1_q14(cmd_pitch));
+        // Forward is +Z, right is +X, up is +Y
+        let horiz: i32 = q16_mul(eff_speed, cp);
+        world_state[0] = 0;
+        world_state[1] = 65536; // Launch from 1.0 m height
+        world_state[2] = 65536; // 1.0 m in front of agent
+        world_state[3] = q16_mul(horiz, sy);
+        world_state[4] = q16_mul(eff_speed, sp);
+        world_state[5] = q16_mul(horiz, cy);
+    }
+
+    let mut x: i32 = world_state[0];
+    let mut y: i32 = world_state[1];
+    let mut z: i32 = world_state[2];
+    let mut vx: i32 = world_state[3];
+    let mut vy: i32 = world_state[4];
+    let mut vz: i32 = world_state[5];
+
+    let grav_y: i32 = world_state[16];
+    let wind_x: i32 = world_state[17];
+    let rest: i32 = world_state[18];
+    let drag: i32 = world_state[19];
+    let mut bounces: i32 = world_state[23];
+
+    // Semi-implicit Euler integration with dt = 1/32 s (>> 5)
+    vx = q16_mul(vx + (wind_x >> 5), drag);
+    vy = q16_mul(vy + (grav_y >> 5), drag);
+    vz = q16_mul(vz, drag);
+
+    x = x + (vx >> 5);
+    y = y + (vy >> 5);
+    z = z + (vz >> 5);
+
+    // Floor collision (y = BALL_R) + rolling friction
+    if y < BALL_R {
+        y = BALL_R;
+        if vy < -4096 {
+            vy = 0 - q16_mul(vy, rest);
+            bounces += 1;
+        } else {
+            vy = 0;
+            // Floor friction when rolling
+            vx = q16_mul(vx, 63570); // ~0.97
+            vz = q16_mul(vz, 63570);
+        }
+    }
+    // Ceiling collision
+    let max_y: i32 = ROOM_MAX_Y - BALL_R;
+    if y > max_y {
+        y = max_y;
+        if vy > 0 {
+            vy = 0 - q16_mul(vy, rest);
+            bounces += 1;
+        }
+    }
+    // Side walls (X in [-ROOM_HALF_X + BALL_R, +ROOM_HALF_X - BALL_R])
+    let max_x: i32 = ROOM_HALF_X - BALL_R;
+    if x < (0 - max_x) {
+        x = 0 - max_x;
+        if vx < 0 {
+            vx = 0 - q16_mul(vx, rest);
+            bounces += 1;
+        }
+    }
+    if x > max_x {
+        x = max_x;
+        if vx > 0 {
+            vx = 0 - q16_mul(vx, rest);
+            bounces += 1;
+        }
+    }
+    // Front/back walls (Z in [BALL_R, ROOM_MAX_Z - BALL_R])
+    let max_z: i32 = ROOM_MAX_Z - BALL_R;
+    if z < BALL_R {
+        z = BALL_R;
+        if vz < 0 {
+            vz = 0 - q16_mul(vz, rest);
+            bounces += 1;
+        }
+    }
+    if z > max_z {
+        z = max_z;
+        if vz > 0 {
+            vz = 0 - q16_mul(vz, rest);
+            bounces += 1;
+        }
+    }
+
+    // Sloped 3D ramp wedge: x in [rx0, rx1], z in [144179, 275251] (2.2m .. 4.2m)
+    let rx0: i32 = world_state[13];
+    let rx1: i32 = world_state[14];
+    let rslope: i32 = world_state[15];
+    if rslope != 0 && x >= rx0 && x <= rx1 && z >= 144179 && z <= 275251 {
+        let ramp_y: i32 = q16_mul(x - rx0, rslope);
+        if ramp_y > 0 && y < (ramp_y + BALL_R) {
+            y = ramp_y + BALL_R;
+            // Reflect velocity across ramp normal (-rslope, 1, 0) / sqrt(1 + rslope^2)
+            let inv_n: i32 = inv_q16(vec3_norm_q16(rslope, ONE, 0));
+            let nx: i32 = 0 - q16_mul(rslope, inv_n);
+            let ny: i32 = q16_mul(ONE, inv_n);
+            let vn: i32 = q16_mul(vx, nx) + q16_mul(vy, ny);
+            if vn < 0 {
+                let imp: i32 = q16_mul(ONE + rest, vn);
+                vx = vx - q16_mul(imp, nx);
+                vy = vy - q16_mul(imp, ny);
+                bounces += 1;
+            }
+        }
+    }
+
+    // Solid 3D barrier/occluder AABB: [bx0, bx1] x [0, by1] x [bz0, bz0 + 26214]
+    let bx0: i32 = world_state[9];
+    let bx1: i32 = world_state[10];
+    let by1: i32 = world_state[11];
+    let bz0: i32 = world_state[12];
+    let bz1: i32 = bz0 + 26214;
+    if by1 > 0 && bx1 > bx0 {
+        let ex0: i32 = bx0 - BALL_R;
+        let ex1: i32 = bx1 + BALL_R;
+        let ey1: i32 = by1 + BALL_R;
+        let ez0: i32 = bz0 - BALL_R;
+        let ez1: i32 = bz1 + BALL_R;
+        if x > ex0 && x < ex1 && y < ey1 && z > ez0 && z < ez1 {
+            // Push out along minimum penetration axis
+            let px0: i32 = x - ex0;
+            let px1: i32 = ex1 - x;
+            let pz0: i32 = z - ez0;
+            let pz1: i32 = ez1 - z;
+            let py1: i32 = ey1 - y;
+            let min_x: i32 = min(px0, px1);
+            let min_z: i32 = min(pz0, pz1);
+            if min_z <= min_x && min_z <= py1 {
+                if pz0 < pz1 {
+                    z = ez0;
+                    if vz > 0 { vz = 0 - q16_mul(vz, rest); bounces += 1; }
+                } else {
+                    z = ez1;
+                    if vz < 0 { vz = 0 - q16_mul(vz, rest); bounces += 1; }
+                }
+            } else if min_x <= py1 {
+                if px0 < px1 {
+                    x = ex0;
+                    if vx > 0 { vx = 0 - q16_mul(vx, rest); bounces += 1; }
+                } else {
+                    x = ex1;
+                    if vx < 0 { vx = 0 - q16_mul(vx, rest); bounces += 1; }
+                }
+            } else {
+                y = ey1;
+                if vy < 0 { vy = 0 - q16_mul(vy, rest); bounces += 1; }
+            }
+        }
+    }
+
+    world_state[0] = x;
+    world_state[1] = y;
+    world_state[2] = z;
+    world_state[3] = vx;
+    world_state[4] = vy;
+    world_state[5] = vz;
+    world_state[22] = world_state[22] + 1;
+    world_state[23] = bounces;
+
+    update_eval_metrics();
+    world_state[22]
+}
+
+// Helper: Kay-Kajiya 3D AABB slab intersection (0 divisions using precomputed inv_d).
+// Returns hit distance `t` in Q16, or `2097152` (miss).
+fn ray_aabb_t(
+    rox: i32, roy: i32, roz: i32,
+    idx: i32, idy: i32, idz: i32,
+    x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32
+) -> i32 {
+    let tx0: i32 = q16_mul(x0 - rox, idx);
+    let tx1: i32 = q16_mul(x1 - rox, idx);
+    let mut tmin: i32 = min(tx0, tx1);
+    let mut tmax: i32 = max(tx0, tx1);
+
+    let ty0: i32 = q16_mul(y0 - roy, idy);
+    let ty1: i32 = q16_mul(y1 - roy, idy);
+    tmin = max(tmin, min(ty0, ty1));
+    tmax = min(tmax, max(ty0, ty1));
+
+    let tz0: i32 = q16_mul(z0 - roz, idz);
+    let tz1: i32 = q16_mul(z1 - roz, idz);
+    tmin = max(tmin, min(tz0, tz1));
+    tmax = min(tmax, max(tz0, tz1));
+
+    if tmax >= max(tmin, 1024) && tmin > 0 {
+        tmin
+    } else {
+        2097152
+    }
+}
+
+// Cast a single 3D ray and write `(depth_q12, mat_id, shade_u8)` into target slices at `pix`.
+// `show_agent_body = 1` for the third-person mirror camera so the agent can see its own body & aim!
+fn trace_ray(
+    rox: i32, roy: i32, roz: i32,
+    dx: i32, dy: i32, dz: i32,
+    show_agent_body: i32,
+    out_depth: &mut [i32],
+    out_mat: &mut [i32],
+    out_shade: &mut [i32],
+    pix: i32
+) -> i32 {
+    let idx: i32 = inv_q16_fast(dx);
+    let idy: i32 = inv_q16_fast(dy);
+    let idz: i32 = inv_q16_fast(dz);
+
+    let mut best_t: i32 = 2097152; // 32 m max
+    let mut best_mat: i32 = 0;
+    let mut best_shade: i32 = 40;
+
+    // 1. Floor (y = 0) & goal ring
+    if dy < -64 {
+        let tf: i32 = q16_mul(0 - roy, idy);
+        if tf > 1024 && tf < best_t {
+            let hx: i32 = rox + q16_mul(dx, tf);
+            let hz: i32 = roz + q16_mul(dz, tf);
+            if hx >= (0 - ROOM_HALF_X) && hx <= ROOM_HALF_X && hz >= 0 && hz <= ROOM_MAX_Z {
+                best_t = tf;
+                let gdx: i64 = i64(hx - world_state[6]);
+                let gdz: i64 = i64(hz - world_state[7]);
+                let gr: i64 = i64(world_state[8]);
+                if (gdx * gdx + gdz * gdz) <= (gr * gr) {
+                    best_mat = 5; // Goal target cup
+                    best_shade = 235;
+                } else {
+                    let chk: i32 = ((hx >> 16) ^ (hz >> 16)) & 1;
+                    best_mat = select(chk == 0, 1, 2);
+                    best_shade = select(chk == 0, 175, 120);
+                }
+            }
+        }
+    }
+
+    // 2. Ceiling (y = ROOM_MAX_Y)
+    if dy > 64 {
+        let tc: i32 = q16_mul(ROOM_MAX_Y - roy, idy);
+        if tc > 1024 && tc < best_t {
+            best_t = tc;
+            best_mat = 0;
+            best_shade = 90;
+        }
+    }
+
+    // 3. Back wall (z = ROOM_MAX_Z) & front wall (z = 0)
+    if dz > 64 {
+        let tz: i32 = q16_mul(ROOM_MAX_Z - roz, idz);
+        if tz > 1024 && tz < best_t {
+            best_t = tz;
+            best_mat = 3;
+            best_shade = 150;
+        }
+    } else if dz < -64 {
+        let tz: i32 = q16_mul(0 - roz, idz);
+        if tz > 1024 && tz < best_t {
+            best_t = tz;
+            best_mat = 3;
+            best_shade = 110;
+        }
+    }
+
+    // 4. Left / Right walls (x = +/- ROOM_HALF_X)
+    if dx > 64 {
+        let tx: i32 = q16_mul(ROOM_HALF_X - rox, idx);
+        if tx > 1024 && tx < best_t {
+            best_t = tx;
+            best_mat = 3;
+            best_shade = 135;
+        }
+    } else if dx < -64 {
+        let tx: i32 = q16_mul((0 - ROOM_HALF_X) - rox, idx);
+        if tx > 1024 && tx < best_t {
+            best_t = tx;
+            best_mat = 3;
+            best_shade = 125;
+        }
+    }
+
+    // 5. Solid barrier / occluder box
+    let by1: i32 = world_state[11];
+    if by1 > 0 && world_state[10] > world_state[9] {
+        let tb: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            world_state[9], world_state[10], 0, by1, world_state[12], world_state[12] + 26214
+        );
+        if tb < best_t {
+            best_t = tb;
+            best_mat = 6;
+            best_shade = 165;
+        }
+    }
+
+    // 6. Sloped ramp proxy AABB
+    let rx0: i32 = world_state[13];
+    let rx1: i32 = world_state[14];
+    let rslope: i32 = world_state[15];
+    if rslope != 0 && rx1 > rx0 {
+        let rh: i32 = max(16384, q16_mul(rx1 - rx0, abs(rslope)));
+        let tr: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            rx0, rx1, 0, rh, 144179, 275251
+        );
+        if tr < best_t {
+            best_t = tr;
+            best_mat = 7;
+            best_shade = 190;
+        }
+    }
+
+    // 7. In-room 3D computer desk & terminal monitor on the left-front wall
+    let td: i32 = ray_aabb_t(
+        rox, roy, roz, idx, idy, idz,
+        -229376, -131072, 39322, 117965, 78643, 104858
+    );
+    if td < best_t {
+        best_t = td;
+        best_mat = 8; // In-world computer screen
+        best_shade = 220;
+    }
+
+    // 8. External mirror only: render agent's own body & true aim turret indicator!
+    if show_agent_body != 0 {
+        let ta: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            -19661, 19661, 0, 117965, 19661, 58982
+        );
+        if ta < best_t {
+            best_t = ta;
+            best_mat = 9; // Agent body
+            best_shade = 200;
+        }
+        // Aim pointer sphere 0.6 m in front of agent along effective aim yaw!
+        let eff_yaw: i32 = world_state[27];
+        let ax: i32 = q16_mul(39322, q14_to_q16(sin_c1_q14(eff_yaw)));
+        let az: i32 = AGENT_Z + q16_mul(39322, q14_to_q16(cos_c1_q14(eff_yaw)));
+        let ocx: i32 = rox - ax;
+        let ocy: i32 = roy - 65536;
+        let ocz: i32 = roz - az;
+        let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
+        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 2048;
+        let disc: i64 = ((b * b) >> 16) - c;
+        if disc >= 0 {
+            let t_aim: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
+            if t_aim > 1024 && t_aim < best_t {
+                best_t = t_aim;
+                best_mat = 10; // Agent effective aim beacon (reveals motor bias in mirror!)
+                best_shade = 250;
+            }
+        }
+    }
+
+    // 9. Exact analytic ray-sphere intersection with the 3D ball!
+    let ocx: i32 = rox - world_state[0];
+    let ocy: i32 = roy - world_state[1];
+    let ocz: i32 = roz - world_state[2];
+    let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
+    let r2_q16: i64 = (i64(BALL_R) * i64(BALL_R)) >> 16;
+    let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - r2_q16;
+    let disc: i64 = ((b * b) >> 16) - c;
+    if disc >= 0 {
+        let sq: i64 = isqrt64_exact(disc << 16);
+        let ts: i32 = i32((0 - b) - sq);
+        if ts > 1024 && ts < best_t {
+            best_t = ts;
+            best_mat = 4; // Ball
+            // Surface normal Lambertian shade with overhead light (0.3, 0.9, -0.3)
+            let nx: i32 = ((rox + q16_mul(dx, ts)) - world_state[0]) << 2;
+            let ny: i32 = ((roy + q16_mul(dy, ts)) - world_state[1]) << 2;
+            let nz: i32 = ((roz + q16_mul(dz, ts)) - world_state[2]) << 2;
+            let nl: i32 = (q16_mul(nx, 19661) + q16_mul(ny, 58982) - q16_mul(nz, 19661)) >> 8;
+            best_shade = max(55, min(255, 110 + nl));
+        }
+    }
+
+    // Distance fog attenuation
+    let depth_q12: i32 = best_t >> 4;
+    let atten: i32 = max(16384, ONE - (best_t >> 4));
+    let final_shade: i32 = max(16, min(255, q16_mul(best_shade, atten)));
+
+    out_depth[pix] = depth_q12;
+    out_mat[pix] = best_mat;
+    out_shade[pix] = final_shade;
+    best_mat
+}
+
+// Render 16x12 first-person raycast eye view + honest proprioception.
+export fn render_eyes() -> i32 {
+    let cam_yaw: i32 = world_state[20] + perturb_cfg[1]; // hidden cam offset applied to eye rays
+    let sy: i32 = q14_to_q16(sin_c1_q14(cam_yaw));
+    let cy: i32 = q14_to_q16(cos_c1_q14(cam_yaw));
+
+    let mut ball_rays: i32 = 0;
+    let mut goal_rays: i32 = 0;
+    let mut min_ball_d: i32 = 65535;
+
+    let mut py: i32 = 0;
+    while py < 12 {
+        // Vertical FOV from +0.28 down to -0.52 (tilted slightly down toward room floor)
+        let vy_local: i32 = 18350 - py * 4800;
+        let mut px: i32 = 0;
+        while px < 16 {
+            // Horizontal FOV across [-0.60, +0.60]
+            let vx_local: i32 = (px * 5243) - 39322;
+            let vz_local: i32 = ONE;
+            // Rotate by cam_yaw around Y axis
+            let rdx: i32 = q16_mul(vx_local, cy) + q16_mul(vz_local, sy);
+            let rdy: i32 = vy_local;
+            let rdz: i32 = q16_mul(vz_local, cy) - q16_mul(vx_local, sy);
+            let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
+            let dx: i32 = q16_mul(rdx, inv_l);
+            let dy: i32 = q16_mul(rdy, inv_l);
+            let dz: i32 = q16_mul(rdz, inv_l);
+
+            let pix: i32 = (py << 4) + px;
+            let mat: i32 = trace_ray(
+                0, AGENT_Y, AGENT_Z,
+                dx, dy, dz,
+                0,
+                &mut eye_depth, &mut eye_mat, &mut eye_shade, pix
+            );
+            if mat == 4 {
+                ball_rays += 1;
+                if eye_depth[pix] < min_ball_d {
+                    min_ball_d = eye_depth[pix];
+                }
+            } else if mat == 5 {
+                goal_rays += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+
+    // Honest proprioception ONLY (no oracle coordinates!)
+    proprio[0] = world_state[22]; // tick
+    proprio[1] = world_state[21]; // launched
+    proprio[2] = world_state[24]; // commanded yaw
+    proprio[3] = world_state[25]; // commanded pitch
+    proprio[4] = world_state[26]; // commanded speed
+    proprio[5] = ball_rays;
+    proprio[6] = goal_rays;
+    proprio[7] = min_ball_d;
+    ball_rays
+}
+
+// Render 16x12 third-person ceiling mirror view (used ONLY when Curtain == ON).
+export fn render_mirror() -> i32 {
+    // External camera mounted at (2.4m, 3.0m, 4.0m) looking back toward agent (0, 0.9m, 0.6m) & room center
+    let rox: i32 = 157286;
+    let roy: i32 = 196608;
+    let roz: i32 = 262144;
+
+    // Camera basis: forward=(-0.54, -0.54, -0.64), right=(0.76, 0, -0.65), up=(-0.35, 0.84, -0.41)
+    let mut agent_rays: i32 = 0;
+    let mut py: i32 = 0;
+    while py < 12 {
+        let v: i32 = 24000 - py * 4400;
+        let mut px: i32 = 0;
+        while px < 16 {
+            let u: i32 = (px * 4800) - 36000;
+            let rdx: i32 = -35389 + q16_mul(u, 49807) + q16_mul(v, -22938);
+            let rdy: i32 = -35389 + q16_mul(v, 55050);
+            let rdz: i32 = -41943 + q16_mul(u, -42598) + q16_mul(v, -26870);
+            let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
+            let dx: i32 = q16_mul(rdx, inv_l);
+            let dy: i32 = q16_mul(rdy, inv_l);
+            let dz: i32 = q16_mul(rdz, inv_l);
+
+            let pix: i32 = (py << 4) + px;
+            let mat: i32 = trace_ray(
+                rox, roy, roz,
+                dx, dy, dz,
+                1,
+                &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
+            );
+            if mat == 9 || mat == 10 {
+                agent_rays += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    agent_rays
+}

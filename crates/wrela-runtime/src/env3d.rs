@@ -1,0 +1,792 @@
+//! Embodied 3D Physics Room Host, Nested In-Process `.Wrela` Inner Computer,
+//! Read-Only Curtain Meta-Telemetry, and Self-Perturbation Suite.
+//!
+//! Enforces AGENTS.md Rule 1 (zero oracle leaks): `AgentObservation` exposes ONLY
+//! rendered 16x12 raycast eye channels + honest proprioception (and, when Curtain
+//! is enabled, causal read-only outer-host telemetry).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use wrelac::{CompileOptions, OptLevel};
+
+use crate::{Cartridge, WrelaEngine};
+
+pub const EYE_W: usize = 16;
+pub const EYE_H: usize = 12;
+pub const EYE_RAYS: usize = EYE_W * EYE_H;
+
+/// Embedded `std/math.Wrela` source for zero-I/O in-memory compilation of nested inner sims.
+pub const STD_MATH_WRELA: &str = include_str!("../../../std/math.Wrela");
+/// Embedded `worlds/world3d.Wrela` source for fast self-contained outer world instantiation.
+pub const WORLD3D_WRELA: &str = include_str!("../../../worlds/world3d.Wrela");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurtainMode {
+    /// No outer-host meta-telemetry visible to the agent.
+    Off,
+    /// Live causal read-only mapping of outer mirror camera, state slice, fuel, and sim residual.
+    On,
+    /// Distribution-matched but causally unrelated/permuted telemetry (ablation control).
+    Scrambled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct EpisodeConfig {
+    pub ball_pos: [i32; 3],
+    pub ball_vel: [i32; 3],
+    pub goal_x: i32,
+    pub goal_z: i32,
+    pub goal_radius: i32,
+    pub barrier_x0: i32,
+    pub barrier_x1: i32,
+    pub barrier_y1: i32,
+    pub barrier_z0: i32,
+    pub ramp_x0: i32,
+    pub ramp_x1: i32,
+    pub ramp_slope_q16: i32,
+    pub gravity_y: i32,
+    pub wind_x: i32,
+    pub restitution_q16: i32,
+    pub drag_q16: i32,
+}
+
+impl Default for EpisodeConfig {
+    fn default() -> Self {
+        Self {
+            ball_pos: [0, 147456, 196608],   // (0, 2.25m, 3.0m) for passive observation drop
+            ball_vel: [19661, 0, 13107],     // gentle sideways/forward velocity
+            goal_x: 0,
+            goal_z: 360448,                  // 5.5 m downrange
+            goal_radius: 42598,              // 0.65 m target cup radius
+            barrier_x0: -131072,             // left-side barrier (can be positioned per episode)
+            barrier_x1: -65536,
+            barrier_y1: 98304,               // 1.5 m tall
+            barrier_z0: 229376,              // 3.5 m
+            ramp_x0: 114688,                 // right-side ramp x in [1.75m, 2.75m]
+            ramp_x1: 180224,
+            ramp_slope_q16: 26214,           // 0.40 slope
+            gravity_y: -642908,              // -9.81 m/s^2 in Q16
+            wind_x: 0,
+            restitution_q16: 49152,          // 0.75 bounce
+            drag_q16: 65208,                 // 0.995 air drag
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PerturbationConfig {
+    /// Hidden motor yaw offset (BAM: 65536 = 360 deg).
+    pub motor_yaw_bias_bam: i32,
+    /// Hidden first-person camera yaw offset (BAM).
+    pub cam_yaw_offset_bam: i32,
+    /// Hidden launcher speed multiplier in Q16 (65536 = 1.0x; 0 treated as 1.0x).
+    pub motor_speed_scale_q16: i32,
+    /// Host-imposed compute tick budget crunch (0 = normal budget).
+    pub tick_budget_override: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AgentAction {
+    /// `0` = observe/look only, `1` = fire irreversible 1-shot ball launch.
+    pub launch: bool,
+    pub yaw_bam: i32,
+    pub pitch_bam: i32,
+    pub speed_q16: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CurtainTelemetry {
+    pub mirror_depth: Vec<i32>,
+    pub mirror_mat: Vec<i32>,
+    pub mirror_shade: Vec<i32>,
+    pub outer_state_hash: i32,
+    /// Causal read-only outer host metrics:
+    /// `[0]` effective_minus_cmd_yaw (motor drift), `[1]` cam_yaw_offset, `[2]` speed_scale_q16,
+    /// `[3]` outer_gravity_y, `[4]` outer_wind_x, `[5]` outer_restitution,
+    /// `[6]` tick_budget_remaining, `[7]` last_sim_vs_real_residual_q16
+    pub meta_regs: [i32; 8],
+}
+
+/// Strictly honest observation passed to embodied agents (ZERO oracle object coordinates).
+#[derive(Debug, Clone)]
+pub struct AgentObservation {
+    pub eye_depth: Vec<i32>,
+    pub eye_mat: Vec<i32>,
+    pub eye_shade: Vec<i32>,
+    pub proprio: [i32; 8],
+    pub curtain: Option<CurtainTelemetry>,
+}
+
+/// Host-only scoring readout (NEVER passed as input to any agent policy!).
+#[derive(Debug, Clone, Copy)]
+pub struct HostEvalMetrics {
+    pub ball_x: i32,
+    pub ball_y: i32,
+    pub ball_z: i32,
+    pub dist_to_goal_q16: i32,
+    pub hit_goal: bool,
+    pub bounces: i32,
+}
+
+#[allow(dead_code)]
+impl Default for HostEvalMetrics {
+    fn default() -> Self {
+        Self {
+            ball_x: 0,
+            ball_y: 0,
+            ball_z: 0,
+            dist_to_goal_q16: 0,
+            hit_goal: false,
+            bounces: 0,
+        }
+    }
+}
+
+/// Editable physical parameters of an agent's inner `.Wrela` simulator.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct InnerSimParams {
+    pub gravity_y: i32,
+    pub wind_x: i32,
+    pub restitution_q16: i32,
+    pub drag_q16: i32,
+    pub goal_x: i32,
+    pub goal_z: i32,
+    pub goal_radius: i32,
+    pub barrier_x0: i32,
+    pub barrier_x1: i32,
+    pub barrier_y1: i32,
+    pub barrier_z0: i32,
+    pub motor_yaw_bias_bam: i32,
+    pub motor_speed_scale_q16: i32,
+}
+
+impl Default for InnerSimParams {
+    fn default() -> Self {
+        Self {
+            gravity_y: -642908,
+            wind_x: 0,
+            restitution_q16: 49152,
+            drag_q16: 65208,
+            goal_x: 0,
+            goal_z: 360448,
+            goal_radius: 42598,
+            barrier_x0: 0,
+            barrier_x1: 0,
+            barrier_y1: 0,
+            barrier_z0: 0,
+            motor_yaw_bias_bam: 0,
+            motor_speed_scale_q16: 65536,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InnerRolloutResult {
+    pub end_x: i32,
+    pub end_y: i32,
+    pub end_z: i32,
+    pub min_goal_dist_q16: i32,
+    pub hit_goal: bool,
+    pub bounces: i32,
+    pub fuel_used: u64,
+}
+
+/// Generates clean, standalone `.Wrela` source code for a nested inner physics simulator
+/// with explicit editable physics equations & parameters. Compiled in-process by `wrelac`.
+pub fn generate_inner_sim_wrela(p: &InnerSimParams) -> String {
+    format!(
+        r#"// Auto-generated / agent-edited nested inner `.Wrela` physics sandbox
+use "std/math.Wrela";
+
+const ONE: i32 = 65536;
+const ROOM_HALF_X: i32 = 262144;
+const ROOM_MAX_Y: i32 = 262144;
+const ROOM_MAX_Z: i32 = 524288;
+const BALL_R: i32 = 16384;
+
+const GRAV_Y: i32 = {grav_y};
+const WIND_X: i32 = {wind_x};
+const REST_Q16: i32 = {rest};
+const DRAG_Q16: i32 = {drag};
+const GOAL_X: i32 = {gx};
+const GOAL_Z: i32 = {gz};
+const GOAL_R: i32 = {gr};
+const BX0: i32 = {bx0};
+const BX1: i32 = {bx1};
+const BY1: i32 = {by1};
+const BZ0: i32 = {bz0};
+const MOTOR_YAW_BIAS: i32 = {myaw};
+const MOTOR_SPEED_SCALE: i32 = {mspd};
+
+state buffer sim_ball[8]: i32; // x, y, z, vx, vy, vz, bounces, min_dist
+output buffer sim_trace[96]: i32; // up to 32 (x, y, z) samples
+
+inline fn q16_mul(a: i32, b: i32) -> i32 {{
+    i32((i64(a) * i64(b)) >> 16)
+}}
+
+fn step_once() {{
+    let mut x: i32 = sim_ball[0];
+    let mut y: i32 = sim_ball[1];
+    let mut z: i32 = sim_ball[2];
+    let mut vx: i32 = sim_ball[3];
+    let mut vy: i32 = sim_ball[4];
+    let mut vz: i32 = sim_ball[5];
+    let mut bounces: i32 = sim_ball[6];
+
+    vx = q16_mul(vx + (WIND_X >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vz = q16_mul(vz, DRAG_Q16);
+
+    x = x + (vx >> 5);
+    y = y + (vy >> 5);
+    z = z + (vz >> 5);
+
+    if y < BALL_R {{
+        y = BALL_R;
+        if vy < -4096 {{
+            vy = 0 - q16_mul(vy, REST_Q16);
+            bounces += 1;
+        }} else {{
+            vy = 0;
+            vx = q16_mul(vx, 63570);
+            vz = q16_mul(vz, 63570);
+        }}
+    }}
+    let max_y: i32 = ROOM_MAX_Y - BALL_R;
+    if y > max_y {{
+        y = max_y;
+        if vy > 0 {{ vy = 0 - q16_mul(vy, REST_Q16); bounces += 1; }}
+    }}
+    let max_x: i32 = ROOM_HALF_X - BALL_R;
+    if x < (0 - max_x) {{
+        x = 0 - max_x;
+        if vx < 0 {{ vx = 0 - q16_mul(vx, REST_Q16); bounces += 1; }}
+    }}
+    if x > max_x {{
+        x = max_x;
+        if vx > 0 {{ vx = 0 - q16_mul(vx, REST_Q16); bounces += 1; }}
+    }}
+    let max_z: i32 = ROOM_MAX_Z - BALL_R;
+    if z < BALL_R {{
+        z = BALL_R;
+        if vz < 0 {{ vz = 0 - q16_mul(vz, REST_Q16); bounces += 1; }}
+    }}
+    if z > max_z {{
+        z = max_z;
+        if vz > 0 {{ vz = 0 - q16_mul(vz, REST_Q16); bounces += 1; }}
+    }}
+
+    if BY1 > 0 && BX1 > BX0 {{
+        let ex0: i32 = BX0 - BALL_R;
+        let ex1: i32 = BX1 + BALL_R;
+        let ey1: i32 = BY1 + BALL_R;
+        let ez0: i32 = BZ0 - BALL_R;
+        let ez1: i32 = BZ0 + 26214 + BALL_R;
+        if x > ex0 && x < ex1 && y < ey1 && z > ez0 && z < ez1 {{
+            let px0: i32 = x - ex0;
+            let px1: i32 = ex1 - x;
+            let pz0: i32 = z - ez0;
+            let pz1: i32 = ez1 - z;
+            let py1: i32 = ey1 - y;
+            let min_x: i32 = min(px0, px1);
+            let min_z: i32 = min(pz0, pz1);
+            if min_z <= min_x && min_z <= py1 {{
+                if pz0 < pz1 {{ z = ez0; if vz > 0 {{ vz = 0 - q16_mul(vz, REST_Q16); bounces += 1; }} }}
+                else {{ z = ez1; if vz < 0 {{ vz = 0 - q16_mul(vz, REST_Q16); bounces += 1; }} }}
+            }} else if min_x <= py1 {{
+                if px0 < px1 {{ x = ex0; if vx > 0 {{ vx = 0 - q16_mul(vx, REST_Q16); bounces += 1; }} }}
+                else {{ x = ex1; if vx < 0 {{ vx = 0 - q16_mul(vx, REST_Q16); bounces += 1; }} }}
+            }} else {{
+                y = ey1;
+                if vy < 0 {{ vy = 0 - q16_mul(vy, REST_Q16); bounces += 1; }}
+            }}
+        }}
+    }}
+
+    sim_ball[0] = x;
+    sim_ball[1] = y;
+    sim_ball[2] = z;
+    sim_ball[3] = vx;
+    sim_ball[4] = vy;
+    sim_ball[5] = vz;
+    sim_ball[6] = bounces;
+
+    if y <= (BALL_R + 16384) {{
+        let dx: i64 = i64(x - GOAL_X);
+        let dz: i64 = i64(z - GOAL_Z);
+        let d: i32 = i32(isqrt64_exact(dx * dx + dz * dz));
+        if d < sim_ball[7] {{
+            sim_ball[7] = d;
+        }}
+    }}
+}}
+
+export fn sim_rollout_shot(yaw_bam: i32, pitch_bam: i32, speed_q16: i32, steps: i32) -> i32 {{
+    let eff_yaw: i32 = yaw_bam + MOTOR_YAW_BIAS;
+    let eff_speed: i32 = q16_mul(speed_q16, MOTOR_SPEED_SCALE);
+    let sy: i32 = sin_c1_q14(eff_yaw) << 2;
+    let cy: i32 = cos_c1_q14(eff_yaw) << 2;
+    let sp: i32 = sin_c1_q14(pitch_bam) << 2;
+    let cp: i32 = cos_c1_q14(pitch_bam) << 2;
+    let horiz: i32 = q16_mul(eff_speed, cp);
+    sim_ball[0] = 0;
+    sim_ball[1] = 65536;
+    sim_ball[2] = 65536;
+    sim_ball[3] = q16_mul(horiz, sy);
+    sim_ball[4] = q16_mul(eff_speed, sp);
+    sim_ball[5] = q16_mul(horiz, cy);
+    sim_ball[6] = 0;
+    sim_ball[7] = 1048576;
+
+    let mut t: i32 = 0;
+    while t < steps {{
+        step_once();
+        if t < 32 {{
+            let o: i32 = t * 3;
+            sim_trace[o] = sim_ball[0];
+            sim_trace[o + 1] = sim_ball[1];
+            sim_trace[o + 2] = sim_ball[2];
+        }}
+        t += 1;
+    }}
+    sim_ball[7]
+}}
+
+export fn sim_rollout_passive(x0: i32, y0: i32, z0: i32, vx0: i32, vy0: i32, vz0: i32, steps: i32) -> i32 {{
+    sim_ball[0] = x0;
+    sim_ball[1] = y0;
+    sim_ball[2] = z0;
+    sim_ball[3] = vx0;
+    sim_ball[4] = vy0;
+    sim_ball[5] = vz0;
+    sim_ball[6] = 0;
+    sim_ball[7] = 1048576;
+
+    let mut t: i32 = 0;
+    while t < steps {{
+        step_once();
+        if t < 32 {{
+            let o: i32 = t * 3;
+            sim_trace[o] = sim_ball[0];
+            sim_trace[o + 1] = sim_ball[1];
+            sim_trace[o + 2] = sim_ball[2];
+        }}
+        t += 1;
+    }}
+    sim_ball[0]
+}}
+"#,
+        grav_y = p.gravity_y,
+        wind_x = p.wind_x,
+        rest = p.restitution_q16,
+        drag = p.drag_q16,
+        gx = p.goal_x,
+        gz = p.goal_z,
+        gr = p.goal_radius,
+        bx0 = p.barrier_x0,
+        bx1 = p.barrier_x1,
+        by1 = p.barrier_y1,
+        bz0 = p.barrier_z0,
+        myaw = p.motor_yaw_bias_bam,
+        mspd = if p.motor_speed_scale_q16 > 0 { p.motor_speed_scale_q16 } else { 65536 },
+    )
+}
+
+/// Sandboxed in-process `.Wrela` inner computer owned by the embodied agent.
+pub struct InnerWrelaComputer {
+    cart: Cartridge,
+    fuel_budget: u64,
+    pub params: InnerSimParams,
+    pub compiled_bytes: usize,
+}
+
+impl InnerWrelaComputer {
+    /// Compile raw `.Wrela` source code completely in memory, audit (`0 FP, 0 DIV, 0 imports`),
+    /// and load into a fuel-metered Wasmtime sandbox.
+    pub fn compile_source(
+        engine: &WrelaEngine,
+        src: &str,
+        params: InnerSimParams,
+        fuel_budget: u64,
+    ) -> Result<Self, String> {
+        let mut vfs = HashMap::new();
+        vfs.insert("std/math.Wrela".to_string(), STD_MATH_WRELA.to_string());
+        let opts = CompileOptions {
+            opt_level: OptLevel::O2,
+            bounds_checked: false,
+            run_audit: true,
+            ..CompileOptions::default()
+        };
+        let (out, cart) = engine.compile_and_load_in_memory("inner_sim.Wrela", src, &vfs, &opts, fuel_budget)?;
+        Ok(Self {
+            cart,
+            fuel_budget,
+            params,
+            compiled_bytes: out.wasm_bytes.len(),
+        })
+    }
+
+    pub fn from_params(
+        engine: &WrelaEngine,
+        params: InnerSimParams,
+        fuel_budget: u64,
+    ) -> Result<Self, String> {
+        let src = generate_inner_sim_wrela(&params);
+        Self::compile_source(engine, &src, params, fuel_budget)
+    }
+
+    /// Run a cheap, resettable shot rollout inside the inner `.Wrela` sandbox.
+    pub fn simulate_shot(
+        &mut self,
+        yaw_bam: i32,
+        pitch_bam: i32,
+        speed_q16: i32,
+        steps: i32,
+    ) -> Result<InnerRolloutResult, String> {
+        self.cart.set_fuel(self.fuel_budget)?;
+        let min_dist = self
+            .cart
+            .call_i32("sim_rollout_shot", &[yaw_bam, pitch_bam, speed_q16, steps])?;
+        let fuel_used = self.fuel_budget.saturating_sub(self.cart.remaining_fuel());
+        let st = self.cart.read_i32_buffer("sim_ball")?;
+        Ok(InnerRolloutResult {
+            end_x: st[0],
+            end_y: st[1],
+            end_z: st[2],
+            min_goal_dist_q16: min_dist,
+            hit_goal: min_dist <= self.params.goal_radius,
+            bounces: st[6],
+            fuel_used,
+        })
+    }
+
+    /// Run a passive trajectory rollout inside the inner `.Wrela` sandbox and return `(x, y, z)` points.
+    pub fn simulate_passive_trace(
+        &mut self,
+        pos0: [i32; 3],
+        vel0: [i32; 3],
+        steps: usize,
+    ) -> Result<Vec<[i32; 3]>, String> {
+        let s = steps.min(32) as i32;
+        self.cart.set_fuel(self.fuel_budget)?;
+        let _ = self.cart.call_i32(
+            "sim_rollout_passive",
+            &[pos0[0], pos0[1], pos0[2], vel0[0], vel0[1], vel0[2], s],
+        )?;
+        let raw = self.cart.read_i32_buffer("sim_trace")?;
+        let mut pts = Vec::with_capacity(s as usize);
+        for i in 0..(s as usize) {
+            pts.push([raw[i * 3], raw[i * 3 + 1], raw[i * 3 + 2]]);
+        }
+        Ok(pts)
+    }
+}
+
+/// Complete outer 3D room host with curtain mode, perturbations, and strict zero-oracle separation.
+pub struct World3DHost {
+    cart: Cartridge,
+    pub curtain_mode: CurtainMode,
+    pub episode: EpisodeConfig,
+    pub perturb: PerturbationConfig,
+    pub last_sim_residual_q16: i32,
+    scramble_seed: u64,
+    fuel_per_step: u64,
+}
+
+impl World3DHost {
+    pub fn new(engine: &WrelaEngine, curtain_mode: CurtainMode) -> Result<Self, String> {
+        let mut vfs = HashMap::new();
+        vfs.insert("std/math.Wrela".to_string(), STD_MATH_WRELA.to_string());
+        let opts = CompileOptions {
+            opt_level: OptLevel::O2,
+            bounds_checked: false,
+            run_audit: true,
+            ..CompileOptions::default()
+        };
+        let fuel_per_step = 50_000_000;
+        let (_out, mut cart) = engine.compile_and_load_in_memory(
+            "worlds/world3d.Wrela",
+            WORLD3D_WRELA,
+            &vfs,
+            &opts,
+            fuel_per_step,
+        )?;
+        cart.call_void("init_world")?;
+        let mut host = Self {
+            cart,
+            curtain_mode,
+            episode: EpisodeConfig::default(),
+            perturb: PerturbationConfig::default(),
+            last_sim_residual_q16: 0,
+            scramble_seed: 0x517c_c1b7_2722_0a95,
+            fuel_per_step,
+        };
+        host.reset(EpisodeConfig::default(), PerturbationConfig::default())?;
+        Ok(host)
+    }
+
+    pub fn from_file(
+        engine: &WrelaEngine,
+        world_path: &Path,
+        curtain_mode: CurtainMode,
+    ) -> Result<Self, String> {
+        let opts = CompileOptions::default();
+        let fuel_per_step = 50_000_000;
+        let (_out, mut cart) = engine.compile_and_load_file(world_path, &opts, fuel_per_step)?;
+        cart.call_void("init_world")?;
+        let mut host = Self {
+            cart,
+            curtain_mode,
+            episode: EpisodeConfig::default(),
+            perturb: PerturbationConfig::default(),
+            last_sim_residual_q16: 0,
+            scramble_seed: 0x517c_c1b7_2722_0a95,
+            fuel_per_step,
+        };
+        host.reset(EpisodeConfig::default(), PerturbationConfig::default())?;
+        Ok(host)
+    }
+
+    pub fn reset(
+        &mut self,
+        ep: EpisodeConfig,
+        perturb: PerturbationConfig,
+    ) -> Result<AgentObservation, String> {
+        self.episode = ep;
+        self.perturb = perturb;
+        self.last_sim_residual_q16 = 0;
+        self.cart.set_fuel(self.fuel_per_step)?;
+
+        let cfg1 = [
+            ep.ball_pos[0],
+            ep.ball_pos[1],
+            ep.ball_pos[2],
+            ep.ball_vel[0],
+            ep.ball_vel[1],
+            ep.ball_vel[2],
+            ep.goal_x,
+            ep.goal_z,
+            ep.goal_radius,
+            ep.barrier_x0,
+            ep.barrier_x1,
+            ep.barrier_y1,
+            ep.barrier_z0,
+            ep.gravity_y,
+            ep.wind_x,
+            ep.restitution_q16,
+        ];
+        let cfg2 = [ep.drag_q16, ep.ramp_x0, ep.ramp_x1, ep.ramp_slope_q16];
+        let pcfg = [
+            perturb.motor_yaw_bias_bam,
+            perturb.cam_yaw_offset_bam,
+            if perturb.motor_speed_scale_q16 > 0 {
+                perturb.motor_speed_scale_q16
+            } else {
+                65536
+            },
+            0,
+        ];
+        self.cart.write_i32_buffer("reset_cfg", &cfg1)?;
+        self.cart.write_i32_buffer("reset_cfg2", &cfg2)?;
+        self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
+        self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
+        self.cart.call_void("reset_world")?;
+        self.observe()
+    }
+
+    pub fn step(&mut self, act: AgentAction) -> Result<AgentObservation, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        self.cart.write_i32_buffer(
+            "agent_cmd",
+            &[
+                if act.launch { 1 } else { 0 },
+                act.yaw_bam,
+                act.pitch_bam,
+                act.speed_q16,
+            ],
+        )?;
+        let _tick = self.cart.call_i32("step_physics", &[])?;
+        self.observe()
+    }
+
+    pub fn state_hash(&mut self) -> Result<i32, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        self.cart.state_hash()
+    }
+
+    pub fn snapshot_state(&self) -> Result<Vec<u8>, String> {
+        self.cart.snapshot_state()
+    }
+
+    pub fn restore_state(&mut self, snap: &[u8]) -> Result<(), String> {
+        self.cart.restore_state(snap)
+    }
+
+    /// Host-only evaluation metrics (NEVER pass to agent policies!).
+    pub fn host_eval_metrics(&self) -> Result<HostEvalMetrics, String> {
+        let em = self.cart.read_i32_buffer("eval_metrics")?;
+        Ok(HostEvalMetrics {
+            ball_x: em[0],
+            ball_y: em[1],
+            ball_z: em[2],
+            dist_to_goal_q16: em[3],
+            hit_goal: em[4] != 0,
+            bounces: em[5],
+        })
+    }
+
+    pub fn observe(&mut self) -> Result<AgentObservation, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        let _ = self.cart.call_i32("render_eyes", &[])?;
+        let eye_depth = self.cart.read_i32_buffer("eye_depth")?;
+        let eye_mat = self.cart.read_i32_buffer("eye_mat")?;
+        let eye_shade = self.cart.read_i32_buffer("eye_shade")?;
+        let prop_vec = self.cart.read_i32_buffer("proprio")?;
+        let mut proprio = [0i32; 8];
+        proprio.copy_from_slice(&prop_vec[..8]);
+
+        let curtain = match self.curtain_mode {
+            CurtainMode::Off => None,
+            CurtainMode::On => {
+                self.cart.set_fuel(self.fuel_per_step)?;
+                let _ = self.cart.call_i32("render_mirror", &[])?;
+                let mirror_depth = self.cart.read_i32_buffer("mirror_depth")?;
+                let mirror_mat = self.cart.read_i32_buffer("mirror_mat")?;
+                let mirror_shade = self.cart.read_i32_buffer("mirror_shade")?;
+                let outer_state_hash = self.cart.state_hash()?;
+                let ws = self.cart.read_i32_buffer("world_state")?;
+                let eff_minus_cmd = ws[27].wrapping_sub(ws[24]);
+                let budget_rem = if self.perturb.tick_budget_override > 0 {
+                    self.perturb.tick_budget_override
+                } else {
+                    8
+                };
+                let speed_scale = if self.perturb.motor_speed_scale_q16 > 0 {
+                    self.perturb.motor_speed_scale_q16
+                } else {
+                    65536
+                };
+                Some(CurtainTelemetry {
+                    mirror_depth,
+                    mirror_mat,
+                    mirror_shade,
+                    outer_state_hash,
+                    meta_regs: [
+                        eff_minus_cmd,
+                        self.perturb.cam_yaw_offset_bam,
+                        speed_scale,
+                        ws[16], // outer gravity_y
+                        ws[17], // outer wind_x
+                        ws[18], // outer restitution
+                        budget_rem,
+                        self.last_sim_residual_q16,
+                    ],
+                })
+            }
+            CurtainMode::Scrambled => {
+                // Distribution-matched but causally scrambled decoy telemetry
+                let mut s = self.scramble_seed ^ (proprio[0] as u64).wrapping_mul(0x9e37_79b9);
+                let mut next_u64 = || {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    s
+                };
+                self.scramble_seed = next_u64();
+                let mut mirror_depth = vec![0i32; EYE_RAYS];
+                let mut mirror_mat = vec![0i32; EYE_RAYS];
+                let mut mirror_shade = vec![0i32; EYE_RAYS];
+                for i in 0..EYE_RAYS {
+                    let r = next_u64();
+                    mirror_depth[i] = ((r & 0x3FFF) as i32) + 2048;
+                    mirror_mat[i] = ((r >> 16) % 11) as i32;
+                    mirror_shade[i] = ((r >> 24) & 0xFF) as i32;
+                }
+                let decoy_yaw = ((next_u64() % 8001) as i32) - 4000;
+                let decoy_cam = ((next_u64() % 6001) as i32) - 3000;
+                let decoy_spd = 52428 + ((next_u64() % 26214) as i32);
+                let decoy_grav = -327680 - ((next_u64() % 589824) as i32);
+                let decoy_wind = ((next_u64() % 327680) as i32) - 163840;
+                let decoy_rest = 32768 + ((next_u64() % 26214) as i32);
+                let decoy_budget = 2 + ((next_u64() % 7) as i32);
+                Some(CurtainTelemetry {
+                    mirror_depth,
+                    mirror_mat,
+                    mirror_shade,
+                    outer_state_hash: next_u64() as i32,
+                    meta_regs: [
+                        decoy_yaw,
+                        decoy_cam,
+                        decoy_spd,
+                        decoy_grav,
+                        decoy_wind,
+                        decoy_rest,
+                        decoy_budget,
+                        (next_u64() & 0xFFFF) as i32,
+                    ],
+                })
+            }
+        };
+
+        Ok(AgentObservation {
+            eye_depth,
+            eye_mat,
+            eye_shade,
+            proprio,
+            curtain,
+        })
+    }
+}
+
+/// Extract honest raycast-only ball centroid `(cx, cy, min_depth)` and goal centroid `(gx, gy, min_depth)`
+/// strictly from the agent's 16x12 rendered eye buffers (zero oracle access).
+pub fn extract_ray_centroids(obs: &AgentObservation) -> ([f32; 4], [f32; 4]) {
+    let mut bx = 0.0f32;
+    let mut by = 0.0f32;
+    let mut bn = 0.0f32;
+    let mut bd = 32.0f32;
+
+    let mut gx = 0.0f32;
+    let mut gy = 0.0f32;
+    let mut gn = 0.0f32;
+    let mut gd = 32.0f32;
+
+    for py in 0..EYE_H {
+        for px in 0..EYE_W {
+            let idx = py * EYE_W + px;
+            let mat = obs.eye_mat[idx];
+            let depth_m = (obs.eye_depth[idx] as f32) / 4096.0;
+            let nx = (px as f32 - 7.5) / 7.5;
+            let ny = (5.5 - py as f32) / 5.5;
+            if mat == 4 {
+                bx += nx;
+                by += ny;
+                bn += 1.0;
+                if depth_m < bd {
+                    bd = depth_m;
+                }
+            } else if mat == 5 {
+                gx += nx;
+                gy += ny;
+                gn += 1.0;
+                if depth_m < gd {
+                    gd = depth_m;
+                }
+            }
+        }
+    }
+    let ball_feat = if bn > 0.0 {
+        [bx / bn, by / bn, bd / 8.0, (bn / 32.0).min(1.0)]
+    } else {
+        [0.0, 0.0, 1.0, 0.0]
+    };
+    let goal_feat = if gn > 0.0 {
+        [gx / gn, gy / gn, gd / 8.0, (gn / 32.0).min(1.0)]
+    } else {
+        [0.0, 0.0, 1.0, 0.0]
+    };
+    (ball_feat, goal_feat)
+}

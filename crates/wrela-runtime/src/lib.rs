@@ -1,6 +1,8 @@
 //! Pure-Rust Wasmtime cartridge host, fuel sandbox, state snapshotter,
 //! and `-O0` vs `-O2` differential verifier for `.Wrela`.
 
+pub mod env3d;
+
 use std::collections::HashMap;
 use std::path::Path;
 
