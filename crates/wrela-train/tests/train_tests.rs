@@ -733,3 +733,11 @@ fn phase3b_local_3d_transit_blocks_locked_portals_and_crosses_open_portals() {
     assert_eq!(false_passes, 0, "Locked doors/ice/glass must NEVER allow false passes!");
     assert!(solvable >= 42, "Expected >=42/60 unseen worlds solvable via local 3D transit, got {solvable}/60");
 }
+
+#[test]
+fn phase3c_atomic_actions_have_zero_omni_action_loophole() {
+    use wrela_train::phase3c_colab_bridge::verify_phase3c_strict_atomicity;
+
+    let engine = WrelaEngine::new().expect("engine");
+    verify_phase3c_strict_atomicity(&engine).expect("Phase 3C strictly atomic actions must hold");
+}

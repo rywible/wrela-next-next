@@ -122,18 +122,18 @@ pub struct Phase3BReport {
 /// Recorded 6-frame real 3D playback episode from an unseen `WrelaVerse` test world
 /// (for mandatory visual verification — includes both successes AND real failure cases!).
 #[derive(Clone)]
-struct PlaybackRecording {
-    spec: WrelaVerseSpec,
-    probe_ids: [usize; 3],
-    solve_action: usize,
-    frames_rgb: Vec<Vec<u8>>, // 6 frames: [Init, P1, P2, P3, Post-Action, Post-3D-Transit]
-    frame_labels: [&'static str; 6],
-    drone_trail: Vec<(f32, f32)>,
-    final_z_m: f32,
-    burn_ticks: i32,
-    door0_open: bool,
-    solved: bool,
-    fail_reason: String,
+pub(crate) struct PlaybackRecording {
+    pub(crate) spec: WrelaVerseSpec,
+    pub(crate) probe_ids: [usize; 3],
+    pub(crate) solve_action: usize,
+    pub(crate) frames_rgb: Vec<Vec<u8>>, // 6 frames: [Init, P1, P2, P3, Post-Action, Post-3D-Transit]
+    pub(crate) frame_labels: [&'static str; 6],
+    pub(crate) drone_trail: Vec<(f32, f32)>,
+    pub(crate) final_z_m: f32,
+    pub(crate) burn_ticks: i32,
+    pub(crate) door0_open: bool,
+    pub(crate) solved: bool,
+    pub(crate) fail_reason: String,
 }
 
 // =====================================================================================
@@ -421,7 +421,7 @@ fn encode_architect_tokens(
 /// Measure strictly local sensory delta between two `WrelaVerseObs` snapshots (ZERO oracle!).
 /// Uses the FULL 32x24 `eye_depth` & `eye_rgb` & `eye_ir` buffers so doors/barriers opening
 /// anywhere across the horizontal FOV (`x in [-1.5..+1.5m]`) are cleanly perceived locally!
-fn compute_probe_delta(probe_id: usize, before: &WrelaVerseObs, after: &WrelaVerseObs) -> ([f32; 8], f32) {
+pub(crate) fn compute_probe_delta(probe_id: usize, before: &WrelaVerseObs, after: &WrelaVerseObs) -> ([f32; 8], f32) {
     let mut sum_dd = 0.0f32;
     let mut pos_dd_cnt = 0.0f32;
     for (&d0, &d1) in before.eye_depth.iter().zip(after.eye_depth.iter()) {
@@ -466,7 +466,7 @@ fn compute_probe_delta(probe_id: usize, before: &WrelaVerseObs, after: &WrelaVer
 
 /// Execute ONE live active physical experiment (`probe_id in 0..8`) inside `WrelaVerseHost`!
 /// Returns `(delta_feat, info_mag, obs_after)` strictly from local `WrelaVerseObs`!
-fn execute_live_active_probe(
+pub(crate) fn execute_live_active_probe(
     host: &mut WrelaVerseHost,
     snap_init: &[u8],
     obs_init: &WrelaVerseObs,
@@ -563,7 +563,7 @@ fn execute_live_active_probe(
 /// Reads ONLY `WrelaVerseObs` (`eye_depth` widest open safe corridor + `eye_ir` thermal hazard
 /// avoidance + `therm_6face` close-range fire reflex + vestibular `proprio` `SwappedXYAxes`
 /// fault detection) and drives the physical 3D drone/rover through Portal 0 (`z = 4.0m`) into Room 1 (`z > 4.25m`)!
-fn run_local_physical_room_transit(
+pub(crate) fn run_local_physical_room_transit(
     host: &mut WrelaVerseHost,
     record_trail: bool,
 ) -> Result<(Vec<(f32, f32)>, WrelaVerseObs), String> {
@@ -968,7 +968,7 @@ fn execute_live_causal_solution(
 }
 
 /// Count how many distinct emergent causal mechanisms are active in `spec` (for Architect complexity metric!).
-fn count_causal_rules(spec: &WrelaVerseSpec) -> usize {
+pub(crate) fn count_causal_rules(spec: &WrelaVerseSpec) -> usize {
     let mut n = 0usize;
     if spec.num_rooms == 3 { n += 1; }
     if spec.entities.iter().any(|e| e.active && e.chem_tag == ChemTag::FirePlasma) { n += 1; }
@@ -1958,35 +1958,35 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-struct Canvas {
-    w: usize,
-    h: usize,
-    rgb: Vec<u8>,
+pub(crate) struct Canvas {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) rgb: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
+    pub(crate) fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
         let mut rgb = vec![0u8; w * h * 3];
         for px in rgb.chunks_exact_mut(3) { px.copy_from_slice(&bg); }
         Self { w, h, rgb }
     }
     #[inline]
-    fn set(&mut self, x: i32, y: i32, c: [u8; 3]) {
+    pub(crate) fn set(&mut self, x: i32, y: i32, c: [u8; 3]) {
         if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             let i = ((y as usize) * self.w + (x as usize)) * 3;
             self.rgb[i] = c[0]; self.rgb[i + 1] = c[1]; self.rgb[i + 2] = c[2];
         }
     }
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
+    pub(crate) fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
         for yy in y.max(0)..(y + h).min(self.h as i32) {
             for xx in x.max(0)..(x + w).min(self.w as i32) { self.set(xx, yy, c); }
         }
     }
-    fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
+    pub(crate) fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
         for xx in x..x + w { self.set(xx, y, c); self.set(xx, y + h - 1, c); }
         for yy in y..y + h { self.set(x, yy, c); self.set(x + w - 1, yy, c); }
     }
-    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 3], thick: i32) {
+    pub(crate) fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: [u8; 3], thick: i32) {
         let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
         for s in 0..=steps {
             let x = x0 + (x1 - x0) * s / steps;
@@ -1996,14 +1996,14 @@ impl Canvas {
             }
         }
     }
-    fn draw_circle(&mut self, cx: i32, cy: i32, r: i32, c: [u8; 3]) {
+    pub(crate) fn draw_circle(&mut self, cx: i32, cy: i32, r: i32, c: [u8; 3]) {
         for dy in -r..=r {
             for dx in -r..=r {
                 if dx * dx + dy * dy <= r * r { self.set(cx + dx, cy + dy, c); }
             }
         }
     }
-    fn draw_text(&mut self, x: i32, y: i32, s: &str, sc: i32, c: [u8; 3]) {
+    pub(crate) fn draw_text(&mut self, x: i32, y: i32, s: &str, sc: i32, c: [u8; 3]) {
         let mut cx = x;
         for ch in s.chars() {
             let g = glyph_5x7(ch);
@@ -2018,7 +2018,7 @@ impl Canvas {
         }
     }
 
-    fn blit_eye_scaled(&mut self, x0: i32, y0: i32, eye_rgb: &[u8], scale: i32) {
+    pub(crate) fn blit_eye_scaled(&mut self, x0: i32, y0: i32, eye_rgb: &[u8], scale: i32) {
         for py in 0..EYE_H {
             for px in 0..EYE_W {
                 let idx = (py * EYE_W + px) * 3;

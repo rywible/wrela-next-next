@@ -14,6 +14,10 @@ use wrela_train::phase2_scale_bench::run_phase2a_suite;
 use wrela_train::phase2b_grpo_bench::run_phase2b_suite;
 use wrela_train::phase3a_wrelaverse_bench::run_phase3a_suite;
 use wrela_train::phase3b_coevolution_bench::run_phase3b_suite;
+use wrela_train::phase3c_colab_bridge::{
+    export_phase3c_c1_dataset, export_phase3c_codebook, run_wrelaverse_daemon,
+    verify_and_render_phase3c,
+};
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -733,6 +737,59 @@ fn print_phase3b_report(rep: &wrela_train::phase3b_coevolution_bench::Phase3BRep
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // Phase 3C Colab GPU Bridge subcommands (fast direct dispatch!)
+    if let Some(pos) = args.iter().position(|a| a == "--export-phase3c-codebook") {
+        let dir = args.get(pos + 1).map(String::as_str).unwrap_or("colab");
+        if let Err(e) = export_phase3c_codebook(std::path::Path::new(dir)) {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--export-phase3c-c1") {
+        let dir = args.get(pos + 1).map(String::as_str).unwrap_or("colab_data");
+        let n_train: usize = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(12_000);
+        let n_test: usize = args.get(pos + 3).and_then(|s| s.parse().ok()).unwrap_or(1_200);
+        let engine = WrelaEngine::new().unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        let meta = export_phase3c_c1_dataset(&engine, std::path::Path::new(dir), n_train, n_test)
+            .unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+        println!("{}", serde_json::to_string_pretty(&meta).unwrap());
+        return;
+    }
+    if args.iter().any(|a| a == "--wrelaverse-daemon") {
+        let engine = WrelaEngine::new().unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        if let Err(e) = run_wrelaverse_daemon(&engine) {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--render-phase3c") {
+        let dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("colab_runs/phase3c_100m");
+        let engine = WrelaEngine::new().unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        if let Err(e) = verify_and_render_phase3c(&engine, std::path::Path::new(dir)) {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let risk_only = args.iter().any(|a| a == "--risk-only");
     let structural_only = args.iter().any(|a| a == "--structural");
     let scaling_only = args.iter().any(|a| a == "--scaling");

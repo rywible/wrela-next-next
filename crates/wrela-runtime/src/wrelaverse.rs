@@ -1554,6 +1554,21 @@ export fn apply_probe() -> i32 {{
         ent[b + 15] = 5;
         ent_r[7] = 16384;
         return 1;
+    }} else if kind == 5 {{
+        // PushLiquidWater: strictly atomic liquid-only impulse (ONLY dynamic Liquid WaterH2O; never melts Ice or shatters Glass!)
+        let mut pushed: i32 = 0;
+        let mut wi: i32 = 0;
+        while wi < 8 {{
+            let wb: i32 = wi << 4;
+            if ent[wb] != 0 && ent[wb + 7] > 0 && ent[wb + 9] == 1 && ent[wb + 15] == 1 {{
+                ent[wb + 4] = ent[wb + 4] + probe_in[1];
+                ent[wb + 5] = ent[wb + 5] + probe_in[2];
+                ent[wb + 6] = ent[wb + 6] + probe_in[3];
+                pushed = 1;
+            }}
+            wi += 1;
+        }}
+        return pushed;
     }}
     return 0;
 }}
@@ -2352,6 +2367,11 @@ pub enum WrelaVerseProbe {
         vz_q16: i32,
         charge_q16: i32,
     },
+    PushLiquidWater {
+        ivx_q16: i32,
+        ivy_q16: i32,
+        ivz_q16: i32,
+    },
 }
 
 /// Evaluation/verification-only readout (NEVER fed into agent policies!).
@@ -2505,6 +2525,11 @@ impl WrelaVerseHost {
                 vz_q16,
                 charge_q16,
             } => [4, vx_q16, vy_q16, vz_q16, charge_q16, 0],
+            WrelaVerseProbe::PushLiquidWater {
+                ivx_q16,
+                ivy_q16,
+                ivz_q16,
+            } => [5, ivx_q16, ivy_q16, ivz_q16, 0, 0],
         };
         self.cart.write_i32_buffer("probe_in", &buf)?;
         Ok(self.cart.call_i32("apply_probe", &[])? != 0)
