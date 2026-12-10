@@ -67,7 +67,7 @@ impl DecisionPolicyMode {
 }
 
 /// Strictly honest 36-dim raycast feature vector (32 sequence features + 4 ray-observable
-/// spatial/temporal jitter statistics — ZERO oracle access!).
+/// spatial/temporal jitter statistics — local-observation access!).
 pub fn encode_ray_sequence_with_jitter(frames: &[AgentObservation]) -> Vec<f32> {
     let mut feat = encode_ray_sequence(frames);
     assert!(frames.len() >= 4);

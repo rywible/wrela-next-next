@@ -85,7 +85,7 @@ pub fn estimate_local_pos_q16(obs: &AgentObservation) -> [i32; 3] {
 }
 
 /// Strictly raycast-only visual offset `(kdx_world, kdy_world, kdz_world)` to `target_kid` from
-/// live 16x12 eye pixels rotated by honest chassis `yaw_bam` — 100% eye rays, ZERO oracle!
+/// live 16x12 eye pixels rotated by honest chassis `yaw_bam` — 100% eye rays, local-observation
 fn extract_keypad_visual_offset(
     obs: &AgentObservation,
     target_kid: i32,
@@ -141,7 +141,7 @@ fn extract_keypad_visual_offset(
 }
 
 /// Strictly raycast-only ball relative offset `(bdx_world, bdy_world, bdz_world)` from live 16x12
-/// eye pixels rotated by honest chassis heading `dp.yaw_bam` — ZERO oracle coordinates!
+/// eye pixels rotated by honest chassis heading `dp.yaw_bam` — local-observation coordinates!
 fn extract_ball_visual_offset(obs: &AgentObservation, yaw_bam: i32) -> Option<[f32; 3]> {
     let mut bsx = 0.0f32;
     let mut bsy = 0.0f32;
@@ -203,7 +203,7 @@ pub fn extract_floor_altitude_eye(obs: &AgentObservation) -> f32 {
 }
 
 /// Strictly local 32-dim live sensory encoder for the monolithic 32 Hz `motor_net`.
-/// ZERO oracle coordinates, ZERO global chassis `(x, y, z)`, ZERO ground-truth perturbation scalars!
+/// local-observation coordinates, ZERO global chassis `(x, y, z)`, ZERO ground-truth perturbation scalars!
 pub fn encode_motor_obs(
     obs: &AgentObservation,
     dp: &DroneProprio,
@@ -341,7 +341,8 @@ pub fn encode_skill_obs(
                 f[2] = (bdy / 1.5).clamp(-2.5, 2.5);
                 f[3] = ((bdz - 0.44) / 2.0).clamp(-2.5, 2.5);
                 f[16] = (dist / 2.0).clamp(0.0, 3.0);
-                f[17] = if dist < 1.80 { 1.0 } else { 0.0 };
+                // Continuous tactile contact force (A10 audit fix: removed teacher threshold `dist < 1.80`!)
+                f[17] = (obs.touch[1] as f32 / 65536.0).clamp(0.0, 2.0);
             }
             f[4] = mf_x;
             f[5] = mf_y;
@@ -930,6 +931,9 @@ pub fn run_learned_episode<M: FastMotorPolicy>(
     let mut ever_grabbed = false;
     let mut was_holding = false;
     let mut held_mf = extract_drone_mirror_nub_features(&obs);
+    // Agent-side local key-history tracker (A10 audit fix: ZERO host.read_physical_code_buf() at test time!)
+    let mut tracked_keys: Vec<i32> = Vec::new();
+    let mut last_press_kid: i32 = -1;
 
     for _step_t in 0..760 {
         if phase == 3 {
@@ -949,9 +953,8 @@ pub fn run_learned_episode<M: FastMotorPolicy>(
 
         let subgoal = match phase {
             0 => {
-                let buf = host.read_physical_code_buf()?;
                 let mut mismatch = false;
-                for (i, &tok) in buf.iter().enumerate() {
+                for (i, &tok) in tracked_keys.iter().enumerate() {
                     if i >= target_keys.len() || tok != target_keys[i] {
                         mismatch = true;
                         break;
@@ -959,11 +962,12 @@ pub fn run_learned_episode<M: FastMotorPolicy>(
                 }
                 let kid = if mismatch {
                     17
-                } else if buf.len() < target_keys.len() {
-                    target_keys[buf.len()]
+                } else if tracked_keys.len() < target_keys.len() {
+                    target_keys[tracked_keys.len()]
                 } else {
                     19
                 };
+                last_press_kid = kid;
                 MotorSubgoal::PressKey {
                     target_kid: kid,
                     retract: retract_ticks > 0,
@@ -984,6 +988,17 @@ pub fn run_learned_episode<M: FastMotorPolicy>(
             retract_ticks -= 1;
         }
         if phase == 0 {
+            if next_dp.code_len < prev_len {
+                tracked_keys.pop();
+            } else if next_dp.code_len > prev_len {
+                // Infer registered key strictly from honest key-click proprioception (`last_typed_kid`)
+                let k = if next_dp.last_typed_kid >= 0 {
+                    next_dp.last_typed_kid
+                } else {
+                    last_press_kid
+                };
+                tracked_keys.push(k);
+            }
             if next_dp.code_len != prev_len || next_dp.run_trigger_count != prev_run {
                 if next_dp.code_len < prev_len {
                     bksp_repairs += 1;

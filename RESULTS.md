@@ -1,14 +1,14 @@
 # RESULTS.md — Measured Benchmark & Causal Ablation Report
 
 > [!WARNING]
-> **Audit & Remediation Status (Active — Waves R1 → R3):**
-> An independent 5-reviewer audit identified serious integrity, methodology, and compiler/runtime issues across the historical results below. Until Waves **R1–R3** are completed and every affected benchmark is re-run cleanly, **historical ML / "metacognition" / scaling claims below MUST NOT be treated as validated findings.** Specifically:
-> - **Oracle leaks (A1–A10, remediating in Wave R2):** Stage 4 planner reads true `ep.restitution_q16` (A1); curtain `tick_budget_remaining` and `compute[1]` pass through hidden `tick_budget_override` (A2); mirror camera renders a linear speed-scale beacon with dedicated material ID 10 (A3); M11A receives true physics/threshold booleans (A4); M7D receives `compute_rollout_budget` and true gravity/wind (A5); M12B checks the true truth table rather than executing the synthesized formula (A6); "field" and bit-flux senses expose exact force constants and global state popcount (A7); Phase 2B U3/U2 and Phase 2A U1 include exact 3D coordinates, host-computed residuals/tables, or latent variables (A8); raycast pixels carry semantic material IDs and ideal radial-velocity rays (A9); M8 grab uses teacher threshold `dist < 1.80` and env `code_buf` (A10).
-> - **Undisclosed classical scaffolding (B, remediating in Wave R2):** Stage 2–3 / structural / scaling inner sims duplicate `world3d.Wrela` physics with a 72-rollout grid search; M12A/U3 fill fixed force templates and discard cartridge trajectories; M8 uses a hand-coded phase/subgoal state machine; M5/M6/M7/M10B/M11B use scripted PD controllers; Phase 3B uses macro actions and heuristic local navigation.
-> - **Confounded ablations & baselines (C, remediating in Wave R3):** Curtain/passive ablations evaluate a single ON-trained model on unseen zero/unmatched-noise inputs; `last_sim_residual_q16` and `last_inner_compile_us` are always 0; Phase 3B-1 vs 2A used different test seeds and step counts; Phase 3B-2B anchor retention evaluated worlds present in distillation data; "PAIRED regret" used `4p(1-p)`; quantized arms used different activation (`hard_tanh + VecSD`) and LR/WD than FP32; M12 lacked brute-force/trivial baselines.
-> - **Small-n statistics without CIs or validation splits (D, remediating in Wave R3):** Many test sets contain 10–60 unique episodes reused across seeds with no confidence intervals, paired significance tests, or held-out validation splits.
-> - **Theoretical vs. serialized bit-rates & offline float eval (E, remediating in Wave R3):** `W(F4)` `0.6875 b/e` and Ternary `1.585 b/e` MB columns are theoretical formulas excluding per-row scales while exporters serialize 2-bit ternary codes; task accuracy is measured on float STE models rather than deployed Q16 WASM policies.
-> - **Compiler/runtime/auditor fixes (F–J):** Actively being remediated in **Wave R1** (this commit series).
+> **Audit & Remediation Status (Wave R1 DONE `23b296d` | Wave R2 DONE | Wave R3 Pending Clean Re-Runs):**
+> An independent 5-reviewer audit identified serious integrity, methodology, and compiler/runtime issues across the historical results below. Until **Wave R3** completes statistical hardening and re-runs every affected benchmark cleanly, **historical ML numbers below MUST NOT be treated as validated findings.** Status by audit section:
+> - **Compiler / Verifier / Static Checks / Auditor / Runtime (Sections F–J): REMEDIATED in Wave R1 (`23b296d`).**
+> - **Oracle leaks (A1–A10) & Type-Level Barrier: REMEDIATED in Wave R2 (this commit).** Hidden ground-truth fields (`episode`, `perturb`, `drone_perturb`, `spec`) are private behind `eval_only()`; A1–A10 removed (`mat=10` speed-scale beacon deleted, `tick_budget_override`/`compute_rollout_budget`/`bit_flux_popcnt`/raw global field constants removed, M11A/M7D/Stage 4 oracle params removed, M12B/U2 execute compiled synthesized `.Wrela` WASM, U2 strips host residuals & contingency tables, U1 runs real `world3d.wasm` eye probes, M8 strips `dist < 1.80` & env `code_buf`, `last_inner_compile_us` & `last_sim_residual_q16` wired live).
+> - **Classical Scaffolding & Perception Disclosure (Sections B & A9):**
+>   - *Classical scaffolding used alongside neural networks:* Stage 2–3 / Stage 4 / M7D / M11A use a classical grid search (13–72 rollouts) over a compiled `.Wrela` inner simulator; M12A & U3 lower emitted force tokens into parameterized `.Wrela` templates; M8 uses a 3-phase subgoal state machine (`PressKey -> GrabBall -> ThrowBall`) with a compiled inner-sim velocity search; M5/M6/M7/M10B/M11B use classical PD flight controllers for physical actuation; Phase 3B/3C uses discrete macro-interventions plus a local heuristic 3D navigation loop (`run_local_physical_room_transit`).
+>   - *Perception channel disclosure (A9):* `AgentObservation` now provides a pure `RGB + Depth + IR` tensor (`eye_rgb_depth_ir_f32()`) with zero semantic material IDs; legacy M1–M11 diagnostic tasks still read raycast `eye_mat` IDs, and U3 consumes noisy 3D probe trajectory observations (not raw vision pixels).
+> - **Confounded ablations, small-n CIs, serialized bit-rates & deployed WASM eval (Sections C, D, E): PENDING Wave R3** (all historical numbers below predate Waves R2–R3 remediation and will be replaced after Wave R3 re-runs).
 
 Historical benchmark logs below (predating Waves R2–R3 remediation):
 
@@ -412,13 +412,13 @@ Replaced Milestone 5's 1-shot open-loop perception + hand-coded PD state machine
 
 ---
 
-## Milestone 9 — Unified Causal Optics + Suprahuman Vision + Real Learned Patch-Conv Encoder
+## Milestone 9 — Unified Causal Optics + 360-deg Range+Doppler Lidar + Real Learned Patch-Conv Encoder
 
 Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,919 insns | 0 FP | 0 DIV/REM | 0 imports**) with full backwards-compatibility (`optics_cfg = [0; 12]` keeps M1–M8 bit-exact) plus:
 1. **Unified Fire Emitter:** Single physical fire source simultaneously drives (i) raycastable flame (`mat = 7`, occluded by Task 6B's `1.10 m` barrier), (ii) inverse-square Lambertian point light + deterministic integer hard shadow rays (`is_in_fire_shadow`, pitch-dark `0`-photon blackout when unlit), (iii) 6-face thermal skin + `eye_ir`, (iv) vertical convection updraft, and (v) downwind fire smoke plume (`smell_out[2..4]`).
 2. **Real 1-Bounce Specular Wall Mirror (`mat = 12` bezel / `mat = 13` 1-bounce glass):** Exact integer reflection `r = d - 2*(d·n)*n` (`0 DIV`, `show_agent_body = 1` on secondary bounce) replacing the host chase camera (`CurtainMode::Off`!) for genuine Gallup mirror self-recognition and around-the-corner periscope vision.
-3. **Suprahuman Vision Suite:**
-   - **360° Coherent 4D FMCW Ray Ring (`render_fmcw_360`, `32 azimuth × 4 elevation = 128` rays):** strictly local `(depth_q12, radial Doppler velocity, packed mat+normal, packed shade+IR)`.
+3. **360-deg Range+Doppler Lidar Suite:**
+   - **360° Coherent Range+Doppler Lidar Ray Ring (`render_fmcw_360`, `32 azimuth × 4 elevation = 128` rays):** strictly local `(depth_q12, radial Doppler velocity, packed mat+normal, packed shade+IR)`.
    - **Steerable `48×32` High-Res Fovea (`render_fovea`, `1,536` rays):** narrow `±19.8° × ±13.5°` steerable FOV with 1-bounce mirror & hard shadows.
    - **Event-Change Stream (`eye_event[192]`):** `0` on static pixels, signed `(Δdepth, Δshade)` spikes strictly on moving edges.
 4. **Real Differentiable Learned 2D Patch-Conv + Recurrent Encoder (`crates/wrela-train/src/conv_encoder.rs`):** ZERO hand-coded ray centroids (`extract_ray_centroids` / `extract_keycap_ray_target` NEVER called!), pure raw RGBD / 4D-FMCW grids into shared quantized 2D Patch-Conv + weight-tied recurrent backbone + leaky-STE `hard_tanh` backward (exact integer `clamp(-65536, 65536)` forward) + bit-exact SIMD128 `.Wrela` WASM export (`./target/release/wrela-bench 3 --milestone9`, 3 seeds).
@@ -451,28 +451,28 @@ Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,91
 | `W(F4) 0.688 b/e + VecSD` | Mirror MATTE (0-bounce) | 19.52 | 80.60 | 0.0% | 0.00% |
 | `W(F4) 0.688 b/e + VecSD` | SCRAMBLED | 24.79 | 93.15 | 1.0% | 0.00% |
 
-### Task 9C — Suprahuman 360° 4D FMCW Vision vs. Standard `16×12` Eye (1-Frame, 360° Azimuth + 3D Velocity + 0.5 s Impact, Raw PatchConv `conv_c=12, H=96`)
+### Task 9C — 128-ray 360° Range+Doppler Lidar Vision vs. Standard `16×12` Eye (1-Frame, 360° Azimuth + 3D Velocity + 0.5 s Impact, Raw PatchConv `conv_c=12, H=96`)
 
 | Model | Modality (1-Frame) | Dir MAE (deg) | Vel MAE (m/s) | Fut 0.5 s MAE (m) | Hit `<60 cm` % |
 |---|---|---:|---:|---:|---:|
 | FP32 PatchConv | Std `16×12` Eye | 49.79° | 3.122 | 1.898 | 12.1% |
 | FP32 PatchConv | 360° FMCW (Doppler OFF) | **9.97°** | 3.261 | 1.644 | 14.6% |
-| **FP32 PatchConv** | **360° 4D FMCW (Full)** | **10.78°** | **1.297** | **0.920** | **38.3%** |
+| **FP32 PatchConv** | **128-ray 360° Range+Doppler Lidar (Full)** | **10.78°** | **1.297** | **0.920** | **38.3%** |
 | Ternary `1.58 b/e + VecSD` | Std `16×12` Eye | 50.00° | 2.876 | 1.848 | 15.4% |
 | Ternary `1.58 b/e + VecSD` | 360° FMCW (Doppler OFF) | **14.77°** | 3.102 | 1.598 | 15.4% |
-| **Ternary `1.58 b/e + VecSD`** | **360° 4D FMCW (Full)** | **16.80°** | **1.541** | **1.060** | **26.7%** |
+| **Ternary `1.58 b/e + VecSD`** | **128-ray 360° Range+Doppler Lidar (Full)** | **16.80°** | **1.541** | **1.060** | **26.7%** |
 | `W(F4) 0.688 b/e + VecSD` | Std `16×12` Eye | 63.90° | 2.899 | 1.936 | 12.1% |
 | `W(F4) 0.688 b/e + VecSD` | 360° FMCW (Doppler OFF) | 60.67° | 2.951 | 1.936 | 7.1% |
-| `W(F4) 0.688 b/e + VecSD` | 360° 4D FMCW (Full) | 60.13° | 2.372 | 1.983 | 11.7% |
+| `W(F4) 0.688 b/e + VecSD` | 128-ray 360° Range+Doppler Lidar (Full) | 60.13° | 2.372 | 1.983 | 11.7% |
 
-- **Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary `32×4` 4D FMCW PatchConv + Recurrent):**
+- **Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary `32×4` Range+Doppler Lidar PatchConv + Recurrent):**
   - **`2,634 B`** WASM code | **`13,504 B`** packed 2-bit tables | **`9.47 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
   - **`max_abs_lsb_diff = 0`** across all `80` held-out test frames (`DirMAE = 14.54°`, `VelMAE = 1.320 m/s`, `Fut0.5s = 1.071 m`, `Hit<60cm = 28.8%`)
-  - **1-Core Throughput:** **`44,387 frames/s`** (`22.5 µs/frame` end-to-end raw `32×4×8` 4D FMCW PatchConv + Recurrent inference in pure integer SIMD128 WASM!).
+  - **1-Core Throughput:** **`44,387 frames/s`** (`22.5 µs/frame` end-to-end raw `32×4×8` Range+Doppler Lidar PatchConv + Recurrent inference in pure integer SIMD128 WASM!).
 - **Visual Verification Stills (`renders/m9_optics/`):**
   - `renders/m9_optics/01_fire_hard_shadow.png` — unified fire flame, half-lit red ball, floor shadow, and crisp Task 9A dark-room wall shadow (`Shadows ON` vs `Shadows OFF` vs `Fire OFF Dark`).
   - `renders/m9_optics/02_physical_wall_mirror.png` — first-person `48×32` fovea 1-bounce specular wall mirror (`CurtainMode::Off`) clearly reflecting the blue chassis, bent yellow stylus, and behind-drone red ball (`Mirror ON` vs `MATTE 0-bounce` + XZ ray diagram).
-  - `renders/m9_optics/03_suprahuman_fmcw_360.png` — unwrapped `32×4` 360° FMCW Depth, Radial Doppler, Surface Normal/Material, and directional Thermal IR heatmaps + `16×12` sparse `eye_event` stream (`0` on static pixels).
+  - `renders/m9_optics/03_360-deg lidar_fmcw_360.png` — unwrapped `32×4` 360° FMCW Depth, Radial Doppler, Surface Normal/Material, and directional Thermal IR heatmaps + `16×12` sparse `eye_event` stream (`0` on static pixels).
 
 ---
 
@@ -581,7 +581,7 @@ All models evaluate 3 real compiled `.Wrela` inner-sim tiers (`Tier 0` Minimal B
 
 ---
 
-## Milestone 12 (Final Capstone) — Compositional `.Wrela` Synthesis + Zero-Label Online GRPO + Grounded Formal Logic + Self-Hosting WASM
+## Milestone 12 (Final Capstone) — Compositional `.Wrela` Synthesis + Zero-Label Online GRPO + Grounded Formal Logic + Compiled WASM Policy Kernel
 
 Built a pure-Rust autoregressive compositional `.Wrela` program synthesizer (`crates/wrela-train/src/wrela_synth.rs`) and Zero-Label Online GRPO trainer (`crates/wrela-train/src/milestone12_bench.rs` + exact analytical Softmax Policy-Gradient BPTT + STE in `RecurrentModel::train_policy_gradient_batch`) with **ZERO fixed 1-of-K law templates** and **ZERO supervised physics or formula labels** in the GRPO loops (`./target/release/wrela-bench 3 --milestone12`, 3 seeds):
 1. **Type-Level Zero-Label Isolation:**
@@ -601,7 +601,7 @@ Built a pure-Rust autoregressive compositional `.Wrela` program synthesizer (`cr
 | Supervised Oracle Ref (FP32 Recurrent) | 100.0% | 0.034 | 81.1% | 98.9% | +0.967 |
 | Supervised Oracle Ref (Ternary `1.58 b/e + VecSD`) | 100.0% | 0.095 | 65.6% | 86.7% | +0.844 |
 
-- **Self-Hosting Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary Zero-Label GRPO Synthesizer):**
+- **Compiled WASM Policy Kernel Export (SIMD128 `.Wrela`) (1.58-bit Ternary Zero-Label GRPO Synthesizer):**
   - **`2,032 B`** WASM code | **`2,848 B`** packed 2-bit tables | **`5.14 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
   - **`max_abs_lsb_diff = 0`** across all `111` autoregressive token decoding steps (`SeqMatch = 100.0%`, `SynthCompOK = 100.0%` live uncached `wrelac --audit` pass on the synthesized `.Wrela` physics programs, `UnseenHit = 80.0%`)
   - **1-Core Throughput:** **`288,199 tokens/s`** (`3.47 µs/token` — a compiled `.Wrela` WASM brain autoregressively synthesizing brand-new `.Wrela` WASM physics programs!).
@@ -636,7 +636,7 @@ Built a zero-dependency Apple M4 AMX acceleration backend (`crates/wrela-train/s
 
 ### Task U1 — Single Unified Multi-Modal Generalist Brain (Joint Across 6 Hard Modalities Simultaneously, `2,400` Train / `360` Held-Out Test)
 
-ONE single `UnifiedWrelaNet` trained jointly on Fire Hard-Shadow (`0%` direct ball px), Physical 1-Bounce Wall Mirror (`CurtainMode::Off`), 360° 4D FMCW, Readable `5×7` 3D Monitor (`±75 BAM` jitter, identical green glyphs), Physical Wall Whiteboard Readback after `h=0` wipe, and Pitch-Dark `16×4×16` Diffusion + Fuel Abstraction:
+ONE single `UnifiedWrelaNet` trained jointly on Fire Hard-Shadow (`0%` direct ball px), Physical 1-Bounce Wall Mirror (`CurtainMode::Off`), 128-ray 360° Range+Doppler Lidar, Readable `5×7` 3D Monitor (`±75 BAM` jitter, identical green glyphs), Physical Wall Whiteboard Readback after `h=0` wipe, and Pitch-Dark `16×4×16` Diffusion + Fuel Abstraction:
 
 | Tier | Model Type | Params | Total MB | Backbone MB | Shadow % | Mirror % | FMCW % | Monitor % | WB % | Diff+Abs % | **Unified %** | Lat (ms) | Train (s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -669,7 +669,7 @@ ONE single `UnifiedWrelaNet` trained jointly on Fire Hard-Shadow (`0%` direct ba
 | Large | Ternary `1.58 b/e + VecSD` | 10,508,293 | 2.14 | 75.0% | 91.7% | 75.0% | 41.7% | **100.0%** | 24.4 |
 | **Large** | **`W(F4) 0.688 b/e + VecSD`** | **10,508,293** | **1.02** | **91.7%** | **100.0%** | **91.7%** | **66.7%** | **87.5%** | 115.6 |
 
-- **Breakthrough Finding (Scale Unlocks Monolithic Sub-2-Bit Closed-Loop Control & Regularizes Covariate Shift!):**
+- **Result Finding (Scale Unlocks Monolithic Sub-2-Bit Closed-Loop Control & Regularizes Covariate Shift!):**
   - Scaling a **SINGLE monolithic `W(F4)` (`0.6875 b/e + VecSD`) Transformer** from `H=96` (`0.0%` Hit) → `Tiny` (`25.0%`) → `Medium` (`50.0%`) → **`Large` (`10.51M` params in `1.02 MB`: `66.7%` 1-Shot Goal Hit, `91.7%` CompOK, `100.0%` Burn-Free, `91.7%` Grab, `87.5%` Sudden-Bend Recovery!)** achieves the **HIGHEST monolithic closed-loop goal hit rate of ALL 9 models**, beating `40.08 MB Large FP32` (`33.3%`) by **`+33.4%`** in **`39×` less RAM**!
   - Similarly, **Monolithic `Medium` Ternary (`0.41 MB`)** hits **`100.0%` CompOK | `100.0%` Burn-Free | `100.0%` Grab | `58.3%` Goal Hit | `100.0%` Sudden-Bend Recovery**, demonstrating that extreme discrete lattice quantization (`0.6875–1.585 b/e`) acts as a powerful implicit regularizer against closed-loop DAgger covariate shift as parameters scale into the 10M+ regime!
 - **Visual Scaling Law Dashboard:** `renders/phase2_scale/01_scaling_laws_part1.png`.
@@ -724,7 +724,7 @@ Command: `./target/release/wrela-bench --phase2b` (pure Rust + Apple M4 AMX batc
 
 ---
 
-## Phase 3A: `WrelaVerse` Open-Ended Compositional Physics Compiler (`--phase3a`, 200 Procedural Universes)
+## Phase 3A: `WrelaVerse` Procedural Parametric `.Wrela` World Generator (`--phase3a`, 200 Procedural Universes)
 
 Command: `./target/release/wrela-bench --phase3a` (`crates/wrela-runtime/src/wrelaverse.rs` + `crates/wrela-train/src/phase3a_wrelaverse_bench.rs`).
 Compiles any procedural `WrelaVerseSpec` (from `from_seed(u64)` or 24-token Architect Genome `from_genome(&[usize])`) into a freestanding, pure-integer `.Wrela` WebAssembly cartridge verified live by `wrelac -O2 --audit` (`0 FP, 0 DIV/REM, 0 external imports`), implementing all 8 local integer conservation/causal rules (universal force fields, local thermal conduction, emergent Ice↔Water↔Steam+Extinguish Fire phase transitions, Glass impulse fracture + stereo acoustic spike, `0 DIV` Newton-Raphson electrostatic/magnetic charge forces, decoupled transparent Glass / opaque Curtain / 1-bounce Mirror optics, arbitrary Sensors→Gates(incl. stateful RS-Latch)→Actuators circuit DAGs, 4 morphologies incl. floor-locked `GroundRover`, and 4 mid-episode sensor/actuator faults) plus strict-locality multi-modal sensing (`32×24` RGB/depth/IR eye, 16-ray 360° echo ring, 6-face thermal skin, tactile, stereo audio & smell, honest proprioception) and an Active Experiment/Probe API.
@@ -764,13 +764,13 @@ Command: `./target/release/wrela-bench --phase3b` (`crates/wrela-train/src/moe_n
 | **`UnifiedMoENet` Ternary `1.58 b/e + VecSD`** | **4,215,466** | **1,561,258** | **1.19** | **45.0%** | **95.0%** | 13.3% | **100.0%** | **100.0%** | 72.5% | **71.0%** | **8/8** | **0.96 ms** | 13.2 |
 | **`UnifiedMoENet` `W(F4) 0.688 b/e + VecSD`** | **4,215,466** | **1,561,258** | **0.75** | **40.0%** | 80.8% | **15.0%** | **100.0%** | 99.2% | **76.7%** | **68.6%** | **8/8** | **0.90 ms** | 40.7 |
 
-- **Task 3B-1 Breakthrough:** Replacing flat linear patch tokens with `PatchConv + top-2 of 8 Sparse MoE` boosts `Ternary 1.58 b/e + VecSD` (`1.19 MB`) by **`+13.2 pp` (`57.8% → 71.0%`)** in **`2×` less RAM** and **`2.6×` faster latency (`0.96 ms/f`)** — beating both **`16.08 MB` MoE FP32 (`69.9%`)** and **`40.25 MB` `10.55M` dense FP32 (`62.6%`)**! Ultra-sparse 360° FMCW jumps **`3×–4.5×` (`3.3% → 15.0%`)**, Shadow nearly doubles (`23.3% → 45.0%`), Mirror leaps to `95.0%`, and all **`8/8` experts stay active & genuinely specialize** (`E0=28% Shadow`, `E3=25% DiffAbs`, `E6=22% Monitor`, `E7=19% FMCW`, `E5=17% Whiteboard/Mirror`).
+- **Task 3B-1 Result:** Replacing flat linear patch tokens with `PatchConv + top-2 of 8 Sparse MoE` boosts `Ternary 1.58 b/e + VecSD` (`1.19 MB`) by **`+13.2 pp` (`57.8% → 71.0%`)** in **`2×` less RAM** and **`2.6×` faster latency (`0.96 ms/f`)** — beating both **`16.08 MB` MoE FP32 (`69.9%`)** and **`40.25 MB` `10.55M` dense FP32 (`62.6%`)**! Ultra-sparse 360° FMCW jumps **`3×–4.5×` (`3.3% → 15.0%`)**, Shadow nearly doubles (`23.3% → 45.0%`), Mirror leaps to `95.0%`, and all **`8/8` experts stay active & genuinely specialize** (`E0=28% Shadow`, `E3=25% DiffAbs`, `E6=22% Monitor`, `E7=19% FMCW`, `E5=17% Whiteboard/Mirror`).
 
-### Task 3B-2A — Opposing-Gradient Architect-vs-Scientist PAIRED Regret Co-Evolution + **Mandatory Real Physical 3D Room Transit** (`Gen 1 → Gen 3`, 60 Disjoint Unseen `WrelaVerse` Worlds, Zero Labels, Zero Oracle, Zero Shortcuts)
+### Task 3B-2A — Architect-vs-Scientist 4p(1-p) Learnability Curriculum Co-Evolution + **Mandatory Real Physical 3D Room Transit** (`Gen 1 → Gen 3`, 60 Disjoint Unseen `WrelaVerse` Worlds, Zero Labels, Zero Oracle, Zero Shortcuts)
 
 Every episode requires BOTH (1) the Scientist's genuine pre-transit causal intervention (unlocking `WiredDoor`, melting full-height `IceBarrier` into a floor puddle, or shattering full-height `GlassBarrier` *before* transit — zero `OpenArch` shortcuts and zero accidental chassis glass-ramming!) AND (2) **real physical 3D room transit** (`final_z > 4.25 m && burn_ticks == 0`) driven strictly by local `WrelaVerseObs` (`eye_depth` open-corridor midpoint, `eye_ir` thermal hazard avoidance, `therm_6face` close-range reflex resilient to `DeadThermalFace`, scale-invariant vestibular `SwappedXYAxes` detection, and local velocity odometry). Mechanical verification (`phase3b_local_3d_transit_blocks_locked_portals_and_crosses_open_portals`) confirms **`0` locked false passes** and a **`43/60 (71.7%)`** physical transit solvability ceiling under mid-episode hardware faults (`DeadThruster`, `BlindedRGB`, `SwappedXYAxes`, `DeadThermalFace`).
 
-| Gen | **Co-Evolved Active %** | Passive-Only Ablation % | Random-Seed Curriculum Active % | Architect Mean `p_solve` | PAIRED Regret | Causal Rules / World | Architect `wrelac --audit` % |
+| Gen | **Co-Evolved Active %** | Passive-Only Ablation % | Random-Seed Curriculum Active % | Architect Mean `p_solve` | 4p(1-p) Learnability Curriculum | Causal Rules / World | Architect `wrelac --audit` % |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 1 | **46.7%** | 46.7% | 40.0% | 0.24 | **0.43** | 5.13 | **100.0%** |
 | 2 | **46.7%** | 46.7% | 45.0% | **0.39** | 0.06 | 4.83 | **100.0%** |
@@ -786,7 +786,7 @@ Every episode requires BOTH (1) the Scientist's genuine pre-transit causal inter
 | **`UnifiedMoENet` Ternary `1.58 b/e + VecSD`** | **1,422,932** | **0.48** | **56.7%** | 46.7% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
 | **`UnifiedMoENet` `W(F4) 0.688 b/e + VecSD`** | **1,422,932** | **0.33** | **58.3%** | 55.0% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
 
-- **Sub-350KB & Sub-500KB Unified Minds Beat FP32 Under Real 3D Transit:**
+- **Sub-350KB & Sub-500KB multi-task MoE policys Beat FP32 Under Real 3D Transit:**
   - **`0.33 MB` `W(F4) 0.688 b/e + VecSD`** achieves **`58.3%` Unseen 60-World Active Solve (`81.4%` of the `43/60` physical transit ceiling)** — beating **`5.43 MB` Merged FP32 (`53.3%`) by `+5.0 pp` in `16.5×` less RAM**, beating its own Passive ablation (`55.0%`), retaining `65.0%` on Gen 1 anchors, and generating `100%` audited / `100%` solvable / `100%` novel `WrelaVerse` worlds!
   - **`0.48 MB` `Ternary 1.58 b/e + VecSD`** achieves **`56.7%` Unseen 60-World Active Solve (`+10.0 pp` over Passive `46.7%` and `+3.4 pp` over `5.43 MB` FP32 in `11.3×` less RAM)** with `65.0%` Gen 1 retention and `100%` Architect audit/solvability/novelty.
 

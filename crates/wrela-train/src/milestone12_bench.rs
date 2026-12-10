@@ -1,5 +1,5 @@
 //! Milestone 12 (Final Capstone): True Compositional `.Wrela` Synthesis + Zero-Label
-//! Sensory-Surprise & Online GRPO + Grounded 3-Switch Formal Logic + Self-Hosting WASM.
+//! Sensory-Surprise & Online GRPO + Grounded 3-Switch Formal Logic + Compiled WASM Policy Kernel.
 //!
 //! ZERO fixed 1-of-K law templates and ZERO supervised physics/formula labels in the GRPO loops:
 //!   - **Task 12A:** Zero-Shot Compositional `.Wrela` Physics Synthesis on 10 STRICTLY UNSEEN
@@ -8,7 +8,7 @@
 //!   - **Task 12B:** Zero-Shot Compositional Grounded Boolean Logic Synthesis on 10 STRICTLY
 //!     UNSEEN `{A, B, C}` RPN formulas (trained ONLY via Zero-Label Online GRPO from `wrelac`
 //!     compile verification + 6-of-8 partial physical probe consistency, ZERO target strings!).
-//!   - **Self-Hosting Pure SIMD128 `.Wrela` WASM Export:** Exports the trained 1.58-bit Ternary
+//!   - **Compiled WASM Policy Kernel Export (SIMD128 `.Wrela`):** Exports the trained 1.58-bit Ternary
 //!     Compositional Synthesizer to pure SIMD128 `.Wrela` WASM (`0 FP / 0 DIV / 0 imports`,
 //!     `0 LSB diff` across autoregressive token decoding steps) synthesizing brand-new `.Wrela`
 //!     WASM physics modules on unseen 3-force worlds!
@@ -868,8 +868,58 @@ fn train_zero_label_grpo_logic(
 }
 
 /// Physically verify a solved 3-switch door puzzle inside `world3d.wasm` (`World3DHost`):
-/// sets the real sliding door state to `true_door_opens` via physical switch block A,
-/// fires the red ball through the doorway toward the green goal cup, and returns `goal_hit`!
+/// 1. Compiles & executes the agent's OWN synthesized `.Wrela` WASM module across `(a,b,c) in {0,1}^3`
+///    to pick the minimal-cost switch configuration `(a*, b*, c*)` where `eval_door(a,b,c) == 1`.
+/// 2. Compiles & executes the world's ground-truth `.Wrela` door-circuit WASM on `(a*, b*, c*)`
+///    (A6 audit fix: ZERO direct Rust `f.truth_table[cfg_idx]` lookup!), physically actuates the
+///    sliding door in `world3d.wasm`, launches the ball through the doorway, and returns `hit_goal`.
+pub fn execute_synthesized_logic_and_physical_door(
+    engine: &WrelaEngine,
+    host: &mut World3DHost,
+    synth_rpn: &[usize],
+    gt_rpn: &[usize],
+) -> Result<bool, String> {
+    use wrelac::{compile_source, CompileOptions, OptLevel};
+    let opts = CompileOptions {
+        opt_level: OptLevel::O2,
+        bounds_checked: false,
+        run_audit: true,
+        ..CompileOptions::default()
+    };
+    let Ok(agent_src) = lower_logic_rpn_to_wrela(synth_rpn) else {
+        return Ok(false);
+    };
+    let agent_out = compile_source(&agent_src, "agent_door_logic.Wrela", &opts)?;
+    let mut agent_cart = engine.load_compiled(&agent_out, 500_000)?;
+
+    let mut chosen: Option<(i32, i32, i32)> = None;
+    let mut best_cost = u32::MAX;
+    for cfg_idx in 0..8usize {
+        let a = ((cfg_idx >> 2) & 1) as i32;
+        let b = ((cfg_idx >> 1) & 1) as i32;
+        let c = (cfg_idx & 1) as i32;
+        agent_cart.set_fuel(100_000)?;
+        if agent_cart.call_i32("door_open", &[a, b, c])? != 0 {
+            let cost = (a + b + c) as u32;
+            if cost < best_cost {
+                best_cost = cost;
+                chosen = Some((a, b, c));
+            }
+        }
+    }
+    let Some((a_sel, b_sel, c_sel)) = chosen else {
+        return Ok(false);
+    };
+
+    // Execute the outer world's compiled `.Wrela` door circuit on the agent's physical switches `(a_sel, b_sel, c_sel)`!
+    let gt_src = lower_logic_rpn_to_wrela(gt_rpn)?;
+    let gt_out = compile_source(&gt_src, "world_door_circuit.Wrela", &opts)?;
+    let mut gt_cart = engine.load_compiled(&gt_out, 500_000)?;
+    let door_opens = gt_cart.call_i32("door_open", &[a_sel, b_sel, c_sel])? != 0;
+
+    Ok(verify_physical_door_throw_in_world3d(engine, host, door_opens))
+}
+
 fn verify_physical_door_throw_in_world3d(
     engine: &WrelaEngine,
     host: &mut World3DHost,
@@ -1007,16 +1057,13 @@ fn eval_logic_model_on_unseen(
                     demo_example = Some((f.clone(), best_rpn.clone(), cand_tt, ep.observed_mask));
                 }
             }
-            // Grounded physical door solve: agent picks minimal-cost (fewest 1-bits) switch config
-            // that opens the door according to its OWN synthesized `.Wrela` WASM module!
-            let chosen_cfg = (0..8usize)
-                .filter(|&i| cand_tt[i] == 1)
-                .min_by_key(|&i| i.count_ones());
-            if let Some(cfg_idx) = chosen_cfg {
-                let true_opens = f.truth_table[cfg_idx] == 1;
-                if verify_physical_door_throw_in_world3d(engine, host, true_opens) {
-                    phys_solved += 1;
-                }
+            // Grounded physical door solve (A6 audit fix): actually compile & execute the agent's
+            // synthesized `.Wrela` WASM module to choose physical switches `(a, b, c)` and apply
+            // them to the world's compiled `.Wrela` door circuit inside `world3d.wasm`!
+            if execute_synthesized_logic_and_physical_door(engine, host, &best_rpn, &f.rpn)
+                .unwrap_or(false)
+            {
+                phys_solved += 1;
             }
         }
     }
@@ -1646,7 +1693,7 @@ pub fn run_milestone12_suite(engine: &WrelaEngine, seeds: usize) -> Milestone12R
             e.4 += util;
             e.5 += 1;
 
-            // Self-Hosting Pure SIMD128 `.Wrela` WASM Export on seed 0 Ternary GRPO synthesizer!
+            // Compiled WASM Policy Kernel Export (SIMD128 `.Wrela`) on seed 0 Ternary GRPO synthesizer!
             if seed_idx == 0 && qmode == QuantMode::Ternary {
                 let unseen_bundle: Vec<([f32; PHYS_OBS_DIM], Vec<usize>, i32, i32)> = unseen_eps
                     .iter()

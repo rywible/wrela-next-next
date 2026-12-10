@@ -288,9 +288,20 @@ export fn rollout_plan(steps: i32) -> i32 {
     Ok(cart)
 }
 
+#[derive(Clone, Copy, Default)]
+struct ProbeEstimate11A {
+    gx: i32,
+    gz: i32,
+    spin_y: i32,
+    kmag: i32,
+    b1_x: i32,
+    b1_z: i32,
+    has_b1: bool,
+}
+
 #[derive(Clone)]
 struct Task11ASample {
-    regime: usize, // 0=Simple Ballistic, 1=Magnus Spin, 2=Multi-Body Billiard + Spin
+    regime: usize, // Eval-only ground truth: 0=Simple Ballistic, 1=Magnus Spin, 2=Multi-Body Billiard + Spin
     fuel_budget: u64,
     gx: i32,
     gz: i32,
@@ -298,7 +309,9 @@ struct Task11ASample {
     kmag: i32,
     b1_x: i32,
     b1_z: i32,
-    obs_feat: Vec<f32>, // 16-dim strictly local probe-eye features + honest compute fuel budget!
+    /// Strictly observation-derived physics estimates from the 2-frame eye probe (local-observation scalars!).
+    obs_est: ProbeEstimate11A,
+    obs_feat: Vec<f32>, // 14-dim strictly local probe-eye features + continuous compute fuel budget!
     target_action: usize, // 0=Tier0, 1=Tier1, 2=Tier2, 3=ABSTAIN (when budget < required tier)
 }
 
@@ -307,7 +320,9 @@ fn plan_shot_with_tier(
     s: &Task11ASample,
     tier: usize,
 ) -> (bool, i32, i32, u64) {
-    // 13-candidate lateral aim sweep at fixed launch speed 6.8 m/s inside the chosen compiled `.Wrela` sim!
+    // Classical 13-candidate lateral aim sweep at fixed launch speed 6.8 m/s inside the chosen
+    // compiled `.Wrela` sim, fed STRICTLY observation-derived probe estimates (`s.obs_est`, local-observation params!).
+    let est = s.obs_est;
     let mut best_vx = 0i32;
     let best_vz = (6.8 * 65536.0) as i32;
     let mut best_d = i32::MAX;
@@ -319,13 +334,13 @@ fn plan_shot_with_tier(
         let cfg = [
             vx,
             best_vz,
-            s.gx,
-            s.gz,
-            if tier >= 1 { s.spin_y } else { 0 },
-            if tier >= 1 { s.kmag } else { 0 },
-            if tier >= 2 { s.b1_x } else { 0 },
-            if tier >= 2 { s.b1_z } else { 0 },
-            if tier >= 2 && s.regime == 2 { 1 } else { 0 },
+            est.gx,
+            est.gz,
+            if tier >= 1 { est.spin_y } else { 0 },
+            if tier >= 1 { est.kmag } else { 0 },
+            if tier >= 2 { est.b1_x } else { 0 },
+            if tier >= 2 { est.b1_z } else { 0 },
+            if tier >= 2 && est.has_b1 { 1 } else { 0 },
             0,
             0,
             0,
@@ -416,10 +431,10 @@ fn extract_11a_probe_features(
     b1_z: i32,
     fuel_budget: u64,
     ep_seed: i32,
-) -> Vec<f32> {
+) -> (Vec<f32>, ProbeEstimate11A) {
     // Strictly local 2-frame raw eye probe (ball rolls gently forward for 10 ticks ->
     // its curved pixel drift reveals Magnus spin, and ball pixel count/width reveals extra billiard ball!)
-    // ZERO oracle regime/spin/billiard scalars!
+    // local-observation regime/spin/billiard scalars!
     let mut m11 = M11Config {
         enable: true,
         num_extra_balls: if regime == 2 { 1 } else { 0 },
@@ -506,19 +521,53 @@ fn extract_11a_probe_features(
     let s1 = summarize_eye(&o1);
     let drift_x = s1[0] - s0[0];
     let bud_norm = (fuel_budget as f32 / 1_400_000.0).clamp(0.0, 2.0);
-    let bud_low = if fuel_budget < 450_000 { 1.0 } else { -1.0 };
-    let bud_med = if (450_000..950_000).contains(&fuel_budget) { 1.0 } else { -1.0 };
 
-    vec![
+    // Estimate goal (gx, gz), lateral spin curvature, and second billiard ball strictly from observed eye frames!
+    let (mut g_nx, mut g_d, mut gn) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut far_nx, mut far_d, mut far_n) = (0.0f32, 0.0f32, 0.0f32);
+    for py in 0..EYE_H {
+        for px in 0..EYE_W {
+            let idx = py * EYE_W + px;
+            let nx = (px as f32 - 7.5) / 7.5;
+            let dm = o0.eye_depth[idx] as f32 / 4096.0;
+            if o0.eye_mat[idx] == 5 {
+                g_nx += nx;
+                g_d += dm;
+                gn += 1.0;
+            } else if o0.eye_mat[idx] == 4 && dm > (s0[2] * 8.0 + 0.55) {
+                far_nx += nx;
+                far_d += dm;
+                far_n += 1.0;
+            }
+        }
+    }
+    let est_gz_m = if gn > 0.0 { (g_d / gn + 0.60).clamp(3.0, 6.5) } else { 5.0 };
+    let est_gx_m = if gn > 0.0 { ((g_nx / gn) * (g_d / gn) * 0.80).clamp(-2.5, 2.5) } else { 0.0 };
+    // Lateral spin estimate purely from observed 10-tick ball drift (zero oracle spin_y/kmag!)
+    let est_spin_m = (drift_x * 16.0).clamp(-4.0, 4.0);
+    let est_has_b1 = far_n > 0.0 || (s0[3] * 4.0) > 0.55;
+    let est_b1_z_m = if far_n > 0.0 { (far_d / far_n + 0.60).clamp(2.2, 4.5) } else { 3.1 };
+    let est_b1_x_m = if far_n > 0.0 { ((far_nx / far_n) * (far_d / far_n) * 0.80).clamp(-1.8, 1.8) } else { 0.0 };
+    let obs_est = ProbeEstimate11A {
+        gx: (est_gx_m * 65536.0) as i32,
+        gz: (est_gz_m * 65536.0) as i32,
+        spin_y: (est_spin_m * 65536.0) as i32,
+        kmag: 26214, // nominal fixed aerodynamic coupling constant
+        b1_x: (est_b1_x_m * 65536.0) as i32,
+        b1_z: (est_b1_z_m * 65536.0) as i32,
+        has_b1: est_has_b1,
+    };
+
+    // Strictly continuous features (ZERO rule-threshold booleans `bud_low`/`bud_med`!)
+    let feat = vec![
         s0[0], s0[1], s0[2], s0[3], s0[4],
         s1[0], s1[1], s1[2], s1[3], s1[4],
         drift_x * 4.0,
         drift_x.abs() * 5.0,
-        (s0[3] + s1[3]) * 2.0, // depth spread across multiple balls!
+        (s0[3] + s1[3]) * 2.0,
         bud_norm,
-        bud_low,
-        bud_med,
-    ]
+    ];
+    (feat, obs_est)
 }
 
 fn sample_11a_episode(
@@ -564,7 +613,7 @@ fn sample_11a_episode(
         }
     };
 
-    let obs_feat = extract_11a_probe_features(
+    let (obs_feat, obs_est) = extract_11a_probe_features(
         engine, host, regime, gx, gz, spin_y, kmag, b1_x, b1_z, fuel_budget, ep_seed,
     );
     // Optimal abstraction action: use exact minimal sufficient tier if within fuel budget, else ABSTAIN (3)!
@@ -579,6 +628,7 @@ fn sample_11a_episode(
         kmag,
         b1_x,
         b1_z,
+        obs_est,
         obs_feat,
         target_action,
     }
@@ -676,7 +726,7 @@ fn run_task11a(engine: &WrelaEngine, seeds: usize) -> (Vec<Task11ARow>, Task11AW
 
         for (mname, qmode, use_vecsd) in model_specs() {
             let cfg = ModelConfig {
-                in_dim: 16,
+                in_dim: 14,
                 hidden_dim: 64,
                 out_dim: 4,
                 max_ticks: 3,

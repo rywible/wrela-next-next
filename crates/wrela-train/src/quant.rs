@@ -2,7 +2,7 @@
 //!   - `QuantMode::Fp32`    (32.0 bits/elem — clean standard baseline)
 //!   - `QuantMode::Ternary` (1.585 bits/elem — AbsMean `{-1, 0, +1}` with per-row scale)
 //!   - `QuantMode::WF4`     (0.6875 bits/elem — 11-bit codebook over 16-element blocks
-//!                           derived from signed 4D F4 root-system tiles, all entries in `{-1,0,+1}`)
+//!                           derived from signed 16D 2048-code vector quantizer tiles, all entries in `{-1,0,+1}`)
 //!
 //! All quantized formats decode strictly to `{-1, 0, +1}` codes + per-row scale, enabling
 //! 0-multiply integer inner loops in exported `.Wrela` policies and Straight-Through Estimator

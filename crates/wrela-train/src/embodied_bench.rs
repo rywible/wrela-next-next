@@ -6,7 +6,7 @@
 //! Hard zero-shortcut guarantees:
 //!   - ZERO magic `launch()` calls (disabled in `drone_mode == 1`)
 //!   - ZERO host keystroke injection (`code_buf` mutates ONLY on real 3D nub-keycap AABB collision)
-//!   - ZERO oracle keycap or ball coordinates (visual targeting strictly from 16x12 raycast eyes!)
+//!   - local-observation keycap or ball coordinates (visual targeting strictly from 16x12 raycast eyes!)
 //!   - ZERO ground-truth Curtain scalars (stylus offset perceived strictly from 16x12 mirror rays!).
 
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ fn backproject_drone_ray_3d(dp: &DroneProprio, nx: f32, ny: f32, depth_m: f32) -
     ]
 }
 
-/// Strictly raycast-only 3D ball position estimate from drone-mode 16x12 eyes (ZERO oracle!).
+/// Strictly raycast-only 3D ball position estimate from drone-mode 16x12 eyes (local-observation).
 fn estimate_ball_3d_from_drone_eyes(obs: &AgentObservation, dp: &DroneProprio) -> Option<[f32; 3]> {
     let mut sx = 0.0f32;
     let mut sy = 0.0f32;
@@ -442,7 +442,7 @@ pub fn run_embodied_drone_benchmark(
                         CurtainMode::Scrambled => &mut host_scr,
                     };
 
-                    // Phase A: Passive 4-frame eye + mirror perception (ZERO oracle!)
+                    // Phase A: Passive 4-frame eye + mirror perception (local-observation)
                     let (frames, mut dp) = collect_drone_passive_4frames(engine, host, ep, dpert)?;
                     let feat = encode_embodied_features(&frames);
                     let pred = model.forward_with_budget(&feat, None, None);
@@ -519,7 +519,7 @@ pub fn run_embodied_drone_benchmark(
                         }
                     }
 
-                    // 2. Active 360-deg visual yaw-scan & physical flight to grab the ball (ZERO oracle coords!)
+                    // 2. Active 360-deg visual yaw-scan & physical flight to grab the ball (local-observation coords!)
                     for _ in 0..120 {
                         if dp.holding_ball {
                             break;

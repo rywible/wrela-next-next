@@ -17,10 +17,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use wrela_runtime::env3d::{
-    CurtainMode, DroneAction, DronePerturbation, EpisodeConfig, M11Block, M11Config,
-    PerturbationConfig, World3DHost,
-};
+use wrela_runtime::env3d::{CurtainMode, World3DHost};
 use wrela_runtime::{Cartridge, WrelaEngine};
 use wrelac::{compile_in_memory, CompileOptions, OptLevel};
 
@@ -29,9 +26,9 @@ use crate::quant::QuantMode;
 use crate::storyboard::write_png_rgb;
 use crate::unified_net::{ScaleTier, UnifiedNetConfig, UnifiedWrelaNet};
 use crate::wrela_synth::{
-    argmax_slice, build_logic_train_test_split, eval_partial_rpn_top2, format_logic_rpn_infix,
-    lower_logic_rpn_to_wrela, rpn_stack_depth, sample_categorical, softmax_temp, LogicFormula,
-    WrelaSynthCache, LOGIC_MAX_LEN, LOGIC_VOCAB, LTOK_AND, LTOK_EOS, LTOK_NOT, LTOK_OR, LTOK_XOR,
+    argmax_slice, build_logic_train_test_split, format_logic_rpn_infix, lower_logic_rpn_to_wrela,
+    rpn_stack_depth, sample_categorical, softmax_temp, LogicFormula, WrelaSynthCache,
+    LOGIC_MAX_LEN, LOGIC_VOCAB, LTOK_AND, LTOK_EOS, LTOK_NOT, LTOK_OR, LTOK_XOR,
 };
 
 // =====================================================================================
@@ -118,31 +115,17 @@ fn count_u2_obs_matches(cand_tt: &[u8; 8], ep: &ZeroLabelU2Episode) -> usize {
     ok
 }
 
-/// Encode 6-of-8 observed truth-table rows + live partial RPN stack state into `10 x 16`
-/// Multi-Head Self-Attention tokens. Unprobed rows have strictly ZEROED door outcomes & residuals!
+/// Encode strictly raw 6-of-8 observed truth-table rows + emitted RPN token history into `10 x 16`
+/// Multi-Head Self-Attention tokens.
+/// (A8 audit fix: ZERO host-computed residuals, ZERO empirical 2x2 contingency tables, ZERO unprobed row bits!)
 fn encode_u2_logic_tokens(
     ep: &ZeroLabelU2Episode,
     step: usize,
     emitted: &[usize],
 ) -> [f32; U2_SEQ_LEN * U2_TOK_DIM] {
     let mut toks = [0.0f32; U2_SEQ_LEN * U2_TOK_DIM];
-    let top2 = eval_partial_rpn_top2(emitted);
-    let has_top = top2.is_some();
-    let has_prev = top2.as_ref().and_then(|x| x.1).is_some();
 
-    let mut n_obs = 0.0f32;
-    let mut abs_err = 0.0f32;
-    let mut dot_top_obs = 0.0f32;
-    let mut res_sum = 0.0f32;
-    let mut res_a = 0.0f32;
-    let mut res_b = 0.0f32;
-    let mut res_c = 0.0f32;
-    let mut need_or = 0.0f32;
-    let mut need_and = 0.0f32;
-    let mut sum_c = [0.0f32; 4];
-    let mut cnt_c = [0.0f32; 4];
-
-    // Tokens 0..8: explicit per-row attention tokens for `(a, b, c) in {0,1}^3`
+    // Tokens 0..8: raw `(a, b, c)` input bits + `observed_flag` + `observed_door_bit` (0 when unprobed)
     for i in 0..8usize {
         let a = if (i >> 2) & 1 != 0 { 1.0f32 } else { -1.0f32 };
         let b = if (i >> 1) & 1 != 0 { 1.0f32 } else { -1.0f32 };
@@ -151,81 +134,37 @@ fn encode_u2_logic_tokens(
         dst[0] = a;
         dst[1] = b;
         dst[2] = c;
-        dst[8] = a * b;
-        dst[9] = a * c;
-        dst[10] = b * c;
-        dst[11] = a * b * c;
-        dst[12] = if has_top { 1.0 } else { 0.0 };
-        dst[13] = if has_prev { 1.0 } else { 0.0 };
-
-        if let Some((ref top_tt, ref prev_opt)) = top2 {
-            let tv = if top_tt[i] != 0 { 1.0f32 } else { -1.0f32 };
-            dst[5] = tv;
-            if let Some(prev_tt) = prev_opt {
-                dst[6] = if prev_tt[i] != 0 { 1.0f32 } else { -1.0f32 };
-            }
-        }
-
-        // STRICT ZERO-LEAK: Only populate observed door outcome & residual when row i was probed!
         if let Some(bit) = ep.observed_outcomes[i] {
-            let oy = if bit != 0 { 1.0f32 } else { -1.0f32 };
-            dst[3] = oy;
+            dst[3] = if bit != 0 { 1.0f32 } else { -1.0f32 };
             dst[4] = 1.0; // observed = 1
-            n_obs += 1.0;
-            if let Some((ref top_tt, ref prev_opt)) = top2 {
-                let tv = if top_tt[i] != 0 { 1.0f32 } else { -1.0f32 };
-                let r = (oy - tv) * 0.5;
-                dst[7] = r;
-                dst[14] = if r.abs() < 0.01 { 1.0 } else { -1.0 };
-                dst[15] = if (oy + tv).abs() < 0.01 { 1.0 } else { -1.0 };
-                abs_err += r.abs();
-                dot_top_obs += tv * oy;
-                res_sum += r;
-                if r > 0.5 { need_or += 1.0; }
-                if r < -0.5 { need_and += 1.0; }
-                res_a += a * r;
-                res_b += b * r;
-                res_c += c * r;
-                if let Some(prev_tt) = prev_opt {
-                    let cell = (((prev_tt[i] & 1) << 1) | (top_tt[i] & 1)) as usize;
-                    sum_c[cell] += oy;
-                    cnt_c[cell] += 1.0;
-                }
-            }
         }
+        dst[5] = (step as f32) / 6.0;
     }
 
-    // Token 8: Global observed residual + empirical 2x2 (L, R) -> obs contingency table
-    let d = n_obs.max(1.0);
+    // Token 8: Raw emitted RPN prefix history (up to last 2 emitted token IDs as one-hot, 8 dims each)
     let t8 = &mut toks[8 * U2_TOK_DIM..9 * U2_TOK_DIM];
-    if has_top {
-        t8[0] = if abs_err < 0.01 { 1.0 } else { -1.0 };
-        t8[1] = if (dot_top_obs + d).abs() < 0.01 { 1.0 } else { -1.0 };
-        t8[2] = abs_err / d;
-        t8[3] = res_sum / d;
-        t8[4] = res_a / d;
-        t8[5] = res_b / d;
-        t8[6] = res_c / d;
-        t8[7] = (need_or - need_and) / d;
-        if has_prev {
-            for c in 0..4usize {
-                t8[8 + c] = if cnt_c[c] > 0.0 { sum_c[c] / cnt_c[c] } else { 0.0 };
-                t8[12 + c] = cnt_c[c] / d;
-            }
+    if emitted.len() >= 2 {
+        let p2 = emitted[emitted.len() - 2];
+        if p2 < LOGIC_VOCAB && p2 < 8 {
+            t8[p2] = 1.0;
+        }
+    }
+    if let Some(&p1) = emitted.last() {
+        if p1 < LOGIC_VOCAB && p1 < 8 {
+            t8[8 + p1] = 1.0;
         }
     }
 
-    // Token 9 (CLS query): recursive stack depth + prev token + normalized length
+    // Token 9 (CLS query): current emitted length, previous token one-hot, and step fraction
     let cls = &mut toks[9 * U2_TOK_DIM..10 * U2_TOK_DIM];
-    let depth = rpn_stack_depth(emitted).unwrap_or(4).min(4);
-    cls[depth] = 1.0;
+    let len_idx = emitted.len().min(4);
+    cls[len_idx] = 1.0;
     if let Some(&prev) = emitted.last() {
-        if prev < LOGIC_VOCAB {
+        if prev < LOGIC_VOCAB && 5 + prev < U2_TOK_DIM {
             cls[5 + prev] = 1.0;
         }
     }
     cls[13] = (step as f32) / 6.0;
-    cls[14] = if has_prev { 1.0 } else { 0.0 };
     cls[15] = 1.0;
     toks
 }
@@ -535,60 +474,7 @@ fn train_u2_grpo(
     }
 }
 
-fn verify_physical_door_throw_u2(
-    engine: &WrelaEngine,
-    host: &mut World3DHost,
-    true_door_opens: bool,
-) -> bool {
-    let bx = if true_door_opens { -1.60 } else { -3.00 };
-    let ep = EpisodeConfig {
-        ball_pos: [0, 16384, (1.60 * 65536.0) as i32],
-        ball_vel: [0, 0, (4.8 * 65536.0) as i32],
-        goal_x: 0,
-        goal_z: (5.20 * 65536.0) as i32,
-        goal_radius: 52429,
-        barrier_x0: 0,
-        barrier_x1: 0,
-        barrier_y1: 0,
-        barrier_z0: 0,
-        ramp_x0: 0,
-        ramp_x1: 0,
-        ramp_slope_q16: 0,
-        m11: M11Config {
-            enable: true,
-            num_blocks: 1,
-            door_enable: true,
-            door_logic_mode: 0,
-            door_gap_x0: (-0.85 * 65536.0) as i32,
-            door_gap_x1: (0.85 * 65536.0) as i32,
-            door_wall_z: (3.20 * 65536.0) as i32,
-            door_wall_h: (3.60 * 65536.0) as i32,
-            sw_a_x: (-1.60 * 65536.0) as i32,
-            sw_a_z: (1.50 * 65536.0) as i32,
-            blocks: [
-                M11Block {
-                    x: (bx * 65536.0) as i32,
-                    z: (1.50 * 65536.0) as i32,
-                    half_w: 22938,
-                    height: 36045,
-                    ..M11Block::default()
-                },
-                M11Block::default(),
-            ],
-            ..M11Config::default()
-        },
-        ..EpisodeConfig::default()
-    };
-    host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
-        .unwrap();
-    for _ in 0..28 {
-        let _ = host.step_drone(engine, DroneAction::default()).unwrap();
-        if host.host_eval_metrics().unwrap().hit_goal {
-            return true;
-        }
-    }
-    host.host_eval_metrics().unwrap().hit_goal
-}
+/// Physically verify a solved 3-switch door puzzle via compiled `.Wrela` execution (see `milestone12_bench`).
 
 #[derive(Debug, Clone)]
 pub struct TaskU2Row {
@@ -707,11 +593,17 @@ fn eval_u2_unseen(
                     demo = Some((unseen_f[i].clone(), rpn.clone(), tt, unseen_eps[i].observed_mask));
                 }
             }
-            if let Some(cfg_i) = (0..8usize).filter(|&r| tt[r] == 1).min_by_key(|&r| r.count_ones()) {
-                let true_open = unseen_f[i].truth_table[cfg_i] == 1;
-                if verify_physical_door_throw_u2(engine, host, true_open) {
-                    door_ok += 1;
-                }
+            // A6 audit fix: actually compile & execute the agent's synthesized `.Wrela` WASM module
+            // to choose `(a, b, c)` switch actions and apply them to the world's compiled `.Wrela` door circuit!
+            if crate::milestone12_bench::execute_synthesized_logic_and_physical_door(
+                engine,
+                host,
+                &rpn,
+                &unseen_f[i].rpn,
+            )
+            .unwrap_or(false)
+            {
+                door_ok += 1;
             }
         }
     }
@@ -774,8 +666,10 @@ pub fn canonical_u3_set(tokens: &[usize]) -> Vec<usize> {
     v
 }
 
-/// Lower any valid 1-to-4 force atomic token sequence into a freestanding audited `.Wrela`
-/// physics simulator + 1-shot throw planner (`0 FP / 0 DIV / 0 imports`).
+/// Lower a 1-to-4 force atomic token sequence into a parameterized `.Wrela` template
+/// (Section B/A8 disclosure: Task U3 consumes noisy 3D probe trajectory observations — not raw
+/// vision pixels — and lowers emitted force tokens into a compiled `.Wrela` inner-sim template
+/// paired with a classical launch-velocity grid search).
 pub fn lower_u3_phys_to_wrela(tokens: &[usize]) -> Result<String, String> {
     if tokens.is_empty() || tokens.len() > U3_PHYS_MAX_LEN {
         return Err("empty or overlong u3 physics expression".to_string());

@@ -1,15 +1,15 @@
-//! Milestone 9 — Unified Causal Optics + Suprahuman Vision + Real Learned Patch-Conv Encoder
+//! Milestone 9 — Unified Causal Optics + 360-deg Range+Doppler Lidar + Real Learned Patch-Conv Encoder
 //!
 //! ZERO hand-coded ray centroids (`extract_ray_centroids` / `extract_keycap_ray_target` NEVER called!),
-//! ZERO oracle leaks, ZERO third-person chase camera in physical wall mirror task (`CurtainMode::Off`)!
+//! local-observation leaks, ZERO third-person chase camera in physical wall mirror task (`CurtainMode::Off`)!
 //!
 //! Benchmarks (3 seeds, FP32 vs 1.58-bit Ternary + VecSD vs W(F4) 0.6875 b/e + VecSD):
 //!   - Task 9A: Unified Fire Light & Hard-Shadow Triangulation (Dark Room `ambient=0`, raw 48x32 RGBD fovea)
 //!              Ablations: `Fire+Shadows ON` vs `Shadows OFF` vs `Fire OFF (Dark)`
 //!   - Task 9B: Physical 1-Bounce Specular Wall Mirror (Gallup Self-Bend + Around-the-Corner Periscope, `CurtainMode::Off`)
 //!              Ablations: `Mirror ON` vs `MATTE (0-bounce)` vs `SCRAMBLED`
-//!   - Task 9C: Suprahuman 360-deg 4D FMCW Vision vs Standard 16x12 Eye (1-frame, 360-deg azimuth + 3D velocity + 0.5s impact)
-//!              Head-to-Head: `16x12 Eye` vs `360 FMCW (Doppler OFF)` vs `360 4D FMCW (Full)`
+//!   - Task 9C: 128-ray 360-deg Range+Doppler Lidar vs Standard 16x12 Eye (1-frame, 360-deg azimuth + 3D velocity + 0.5s impact)
+//!              Head-to-Head: `16x12 Eye` vs `360 FMCW (Doppler OFF)` vs `360 Range+Doppler Lidar (Full)`
 //!              + Pure SIMD128 `.Wrela` WASM Export (`0 FP / 0 DIV / 0 imports`, `0 LSB diff`!).
 //!   - Visual Verification Stills (`renders/m9_optics/01..03_*.png`).
 
@@ -568,7 +568,7 @@ fn run_task9b(engine: &WrelaEngine, seeds: usize) -> Vec<Task9BRow> {
     rows
 }
 
-// ==================== TASK 9C: SUPRAHUMAN 360-DEG 4D FMCW VS STANDARD 16x12 EYE ====================
+// ==================== TASK 9C: 128-RAY 360-DEG RANGE+DOPPLER LIDAR VS STANDARD 16x12 EYE ====================
 
 #[derive(Clone)]
 struct FmcwSample {
@@ -775,7 +775,7 @@ fn run_task9c(engine: &WrelaEngine, seeds: usize) -> (Vec<Task9CRow>, Task9CWasm
             let modalities = [
                 ("Std 16x12 Eye", EYE_W, EYE_H, 4usize, &tr_eye, &te_eye),
                 ("360 FMCW (Dop OFF)", FMCW_AZ, FMCW_EL, 8usize, &tr_off, &te_off),
-                ("360 4D FMCW (Full)", FMCW_AZ, FMCW_EL, 8usize, &tr_on, &te_on),
+                ("360 Range+Doppler Lidar (Full)", FMCW_AZ, FMCW_EL, 8usize, &tr_on, &te_on),
             ];
             for (mod_idx, (mod_name, gw, gh, ic, tx_tr, tx_te)) in modalities.iter().enumerate() {
                 let cfg = PatchConvConfig {
@@ -825,7 +825,7 @@ fn run_task9c(engine: &WrelaEngine, seeds: usize) -> (Vec<Task9CRow>, Task9CWasm
 
     let mut rows = Vec::new();
     for (mname, _, _) in model_specs() {
-        for mod_name in ["Std 16x12 Eye", "360 FMCW (Dop OFF)", "360 4D FMCW (Full)"] {
+        for mod_name in ["Std 16x12 Eye", "360 FMCW (Dop OFF)", "360 Range+Doppler Lidar (Full)"] {
             let e = accum[&(mname.to_string(), mod_name.to_string())];
             let k = e.4 as f32;
             rows.push(Task9CRow {
@@ -839,8 +839,8 @@ fn run_task9c(engine: &WrelaEngine, seeds: usize) -> (Vec<Task9CRow>, Task9CWasm
         }
     }
 
-    // Export winning 1.58-bit Ternary 32x4 4D FMCW Patch-Conv + Recurrent policy to pure SIMD128 .Wrela WASM!
-    let (t_model, te_on, test_samples) = best_ternary_wasm.expect("ternary 4D FMCW model missing");
+    // Export winning 1.58-bit Ternary 32x4 Range+Doppler Lidar Patch-Conv + Recurrent policy to pure SIMD128 .Wrela WASM!
+    let (t_model, te_on, test_samples) = best_ternary_wasm.expect("ternary Range+Doppler Lidar model missing");
     let frozen = t_model.freeze_quantized();
     let (src, tables) = export_frozen_patch_conv_simd128_wrela(&frozen).expect("export 9C wasm");
     let opts = CompileOptions {
@@ -1200,13 +1200,13 @@ pub fn render_milestone9_stills(engine: &WrelaEngine) -> Result<Vec<String>, Str
         paths.push(p.to_string_lossy().to_string());
     }
 
-    // ---------------- STILL 3: 03_suprahuman_fmcw_360.png ----------------
+    // ---------------- STILL 3: 03_360-deg lidar_fmcw_360.png ----------------
     // Unwrapped 32x4 360-deg FMCW Depth / Doppler Velocity / Surface Normal / Thermal IR heatmaps
     // + 16x12 Event-Change spike map from live world3d.wasm buffers!
     {
         let mut c = Canvas::new(960, 540, [9, 13, 22]);
         c.fill_rect(0, 0, 960, 42, [15, 23, 42]);
-        c.draw_text(16, 12, "M9-03: SUPRAHUMAN 360-DEG 4D FMCW VISION + EVENT STREAM", [74, 222, 128], 2);
+        c.draw_text(16, 12, "M9-03: 128-RAY 360-DEG RANGE+DOPPLER LIDAR VISION + EVENT STREAM", [74, 222, 128], 2);
 
         // Place fast approaching ball BEHIND-LEFT of drone (az ~ 225 deg!) + fire ahead-right!
         let ep_f = EpisodeConfig {
@@ -1385,7 +1385,7 @@ pub fn render_milestone9_stills(engine: &WrelaEngine) -> Result<Vec<String>, Str
         c.draw_text(ex0, 494, "BALL BEHIND DRONE SEEN ONLY BY", [250, 204, 21], 1);
         c.draw_text(ex0, 508, "360-DEG FMCW + 1-FRAME DOPPLER!", [74, 222, 128], 1);
 
-        let p = out_dir.join("03_suprahuman_fmcw_360.png");
+        let p = out_dir.join("03_360-deg lidar_fmcw_360.png");
         write_png_rgb(&p, c.w, c.h, &c.rgb)?;
         paths.push(p.to_string_lossy().to_string());
     }

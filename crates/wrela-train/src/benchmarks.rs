@@ -22,7 +22,7 @@ use crate::models::{FastWeightOverlay, ModelConfig, RecurrentModel, Rng};
 use crate::quant::QuantMode;
 
 /// Compact, strictly honest visual feature vector extracted ONLY from 16x12 raycast eye frames
-/// and honest proprioception (ZERO oracle coordinates!).
+/// and honest proprioception (local-observation coordinates!).
 /// 4 frames * 6 ball/goal ray features + 4 temporal velocity features + 4 scene/barrier ray features = 32 dims.
 pub fn encode_ray_sequence(frames: &[AgentObservation]) -> Vec<f32> {
     assert!(frames.len() >= 4);
@@ -145,7 +145,7 @@ pub fn encode_curtain_features(obs: &AgentObservation) -> [f32; 12] {
         mg[0],                                   // unperturbed mirror-camera goal horizontal centroid
         mg[2],                                   // unperturbed mirror-camera goal min depth
         mb[0],                                   // unperturbed mirror-camera ball horizontal centroid
-        (c.tick_budget_remaining as f32) / 8.0,  // indirect host tick budget remaining
+        (c.outer_tick as f32) / 32.0,            // honest elapsed outer tick (A2 fix: zero tick_budget_override!)
         (c.last_sim_residual_q16 as f32) / 65536.0, // past raycast-derived sim-vs-real residual
         1.0,                                     // curtain active flag
     ]
@@ -955,7 +955,6 @@ pub fn run_stage4_and_export(
         let (frames_on, _) = collect_passive_4frames(&mut host_on, ep, pert)?;
         let mut feat_on = encode_ray_sequence(&frames_on);
         feat_on.extend_from_slice(&encode_curtain_features(&frames_on[1]));
-        let budget_on = frames_on[1].curtain.as_ref().map(|c| c.tick_budget_remaining);
 
         let (frames_off, _) = collect_passive_4frames(&mut host_off, ep, pert)?;
         let mut feat_off = encode_ray_sequence(&frames_off);
@@ -964,9 +963,8 @@ pub fn run_stage4_and_export(
         let (frames_scr, _) = collect_passive_4frames(&mut host_scr, ep, pert)?;
         let mut feat_scr = encode_ray_sequence(&frames_scr);
         feat_scr.extend_from_slice(&encode_curtain_features(&frames_scr[1]));
-        let budget_scr = frames_scr[1].curtain.as_ref().map(|c| c.tick_budget_remaining);
 
-        test_cases.push((ep, pert, feat_on, budget_on, feat_off, feat_scr, budget_scr));
+        test_cases.push((ep, pert, feat_on, feat_off, feat_scr));
     }
 
     let model_specs: [(&str, ModelConfig); 3] = [
@@ -1027,39 +1025,36 @@ pub fn run_stage4_and_export(
             let mut model = RecurrentModel::new(mcfg.clone(), seed + 400);
             train_supervised(&mut model, &train_x, &train_y, 70, 16, 0.008, seed + 400);
 
-            for (ep, pert, f_on, b_on, f_off, f_scr, b_scr) in &test_cases {
-                for (mi, (feat, observed_budget)) in [
-                    (f_on, *b_on),
-                    (f_off, None),
-                    (f_scr, *b_scr),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    // Strictly honest: agent uses ONLY the tick budget observed in its own
-                    // CurtainTelemetry (None when Curtain OFF, decoy when Curtain SCRAMBLED).
-                    let live_budget = observed_budget
-                        .map(|b| (b as usize).clamp(1, mcfg.max_ticks));
-                    let out = model.forward_with_budget(feat, live_budget, None);
+            for (ep, pert, f_on, f_off, f_scr) in &test_cases {
+                for (mi, feat) in [f_on, f_off, f_scr].iter().enumerate() {
+                    // A2 audit fix: ZERO host clamping to hidden `tick_budget_override`!
+                    // Model runs with its own intrinsic adaptive halting (`live_budget = None`).
+                    let out = model.forward_with_budget(feat, None, None);
                     ticks[mi] += out.ticks_used as f32;
                     if out.ticks_used <= (pert.tick_budget_override as usize) {
                         budget_ok[mi] += 1.0;
                     }
 
+                    // A1 audit fix: local-observation `ep.restitution_q16`! Use neutral prior (0.68 Q16 = 44564).
                     let sim_params = InnerSimParams {
                         gravity_y: (((out.y[2] * 4.0 - 9.0).clamp(-14.0, -4.0)) * 65536.0) as i32,
                         wind_x: (((out.y[3] * 2.5).clamp(-3.0, 3.0)) * 65536.0) as i32,
-                        restitution_q16: ep.restitution_q16,
+                        restitution_q16: 44564,
                         goal_x: ((out.y[4] * 2.0) * 65536.0) as i32,
                         goal_z: ((out.y[5] * 2.0 + 5.0) * 65536.0) as i32,
-                        goal_radius: ep.goal_radius,
+                        goal_radius: 45875,
                         motor_yaw_bias_bam: (out.y[0] * 4096.0).clamp(-4500.0, 4500.0) as i32,
                         motor_speed_scale_q16: ((out.y[1] * 16384.0 + 65536.0).clamp(40000.0, 95000.0)) as i32,
                         ..InnerSimParams::default()
                     };
+                    let t_cmp = std::time::Instant::now();
                     let mut inner = InnerWrelaComputer::from_params(engine, sim_params, 5_000_000)?;
+                    host_on.record_inner_compile_us(
+                        (t_cmp.elapsed().as_secs_f64() * 1_000_000.0).round().max(1.0) as i32,
+                    );
                     let (sy, sp, ss, _) = plan_shot_in_inner_sim(&mut inner)?;
                     let (d, h) = run_outer_irreversible_shot(&mut host_on, *ep, *pert, sy, sp, ss)?;
+                    host_on.record_sim_residual_q16((d * 65536.0) as i32);
                     errs[mi] += d;
                     if h {
                         hits[mi] += 1.0;
@@ -1106,7 +1101,7 @@ pub fn run_stage4_and_export(
     let mut tick_matches = 0usize;
     let samples = test_cases.len();
 
-    for (_, pert, f_on, _, _, _, _) in &test_cases {
+    for (_, pert, f_on, _, _) in &test_cases {
         let obs_q16: Vec<i32> = f_on.iter().map(|&v| f32_to_q16(v)).collect();
         let budget = (pert.tick_budget_override as usize).clamp(1, frozen.cfg.max_ticks);
         let (ref_out, ref_ticks) = eval_frozen_q16_reference(&frozen, &obs_q16, Some(budget));

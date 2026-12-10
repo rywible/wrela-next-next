@@ -71,7 +71,7 @@ fn sample_task6a_episode(rng: &mut Rng, ep_seed: i32) -> EpisodeConfig {
 }
 
 /// Physically fly the drone stylus forward to touch & lift the ball, collecting strictly local
-/// eye + touch + contact-taste readings (ZERO oracle!).
+/// eye + touch + contact-taste readings (local-observation).
 fn probe_ball_physically(
     engine: &WrelaEngine,
     host: &mut World3DHost,
@@ -238,7 +238,7 @@ fn sample_task6b_episode(rng: &mut Rng, ep_seed: i32) -> EpisodeConfig {
 }
 
 /// Fly a short safe 3-point lateral hover-probe in front of the barrier (`z = 1.2m`, `x = -1.2, 0.0, +1.2`)
-/// sampling ONLY the 6-face hull thermal skin (`therm_out[0..8]`) + goal eye rays (ZERO oracle!).
+/// sampling ONLY the 6-face hull thermal skin (`therm_out[0..8]`) + goal eye rays (local-observation).
 fn probe_thermal_gradient(
     engine: &WrelaEngine,
     host: &mut World3DHost,
@@ -533,7 +533,7 @@ pub fn run_milestone6_benchmark(
                     let gz_est = (o.y[4] * 1.5 + 5.5).clamp(3.8, 7.2);
 
                     // 1. Physical Navigation around occluded fire (fly past barrier to fixed waypoint z = 2.95m
-                    //    choosing the safe corridor side from fx_est — ZERO oracle fire_z!)
+                    //    choosing the safe corridor side from fx_est — local-observation fire_z!)
                     let safe_side_x = if fx_est >= 0.0 { -1.05f32 } else { 1.05f32 };
                     host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())?;
                     for _ in 0..44 {

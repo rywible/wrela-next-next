@@ -124,8 +124,7 @@ fn observe_task7a(host: &mut World3DHost, ep: EpisodeConfig) -> Result<Vec<f32>,
     host.reset(ep, PerturbationConfig::default())?;
     let mut peak_a = [0i32; 8];
     let mut peak_e = 0i32;
-    let mut max_flux = 0i32;
-    let mut sum_flux = 0i32;
+    let mut max_imu = 0i32;
     for _ in 0..20 {
         let o = host.step(AgentAction::default())?;
         let e = o.audio[0] + o.audio[1];
@@ -133,8 +132,7 @@ fn observe_task7a(host: &mut World3DHost, ep: EpisodeConfig) -> Result<Vec<f32>,
             peak_e = e;
             peak_a = o.audio;
         }
-        max_flux = max_flux.max(o.bit_flux_popcnt);
-        sum_flux += o.bit_flux_popcnt;
+        max_imu = max_imu.max(o.field[6].abs() + o.field[8].abs());
     }
     Ok(vec![
         peak_a[0] as f32 / 4096.0,
@@ -145,8 +143,8 @@ fn observe_task7a(host: &mut World3DHost, ep: EpisodeConfig) -> Result<Vec<f32>,
         peak_a[5] as f32 / 3.0,
         peak_a[6] as f32 / 1024.0, // R - L stereo amp diff
         peak_a[7] as f32,
-        max_flux as f32 / 128.0,
-        sum_flux as f32 / 1024.0,
+        max_imu as f32 / 65536.0,
+        0.0,
     ])
 }
 
@@ -292,7 +290,7 @@ fn sample_task7c_episode(rng: &mut Rng, ep_seed: i32, kind: usize) -> EpisodeCon
 }
 
 /// Physically fly the drone along 3 room waypoints reading ONLY `field_out[0..6]` at its own
-/// 3D body position + stationary goal rays (ZERO passive ball drop, ZERO oracle!).
+/// 3D body position + stationary goal rays (ZERO passive ball drop, local-observation).
 fn active_field_sweep(
     engine: &WrelaEngine,
     host: &mut World3DHost,
@@ -449,7 +447,6 @@ pub fn run_milestone7_benchmark(
     {
         host.sensory_cfg = SensoryBusConfig {
             audio: *sw,
-            bit_flux: *sw,
             ..SensoryBusConfig::default()
         };
         for &(ep, _) in &test7a {
@@ -826,13 +823,14 @@ pub fn run_milestone7_benchmark(
         let (ep, b_idx, _) = sample_7d(&mut r7d_tr, 73_400 + i as i32);
         let o = host.reset(ep, PerturbationConfig::default())?;
         let (_, gf) = extract_ray_centroids(&o);
+        // Honest compute features ONLY (ZERO hidden tick_budget_override or compute_rollout_budget!)
         x7d_tr.push(vec![
             gf[0],
             gf[2],
             o.compute[0] as f32 / 50_000.0,
-            o.compute[1] as f32 / 8.0,
+            o.compute[1] as f32 / 32.0,
             o.compute[2] as f32 / 5000.0,
-            o.compute[3] as f32 / 64.0,
+            0.0,
         ]);
         let mut ty = vec![0.0f32; 4];
         ty[b_idx] = 1.0;
@@ -857,9 +855,9 @@ pub fn run_milestone7_benchmark(
                 gf[0],
                 gf[2],
                 o.compute[0] as f32 / 50_000.0,
-                o.compute[1] as f32 / 8.0,
+                o.compute[1] as f32 / 32.0,
                 o.compute[2] as f32 / 5000.0,
-                o.compute[3] as f32 / 64.0,
+                0.0,
             ]);
         }
     }
@@ -896,14 +894,18 @@ pub fn run_milestone7_benchmark(
                             tier = k;
                         }
                     }
+                    // Estimate goal position strictly from observed ray centroids + nominal physics prior
+                    // (A5 audit fix: local-observation ep.gravity_y / ep.wind_x / ep.goal_x / ep.goal_z!)
+                    let obs_gx_m = (x7d_te[si][ei][0] * x7d_te[si][ei][1] * 6.4).clamp(-2.0, 2.0);
+                    let obs_gz_m = (x7d_te[si][ei][1] * 8.0 + 0.6).clamp(3.2, 6.4);
                     let sp = InnerSimParams {
-                        gravity_y: ep.gravity_y,
-                        wind_x: ep.wind_x,
-                        restitution_q16: ep.restitution_q16,
-                        drag_q16: ep.drag_q16,
-                        goal_x: ep.goal_x,
-                        goal_z: ep.goal_z,
-                        goal_radius: ep.goal_radius,
+                        gravity_y: -642253, // nominal -9.8 m/s^2 prior (zero oracle ep.gravity_y)
+                        wind_x: 0,          // neutral prior (zero oracle ep.wind_x)
+                        restitution_q16: 44564,
+                        drag_q16: 65012,
+                        goal_x: (obs_gx_m * 65536.0) as i32,
+                        goal_z: (obs_gz_m * 65536.0) as i32,
+                        goal_radius: 45875,
                         ..InnerSimParams::default()
                     };
                     let mut sim = InnerWrelaComputer::from_params(engine, sp, 5_000_000)?;

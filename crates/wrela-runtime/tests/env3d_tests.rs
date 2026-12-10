@@ -151,16 +151,16 @@ fn curtain_modes_causally_reflect_or_hide_self_perturbations() {
         curt.mirror_mat.iter().any(|&m| m == 9),
         "third-person mirror must see agent body"
     );
+    // A3 audit fix: mat=10 speed-scale beacon MUST be completely absent!
     assert!(
-        curt.mirror_mat.iter().any(|&m| m == 10),
-        "third-person mirror must see aim turret beacon"
+        curt.mirror_mat.iter().all(|&m| m != 10),
+        "mat=10 motor_speed_scale beacon must not exist in world3d.Wrela"
     );
-    assert_eq!(curt.tick_budget_remaining, 3, "curtain must reflect tick budget crunch");
     assert_eq!(curt.outer_tick, 1, "curtain must reflect outer tick");
 
-    // Verify motor yaw drift visibly changes the third-person mirror rays (no scalar shortcut!)
+    // Verify camera visor yaw offset visibly shifts the 3D visor (mat=11) in third-person mirror rays
     let mut pert_flip = pert;
-    pert_flip.motor_yaw_bias_bam = -3200;
+    pert_flip.cam_yaw_offset_bam = 2400;
     h_on.reset(ep, pert_flip).unwrap();
     let o_flip = h_on
         .step(AgentAction {
@@ -173,7 +173,7 @@ fn curtain_modes_causally_reflect_or_hide_self_perturbations() {
     let curt_flip = o_flip.curtain.unwrap();
     assert_ne!(
         curt_flip.mirror_mat, curt.mirror_mat,
-        "changing motor yaw bias must visibly shift the 3D aim beacon in mirror rays"
+        "changing camera yaw offset must visibly shift the 3D visor in mirror rays"
     );
 
     // 3. Curtain SCRAMBLED -> present, same shape, but decorrelated from true telemetry
@@ -553,20 +553,18 @@ fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
     let mut hear_bounce = |ep: EpisodeConfig| {
         host.reset(ep, PerturbationConfig::default()).unwrap();
         let mut best_audio = [0i32; 8];
-        let mut max_flux = 0i32;
         for _ in 0..20 {
             let o = host.step(AgentAction::default()).unwrap();
             assert!(!o.eye_mat.contains(&4), "ball must be visually occluded behind barrier");
             if o.audio[7] != 0 && best_audio[7] == 0 {
                 best_audio = o.audio;
             }
-            max_flux = max_flux.max(o.bit_flux_popcnt);
         }
-        (best_audio, max_flux)
+        best_audio
     };
 
-    let (aud_right_hard, flux_r) = hear_bounce(make_bounce_ep(1.6, 0.88));
-    let (aud_left_soft, flux_l) = hear_bounce(make_bounce_ep(-1.6, 0.42));
+    let aud_right_hard = hear_bounce(make_bounce_ep(1.6, 0.88));
+    let aud_left_soft = hear_bounce(make_bounce_ep(-1.6, 0.42));
     assert_eq!(aud_right_hard[7], 1);
     assert_eq!(aud_left_soft[7], 1);
     assert!(
@@ -581,7 +579,6 @@ fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
         aud_right_hard[4],
         aud_left_soft[4]
     );
-    assert!(flux_r > 10 && flux_l > 10, "bit_flux_popcnt must detect occluded outer-state changes");
 
     // 2. Optical Smoke Blindness + 360-deg Echo Ring + Wind-Advected Stereo Smell + IR Vision
     let ep_smoke = EpisodeConfig {
@@ -626,7 +623,7 @@ fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
     // IR vision channel MUST still see heat even under optical smoke!
     assert!(o_smoke.eye_ir.iter().any(|&v| v > 1000));
 
-    // 3. Local Vector Field Sensor flips sign across z = 2.6m under WindShearWall
+    // 3. A7 audit fix: Local hull IMU / uncommanded drift sensor NEVER leaks raw global wind/law constants!
     let ep_shear = EpisodeConfig {
         barrier_x0: 0,
         barrier_x1: 0,
@@ -634,31 +631,31 @@ fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
         barrier_z0: 0,
         wind_x: 0,
         law: PhysicsLaw::WindShearWall,
-        law_param0: 393216, // +6.0 m/s^2 for z < 2.6m, -6.0 m/s^2 for z >= 2.6m
+        law_param0: 393216, // +6.0 m/s^2 hidden global law param
         ..EpisodeConfig::default()
     };
     let (o_near, _) = host
         .reset_drone(ep_shear, PerturbationConfig::default(), DronePerturbation::default())
         .unwrap();
-    assert!(o_near.field[0] > 300_000, "near-field local wind_x must be +6 m/s^2");
-    // Fly drone physically past z = 2.6m
-    let mut o_far = o_near;
-    for _ in 0..45 {
-        let (o, _, _) = host
-            .step_drone(
-                &engine,
-                DroneAction {
-                    thrust_z_q16: 1_500_000,
-                    ..DroneAction::default()
-                },
-            )
-            .unwrap();
-        o_far = o;
-    }
     assert!(
-        o_far.field[0] < -300_000,
-        "far-field local wind_x must flip to -6 m/s^2 once drone flies past z=2.6m (got {})",
-        o_far.field[0]
+        o_near.field[0].abs() < 40_000,
+        "A7: stationary drone field[0] must NOT leak raw global law_param0 (got {})",
+        o_near.field[0]
+    );
+    // Accelerate drone forward -> vestibular IMU field[8] measures actual local hull Z acceleration!
+    let (o_accel, _, _) = host
+        .step_drone(
+            &engine,
+            DroneAction {
+                thrust_z_q16: 1_500_000,
+                ..DroneAction::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        o_accel.field[8] > 500_000,
+        "local vestibular IMU field[8] must measure real forward hull acceleration (got {})",
+        o_accel.field[8]
     );
 
     // Verify independent mute switch zeroes echo & audio cleanly
@@ -915,7 +912,7 @@ fn milestone9_unified_fire_shadows_wall_mirror_fmcw_and_events() {
         "matte 0-bounce panel must hide body/stylus/ball reflection"
     );
 
-    // 3. Suprahuman 360-deg 4D FMCW Vision: detect fast ball directly BEHIND drone with exact Doppler sign!
+    // 3. 128-ray 360-deg Range+Doppler Lidar: detect fast ball directly BEHIND drone with exact Doppler sign!
     // Drone sits at (0, 1.5m, 3.0m) after moving, or simpler: ball at (0, 1.5m, 0.35m) behind drone at (0, 1.5m, 0.6m) -> wait:
     // put ball behind drone at z = 0.25m? Better: fly drone to z = 3.0m or test ball at x = -2.2m (90 deg left, outside 16x12 FOV!)
     let ep_fmcw = EpisodeConfig {
@@ -1462,4 +1459,95 @@ fn section_j_observe_is_state_pure_and_snapshot_restores_host_and_run_triggers()
         o2.curtain.unwrap().outer_state_hash,
         "reset() must reset scramble_seed deterministically per episode"
     );
+}
+
+#[test]
+fn section_r2_oracle_barrier_no_mat10_no_budget_leak_and_live_telemetry() {
+    use wrela_runtime::env3d::{AgentObs, EvalOnly, ObjectPropsConfig, PhysicsLaw};
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::On).unwrap();
+
+    // A3: Changing motor_speed_scale produces ZERO mat=10 beacon pixels in mirror or eye rays!
+    for &scale in &[45_875i32, 65_536, 85_197] {
+        let pert = PerturbationConfig {
+            motor_yaw_bias_bam: 1500,
+            cam_yaw_offset_bam: 0,
+            motor_speed_scale_q16: scale,
+            tick_budget_override: 3,
+        };
+        let obs: AgentObs = host.reset(EpisodeConfig::default(), pert).unwrap();
+        assert!(
+            obs.eye_mat.iter().all(|&m| m != 10),
+            "eye_mat must never contain removed mat=10 beacon"
+        );
+        let curt = obs.curtain.as_ref().expect("curtain ON");
+        assert!(
+            curt.mirror_mat.iter().all(|&m| m != 10),
+            "mirror_mat must never contain removed mat=10 speed-scale beacon"
+        );
+    }
+
+    // A2 & A5: Hidden tick_budget_override and compute_rollout_budget MUST NOT leak into compute[*] or curtain!
+    let ep_low = EpisodeConfig {
+        obj_props: ObjectPropsConfig {
+            compute_rollout_budget: 4,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let ep_high = EpisodeConfig {
+        obj_props: ObjectPropsConfig {
+            compute_rollout_budget: 72,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let p_low = PerturbationConfig {
+        tick_budget_override: 2,
+        ..PerturbationConfig::default()
+    };
+    let p_high = PerturbationConfig {
+        tick_budget_override: 8,
+        ..PerturbationConfig::default()
+    };
+    let o_low = host.reset(ep_low, p_low).unwrap();
+    let o_high = host.reset(ep_high, p_high).unwrap();
+    assert_eq!(o_low.compute[1], o_high.compute[1], "tick_budget_override must not leak into compute[1]");
+    assert_eq!(o_low.compute[3], 0, "compute_rollout_budget must not leak into compute[3]");
+    assert_eq!(o_high.compute[3], 0, "compute_rollout_budget must not leak into compute[3]");
+
+    // A7: Hidden global wind / attractor constants MUST NOT leak into stationary field[0..6]!
+    let ep_wind = EpisodeConfig {
+        wind_x: 327_680, // +5.0 m/s^2 global wind
+        law: PhysicsLaw::WindShearWall,
+        law_param0: 262_144,
+        law_param1: 131_072,
+        ..EpisodeConfig::default()
+    };
+    let o_wind = host.reset(ep_wind, PerturbationConfig::default()).unwrap();
+    assert!(
+        o_wind.field[0].abs() < 40_000 && o_wind.field[3] == 0 && o_wind.field[5] == 0,
+        "stationary field sense must not leak global wind/attractor constants: {:?}",
+        o_wind.field
+    );
+
+    // A9: Pure RGB+Depth+IR tensor exists with exact shape (5 * 192 = 960) and finite normalized values
+    let rgb_d_ir = o_wind.eye_rgb_depth_ir_f32();
+    assert_eq!(rgb_d_ir.len(), 192 * 5);
+    assert!(rgb_d_ir.iter().all(|v| v.is_finite()));
+
+    // Dead telemetry remediation: recording measured compile_us and sim_residual_q16 surfaces live > 0 values!
+    host.record_inner_compile_us(1_850);
+    host.record_sim_residual_q16(16_384);
+    let o_tel = host.observe().unwrap();
+    assert!(o_tel.compute[2] > 0, "last_inner_compile_us must be live > 0, got {}", o_tel.compute[2]);
+    assert!(
+        o_tel.meta_sense[0] > 0 && o_tel.curtain.as_ref().unwrap().last_sim_residual_q16 > 0,
+        "last_sim_residual_q16 must be live > 0"
+    );
+
+    // Type-level EvalOnly accessor returns ground truth strictly via explicit eval_only()
+    let eval_bundle: EvalOnly = host.eval_only().unwrap();
+    assert_eq!(eval_bundle.episode.wind_x, 327_680);
 }

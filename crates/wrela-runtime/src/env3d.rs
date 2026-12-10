@@ -121,7 +121,6 @@ pub struct SensoryBusConfig {
     pub field: SenseSwitch,
     pub echo: SenseSwitch,
     pub ir: SenseSwitch,
-    pub bit_flux: SenseSwitch,
     pub compute: SenseSwitch,
 }
 
@@ -355,16 +354,19 @@ pub struct FoveaFrame {
     pub shade: Vec<i32>,
 }
 
-/// 360-degree coherent 4D FMCW ray ring (32 azimuth x 4 elevation = 128 rays) rendered by `world3d.wasm::render_fmcw_360()`.
+/// 128-ray 360-degree Range+Doppler Lidar frame (`32 azimuth x 4 elevation = 128 rays`) rendered by `world3d.wasm::render_fmcw_360()`.
 #[derive(Debug, Clone)]
-pub struct FmcwFrame {
+pub struct Lidar360Frame {
     pub depth: Vec<i32>,
     pub doppler: Vec<i32>,
     pub mat_norm: Vec<i32>,
     pub shade_ir: Vec<i32>,
 }
 
-impl FmcwFrame {
+/// Backward-compatible alias for `Lidar360Frame` (128-ray 360-degree Range+Doppler Lidar).
+pub type FmcwFrame = Lidar360Frame;
+
+impl Lidar360Frame {
     #[inline]
     pub fn unpack_mat(mn: i32) -> i32 {
         mn & 0xFF
@@ -587,7 +589,7 @@ pub struct DroneAction {
     pub grab: bool,
 }
 
-/// Strictly honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!).
+/// Strictly honest embodied drone proprioception (local-observation ball/goal/keycap positions!).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DroneProprio {
     pub pos: [i32; 3],
@@ -766,9 +768,7 @@ pub fn encode_params_to_key_sequence(p: &InnerSimParams) -> Vec<i32> {
 }
 
 /// Strictly indirect read-only outer-host telemetry (Curtain ON).
-/// Exposes ZERO ground-truth perturbation or physics scalars — the agent must visually
-/// perceive its own motor drift, launcher charge height, and camera offset from the
-/// third-person mirror camera rays (`mirror_depth`, `mirror_mat`, `mirror_shade`).
+/// Exposes ZERO ground-truth perturbation, tick-budget override, or physics scalars.
 #[derive(Debug, Clone)]
 pub struct CurtainTelemetry {
     pub mirror_depth: Vec<i32>,
@@ -776,37 +776,102 @@ pub struct CurtainTelemetry {
     pub mirror_shade: Vec<i32>,
     pub outer_state_hash: i32,
     pub outer_tick: i32,
-    pub tick_budget_remaining: i32,
     /// Past raycast-derived sim-vs-real residual (zero ground-truth coordinates).
     pub last_sim_residual_q16: i32,
 }
 
-/// Strictly honest observation passed to embodied agents (ZERO oracle object coordinates).
+/// Strictly honest observation passed to embodied agents (zero oracle object coordinates,
+/// zero hidden physics/perturbation/budget overrides, zero whole-state bit-flux popcount).
+///
+/// Note on material IDs (A9 disclosure): `eye_mat` is retained for legacy M1–M10 diagnostic
+/// benchmarks; policies that require raw pixel-only perception without semantic material IDs
+/// MUST use `eye_rgb_u8()` / `eye_rgb_depth_ir_f32()` (RGB + Depth + IR only).
 #[derive(Debug, Clone)]
 pub struct AgentObservation {
     pub eye_depth: Vec<i32>,
     pub eye_mat: Vec<i32>,
     pub eye_shade: Vec<i32>,
-    /// Milestone 9 Event-Change Stream (`(delta_depth_q7 << 16) | (delta_shade & 0xFFFF)`).
+    /// Event-Change Stream (`(delta_depth_q7 << 16) | (delta_shade & 0xFFFF)`).
     pub eye_event: Vec<i32>,
     pub proprio: [i32; 8],
     pub curtain: Option<CurtainTelemetry>,
-    /// Milestone 6 Phase A strictly-local sensory bus channels (gated by `SensoryBusConfig`):
+    /// Strictly-local sensory bus channels (gated by `SensoryBusConfig`):
     pub touch: [i32; 8],
     pub taste: [i32; 4],
     pub thermal: [i32; 8],
-    /// Milestone 7 Phase B strictly-local human-analog, non-human physical, & digital alien senses:
     pub audio: [i32; 8],
     pub smell: [i32; 4],
+    /// Local hull IMU / uncommanded acceleration residual (zero global wind/attractor constants).
     pub field: [i32; 9],
     pub echo_ring: [i32; 16],
     pub eye_ir: Vec<i32>,
-    /// Digital World Bit-Flux: exact Hamming `popcnt(state_t ^ state_{t-1})` (zero variable-identity leak!)
-    pub bit_flux_popcnt: i32,
-    /// Compute/Fuel Proprioception: `[fuel_rem_k, tick_budget, last_inner_compile_us, rollout_budget]`
+    /// Honest Compute/Fuel Proprioception: `[fuel_rem_k, elapsed_tick, last_inner_compile_us, 0]`
+    /// (zero hidden `tick_budget_override` or `compute_rollout_budget` leakage).
     pub compute: [i32; 4],
-    /// Meta-Sense: `[sim_vs_real_residual_q16, tick_delta_q16, osc_flip_count, active_sense_mask]`
+    /// Meta-Sense: `[sim_vs_real_residual_q16, 0, 0, active_sense_mask]`
     pub meta_sense: [i32; 4],
+}
+
+/// Canonical alias for the strict agent-side observation type.
+pub type AgentObs = AgentObservation;
+
+impl AgentObservation {
+    /// Pure shaded RGB pixels (`[R, G, B]` per ray) for vision encoders that must NOT read
+    /// semantic `eye_mat` IDs directly.
+    pub fn eye_rgb_u8(&self) -> Vec<[u8; 3]> {
+        let mut out = Vec::with_capacity(self.eye_shade.len());
+        for (&m, &s) in self.eye_mat.iter().zip(self.eye_shade.iter()) {
+            let k = (s.clamp(0, 255) as f32) / 255.0;
+            let base = match m {
+                0 => [0.0f32, 0.0, 0.0],
+                1 => [190.0, 195.0, 205.0],
+                2 => [200.0, 205.0, 215.0],
+                3 => [150.0, 140.0, 130.0],
+                4 => [235.0, 65.0, 55.0],
+                5 => [55.0, 220.0, 95.0],
+                6 => [130.0, 140.0, 165.0],
+                7 => [175.0, 155.0, 125.0],
+                8 => [70.0, 135.0, 235.0],
+                9 => [80.0, 145.0, 230.0],
+                11 => [245.0, 220.0, 75.0],
+                12 => [245.0, 145.0, 45.0],
+                13 => [185.0, 215.0, 235.0],
+                14 => [65.0, 235.0, 115.0],
+                15 => [235.0, 75.0, 75.0],
+                _ => [180.0, 180.0, 180.0],
+            };
+            out.push([
+                (base[0] * k).round().clamp(0.0, 255.0) as u8,
+                (base[1] * k).round().clamp(0.0, 255.0) as u8,
+                (base[2] * k).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+        out
+    }
+
+    /// Pure 5-channel `RGB + Depth + IR` tensor (`5 * EYE_RAYS` floats, zero semantic material IDs).
+    pub fn eye_rgb_depth_ir_f32(&self) -> Vec<f32> {
+        let rgb = self.eye_rgb_u8();
+        let mut out = Vec::with_capacity(rgb.len() * 5);
+        for i in 0..rgb.len() {
+            out.push(rgb[i][0] as f32 / 255.0);
+            out.push(rgb[i][1] as f32 / 255.0);
+            out.push(rgb[i][2] as f32 / 255.0);
+            out.push((self.eye_depth[i] as f32 / 4096.0 / 8.0).clamp(0.0, 1.5));
+            out.push((self.eye_ir.get(i).copied().unwrap_or(0) as f32 / 4096.0).clamp(0.0, 1.5));
+        }
+        out
+    }
+}
+
+/// Host-only evaluation and ground-truth inspection bundle.
+/// NEVER pass `EvalOnly` into any policy, planner, feature extractor, or training loop!
+#[derive(Debug, Clone)]
+pub struct EvalOnly {
+    pub metrics: HostEvalMetrics,
+    pub episode: EpisodeConfig,
+    pub perturb: PerturbationConfig,
+    pub drone_perturb: DronePerturbation,
 }
 
 /// Host-only scoring readout (NEVER passed as input to any agent policy!).
@@ -1293,20 +1358,21 @@ impl InnerWrelaComputer {
     }
 }
 
-/// Complete outer 3D room host with curtain mode, perturbations, and strict zero-oracle separation.
+/// Complete outer 3D room host with curtain mode, perturbations, and hard type-level oracle barrier.
+/// Ground-truth fields (`episode`, `perturb`, `drone_perturb`) are strictly PRIVATE and accessible
+/// only via `eval_only()` for scoring harnesses.
 pub struct World3DHost {
     cart: Cartridge,
     pub curtain_mode: CurtainMode,
     pub sensory_cfg: SensoryBusConfig,
-    pub episode: EpisodeConfig,
-    pub perturb: PerturbationConfig,
-    pub drone_perturb: DronePerturbation,
+    episode: EpisodeConfig,
+    perturb: PerturbationConfig,
+    drone_perturb: DronePerturbation,
     pub drone_mode: bool,
     pub monitor_status: i32,
     last_run_trigger: i32,
     pub last_sim_residual_q16: i32,
     pub last_inner_compile_us: i32,
-    prev_state_bytes: Vec<u8>,
     scramble_seed: u64,
     fuel_per_step: u64,
 }
@@ -1342,7 +1408,6 @@ impl World3DHost {
             last_run_trigger: 0,
             last_sim_residual_q16: 0,
             last_inner_compile_us: 0,
-            prev_state_bytes: Vec::new(),
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
         };
@@ -1371,7 +1436,6 @@ impl World3DHost {
             last_run_trigger: 0,
             last_sim_residual_q16: 0,
             last_inner_compile_us: 0,
-            prev_state_bytes: Vec::new(),
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
         };
@@ -1479,7 +1543,6 @@ impl World3DHost {
             .write_i32_buffer("m11_cfg", &ep.m11.to_cfg_array())?;
         self.cart
             .write_i32_buffer("m11_init", &ep.m11.to_init_array())?;
-        self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
@@ -1597,7 +1660,6 @@ impl World3DHost {
             .write_i32_buffer("m11_cfg", &ep.m11.to_cfg_array())?;
         self.cart
             .write_i32_buffer("m11_init", &ep.m11.to_init_array())?;
-        self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
         self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[2, 0, 0, 0])?;
@@ -1755,7 +1817,7 @@ impl World3DHost {
         })
     }
 
-    /// Render the 360-degree coherent 4D FMCW ray ring (`32 azimuth x 4 elevation = 128` rays).
+    /// Render the 360-degree coherent Range+Doppler Lidar ray ring (`32 azimuth x 4 elevation = 128` rays).
     /// When `doppler_enabled` is `false`, zeroes the Doppler channel (ablation control).
     pub fn render_fmcw_360(&mut self, doppler_enabled: bool) -> Result<FmcwFrame, String> {
         self.cart.set_fuel(self.fuel_per_step)?;
@@ -1828,6 +1890,7 @@ impl World3DHost {
                     match InnerWrelaComputer::from_params(engine, parsed, 5_000_000) {
                         Ok(sim) => {
                             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            self.last_inner_compile_us = (compile_ms * 1000.0).round().max(1.0) as i32;
                             self.monitor_status = 1; // OK
                             run_event = Some(Ok(PhysicalRunResult {
                                 typed_tokens: tokens,
@@ -1978,6 +2041,26 @@ impl World3DHost {
             snap[pos + 7],
         ]);
         Ok(())
+    }
+
+    /// Record a real measured inner-simulator compile time in microseconds (host telemetry).
+    pub fn record_inner_compile_us(&mut self, us: i32) {
+        self.last_inner_compile_us = us.max(1);
+    }
+
+    /// Record a real raycast-derived sim-vs-real residual in Q16 meters (zero ground-truth coordinates).
+    pub fn record_sim_residual_q16(&mut self, residual_q16: i32) {
+        self.last_sim_residual_q16 = residual_q16.max(0);
+    }
+
+    /// Host-only evaluation & ground-truth inspection bundle (NEVER pass to agent policies!).
+    pub fn eval_only(&self) -> Result<EvalOnly, String> {
+        Ok(EvalOnly {
+            metrics: self.host_eval_metrics()?,
+            episode: self.episode,
+            perturb: self.perturb,
+            drone_perturb: self.drone_perturb,
+        })
     }
 
     /// Host-only evaluation metrics (NEVER pass to agent policies!).
@@ -2143,50 +2226,27 @@ impl World3DHost {
             }
         };
 
-        // Phase B Digital Sense 1: World Bit-Flux (`popcnt(outer_state_t ^ outer_state_{t-1})`)
-        let cur_state = self.cart.state_bytes()?.to_vec();
-        let raw_flux = if self.prev_state_bytes.len() == cur_state.len() {
-            cur_state
-                .iter()
-                .zip(self.prev_state_bytes.iter())
-                .map(|(a, b)| (a ^ b).count_ones() as i32)
-                .sum()
-        } else {
-            0
-        };
-        self.prev_state_bytes = cur_state;
-        let bit_flux_popcnt = match self.sensory_cfg.bit_flux {
-            SenseSwitch::On => raw_flux,
-            SenseSwitch::Off => 0,
-            SenseSwitch::Scrambled => (self.next_scramble_u64(tk_salt ^ 0x62697466) & 0xFF) as i32,
-        };
-
-        // Phase B Digital Sense 2: Compute / Fuel Proprioception
-        let budget_rem = if self.perturb.tick_budget_override > 0 {
-            self.perturb.tick_budget_override
-        } else {
-            8
-        };
+        // Honest Compute / Fuel Proprioception (ZERO hidden tick_budget_override or compute_rollout_budget!)
         let compute = match self.sensory_cfg.compute {
             SenseSwitch::On => [
                 (self.cart.remaining_fuel() / 1000) as i32,
-                budget_rem,
+                proprio[0],
                 self.last_inner_compile_us,
-                self.episode.obj_props.compute_rollout_budget,
+                0,
             ],
             SenseSwitch::Off => [0; 4],
             SenseSwitch::Scrambled => {
                 let r = self.next_scramble_u64(tk_salt ^ 0x636F6D70);
                 [
                     ((r & 0xFFFF) as i32),
-                    2 + (((r >> 16) % 7) as i32),
+                    ((r >> 16) % 64) as i32,
                     ((r >> 24) & 0x1FFF) as i32,
-                    4 + (((r >> 40) % 68) as i32),
+                    0,
                 ]
             }
         };
 
-        // Phase B Digital Sense 3: Meta-Sense (residual + active sense mask)
+        // Meta-Sense (measured raycast residual + active sense mask; zero global state bit-flux)
         let active_mask = ((self.sensory_cfg.touch == SenseSwitch::On) as i32)
             | (((self.sensory_cfg.taste == SenseSwitch::On) as i32) << 1)
             | (((self.sensory_cfg.thermal == SenseSwitch::On) as i32) << 2)
@@ -2194,8 +2254,7 @@ impl World3DHost {
             | (((self.sensory_cfg.smell == SenseSwitch::On) as i32) << 4)
             | (((self.sensory_cfg.field == SenseSwitch::On) as i32) << 5)
             | (((self.sensory_cfg.echo == SenseSwitch::On) as i32) << 6)
-            | (((self.sensory_cfg.bit_flux == SenseSwitch::On) as i32) << 7)
-            | (((self.sensory_cfg.compute == SenseSwitch::On) as i32) << 8);
+            | (((self.sensory_cfg.compute == SenseSwitch::On) as i32) << 7);
         let meta_sense = [self.last_sim_residual_q16, 0, 0, active_mask];
 
         let curtain = match self.curtain_mode {
@@ -2207,18 +2266,12 @@ impl World3DHost {
                 let mirror_mat = self.cart.read_i32_buffer("mirror_mat")?;
                 let mirror_shade = self.cart.read_i32_buffer("mirror_shade")?;
                 let outer_state_hash = self.cart.state_hash()?;
-                let budget_rem = if self.perturb.tick_budget_override > 0 {
-                    self.perturb.tick_budget_override
-                } else {
-                    8
-                };
                 Some(CurtainTelemetry {
                     mirror_depth,
                     mirror_mat,
                     mirror_shade,
                     outer_state_hash,
                     outer_tick: proprio[0],
-                    tick_budget_remaining: budget_rem,
                     last_sim_residual_q16: self.last_sim_residual_q16,
                 })
             }
@@ -2241,14 +2294,12 @@ impl World3DHost {
                     mirror_mat[i] = ((r >> 16) % 12) as i32;
                     mirror_shade[i] = ((r >> 24) & 0xFF) as i32;
                 }
-                let decoy_budget = 2 + ((next_u64() % 7) as i32);
                 Some(CurtainTelemetry {
                     mirror_depth,
                     mirror_mat,
                     mirror_shade,
                     outer_state_hash: next_u64() as i32,
                     outer_tick: (next_u64() % 64) as i32,
-                    tick_budget_remaining: decoy_budget,
                     last_sim_residual_q16: (next_u64() & 0xFFFF) as i32,
                 })
             }
@@ -2269,7 +2320,6 @@ impl World3DHost {
             field,
             echo_ring,
             eye_ir,
-            bit_flux_popcnt,
             compute,
             meta_sense,
         })
@@ -2328,7 +2378,7 @@ pub fn extract_ray_centroids(obs: &AgentObservation) -> ([f32; 4], [f32; 4]) {
 
 /// Strictly raycast-only visual detector for a specific physical 3D keycap (`target_kid in 0..20`)
 /// in the drone's 16x12 first-person eye view (`eye_mat == 20 + target_kid`).
-/// Returns `Some([screen_cx, screen_cy, min_depth_m, ray_area])` — ZERO oracle keycap coordinates!
+/// Returns `Some([screen_cx, screen_cy, min_depth_m, ray_area])` — local-observation keycap coordinates!
 pub fn extract_keycap_ray_target(obs: &AgentObservation, target_kid: i32) -> Option<[f32; 4]> {
     let want_mat = 20 + target_kid;
     let mut sx = 0.0f32;

@@ -2,7 +2,7 @@
 //! & Bit-Exact SIMD128 `.Wrela` WASM Exporter (ZERO hand-coded centroids or back-projection!).
 //!
 //! Consumes raw multi-channel pixel/ray grids directly (`16x12` RGBD eyes, `48x32` RGBD fovea,
-//! or `32x4` 4D FMCW depth+Doppler+normal+RGB+IR strips) through:
+//! or `32x4` Range+Doppler Lidar depth+Doppler+normal+RGB+IR strips) through:
 //!   1. Shared 2D strided Patch-Conv stem (`W_conv: [conv_c x patch_dim]`, quantized via FP32 / Ternary / W(F4))
 //!   2. Spatial-preserving projection into weight-tied recurrent backbone (`W_in`, `W_rec`, bounded `VecSD`)
 //!   3. Linear readout (`W_out`, `b_out`)

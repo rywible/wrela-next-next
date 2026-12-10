@@ -12,7 +12,7 @@
 //!      Lowers emitted postfix ASTs over `{A, B, C, NOT, AND, OR, XOR}` into freestanding
 //!      `.Wrela` `door_open(a, b, c)` modules compiled & audited live via `wrelac`, with a
 //!      strict holdout of 10 UNSEEN Boolean formulas (0 truth-table overlap with training).
-//!   3. **Self-Hosting Pure SIMD128 `.Wrela` WASM Export Verifier:**
+//!   3. **Compiled WASM Policy Kernel Export (SIMD128 `.Wrela`) Verifier:**
 //!      Exports a trained 1.58-bit Ternary autoregressive step policy to pure SIMD128 `.Wrela`
 //!      WASM (`0 FP / 0 DIV / 0 imports`) and verifies `max_lsb = 0` across every autoregressive
 //!      token decoding step while synthesizing brand-new `.Wrela` physics programs!
@@ -1403,7 +1403,7 @@ pub struct SelfHostingWasmReport {
     pub tokens_per_sec_1core: f64,
 }
 
-/// Self-Hosting Pure SIMD128 `.Wrela` WASM Export Verifier:
+/// Compiled WASM Policy Kernel Export (SIMD128 `.Wrela`) Verifier:
 /// Exports the trained 1.58-bit Ternary Compositional `.Wrela` Physics Synthesizer step policy
 /// to pure SIMD128 `.Wrela` WASM (`0 FP / 0 DIV / 0 imports`), runs autoregressive token-by-token
 /// `.Wrela` program synthesis INSIDE Wasmtime across all unseen held-out 3-force episodes,
@@ -1417,7 +1417,7 @@ pub fn verify_self_hosting_simd128_synthesizer(
 ) -> SelfHostingWasmReport {
     let frozen = model.freeze_quantized();
     let (src, tables) = export_frozen_policy_simd128_wrela(&frozen)
-        .expect("self-hosting synthesizer simd128 export");
+        .expect("compiled WASM synthesizer kernel simd128 export");
     let t0 = Instant::now();
     let compiled = compile_in_memory(
         "wrela_self_synth.Wrela",
@@ -1430,7 +1430,7 @@ pub fn verify_self_hosting_simd128_synthesizer(
             ..CompileOptions::default()
         },
     )
-    .expect("self-hosting synthesizer .Wrela must compile");
+    .expect("compiled WASM synthesizer kernel .Wrela must compile");
     let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let audit_ok = compiled
         .audit

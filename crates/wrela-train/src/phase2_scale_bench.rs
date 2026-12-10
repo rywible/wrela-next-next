@@ -6,7 +6,7 @@
 //!   - **Hardware Telemetry:** Real sustained M4 AMX FP32 TFLOPS + 10M-param `W(F4)` & Ternary quantize ms.
 //!   - **Task U1 — Single Unified Multi-Modal Generalist Brain:** ONE single `UnifiedWrelaNet`
 //!     trained jointly across 6 hard modalities simultaneously (Fire Hard Shadow, 1-Bounce Wall
-//!     Mirror Gallup, 360° 4D FMCW 1-Frame Impact, Readable `5×7` 3D Monitor, Physical Wall
+//!     Mirror Gallup, 128-ray 360° Range+Doppler Lidar 1-Frame Impact, Readable `5×7` 3D Monitor, Physical Wall
 //!     Whiteboard Readback after `h=0` Wipe, Pitch-Dark `16×4×16` 3D Diffusion + Fuel Abstraction).
 //!   - **Task U4 — Monolithic (NON-Modular!) 32 Hz Closed-Loop Embodied Control Scaling:**
 //!     Tests whether raw parameter scale (`120K -> 1.85M -> 10.56M`) unlocks monolithic sub-2-bit
@@ -116,7 +116,7 @@ fn encode_fovea_12_tokens(fov: &FoveaFrame, out_tokens: &mut [f32]) {
     }
 }
 
-/// Encode raw `32x4` 360° 4D FMCW frame into `12` azimuth-sector tokens (`3` az bins x `4` el rows
+/// Encode raw `32x4` 128-ray 360° Range+Doppler Lidar frame into `12` azimuth-sector tokens (`3` az bins x `4` el rows
 /// x `4` channels: `[depth, radial_doppler, is_ball_or_norm, thermal_ir]` = `48` dims/token).
 fn encode_fmcw_12_tokens(fmcw: &FmcwFrame, out_tokens: &mut [f32]) {
     for tid in 0..12usize {
@@ -143,7 +143,7 @@ fn encode_fmcw_12_tokens(fmcw: &FmcwFrame, out_tokens: &mut [f32]) {
 }
 
 /// Encode Task U4 local closed-loop motor observation (`encode_motor_obs` 32 dims + 16-ray echo
-/// + compact visual/CLS regime token) into `U4_SEQ_LEN = 4` tokens of width `16` (ZERO oracle coords!).
+/// + compact visual/CLS regime token) into `U4_SEQ_LEN = 4` tokens of width `16` (local-observation coords!).
 fn encode_u4_motor_tokens(
     obs: &AgentObservation,
     dp: &DroneProprio,
@@ -406,7 +406,7 @@ pub fn collect_u1_dataset(
             });
         }
 
-        // ---------------- MODALITY 2: SUPRAHUMAN 360° 4D FMCW 1-FRAME IMPACT (32x4 raw 4D FMCW) ----------------
+        // ---------------- MODALITY 2: 128-RAY 360° RANGE+DOPPLER LIDAR 1-FRAME IMPACT (32x4 raw Range+Doppler Lidar) ----------------
         {
             let ang = rng.uniform(0.0, std::f32::consts::TAU);
             let dist = rng.uniform(1.4, 2.6);
@@ -611,21 +611,76 @@ pub fn collect_u1_dataset(
             host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())?;
             host.step_diffusion(48)?;
             let obs_d = host.observe()?;
-            // Also include realistic fuel-budgeted abstraction probe signature (regime 0..3 x budget 0..3)
+            // A8 audit fix: run an actual 2-frame eye probe inside `world3d.wasm` to measure
+            // observable ball lateral drift & multi-ball depth spread (ZERO synthetic regime-sampled
+            // latent features, ZERO `budget_lvl` one-hot threshold indicators!).
             let regime = (rng.next_u64() as usize) % 3;
             let budget_lvl = (rng.next_u64() as usize) % 3;
             let abs_act = if regime <= budget_lvl { regime } else { 3 };
-            let mag_drift = if regime == 1 {
-                (if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 }) * rng.uniform(0.6, 1.1)
-            } else {
-                rng.uniform(-0.08, 0.08)
-            };
-            let multi_spread = if regime == 2 { rng.uniform(0.7, 1.3) } else { rng.uniform(0.0, 0.12) };
             let fuel_bud = match budget_lvl {
                 0 => 0.23f32,
                 1 => 0.46f32,
                 _ => 1.00f32,
             };
+            let mut probe_m11 = M11Config {
+                enable: true,
+                num_extra_balls: if regime == 2 { 1 } else { 0 },
+                ball0_spin_y_q16: if regime == 1 {
+                    let sign = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                    (sign * rng.uniform(2.6, 3.6) * 65536.0) as i32
+                } else {
+                    0
+                },
+                magnus_k_q16: if regime == 1 { 26214 } else { 0 },
+                ..M11Config::default()
+            };
+            if regime == 2 {
+                probe_m11.extra_balls[0] = wrela_runtime::env3d::M11ExtraBall {
+                    pos: [(rng.uniform(-0.6, 0.6) * 65536.0) as i32, 16384, (rng.uniform(3.0, 3.4) * 65536.0) as i32],
+                    vel: [0, 0, 0],
+                    mass_q16: 65536,
+                    spin_y_q16: 0,
+                };
+            }
+            let probe_ep = EpisodeConfig {
+                ball_pos: [0, 16384, 98304],
+                ball_vel: [0, 0, (4.8 * 65536.0) as i32],
+                barrier_x0: 0,
+                barrier_x1: 0,
+                barrier_y1: 0,
+                barrier_z0: 0,
+                ramp_x0: 0,
+                ramp_x1: 0,
+                ramp_slope_q16: 0,
+                m11: probe_m11,
+                ..EpisodeConfig::default()
+            };
+            let (po0, _) = host.reset_drone(probe_ep, PerturbationConfig::default(), DronePerturbation::default())?;
+            let mut po1 = po0.clone();
+            for _ in 0..8 {
+                let (po, _, _) = host.step_drone(engine, DroneAction::default())?;
+                po1 = po;
+            }
+            let eye_ball_stats = |o: &wrela_runtime::env3d::AgentObservation| -> (f32, f32) {
+                let (mut bx, mut bn, mut dmin, mut dmax) = (0.0f32, 0.0f32, 8.0f32, 0.0f32);
+                for py in 0..12 {
+                    for px in 0..16 {
+                        let idx = py * 16 + px;
+                        if o.eye_mat[idx] == 4 {
+                            bx += (px as f32 - 7.5) / 7.5;
+                            let dm = o.eye_depth[idx] as f32 / 4096.0;
+                            dmin = dmin.min(dm);
+                            dmax = dmax.max(dm);
+                            bn += 1.0;
+                        }
+                    }
+                }
+                if bn > 0.0 { (bx / bn, (dmax - dmin) / 4.0) } else { (0.0, 0.0) }
+            };
+            let (bx0, sp0) = eye_ball_stats(&po0);
+            let (bx1, sp1) = eye_ball_stats(&po1);
+            let obs_drift = (bx1 - bx0) * 4.0;
+            let obs_spread = (sp0 + sp1) * 2.0;
 
             let mut toks = [0.0f32; U1_SEQ_LEN * U1_TOK_DIM];
             // Token 12: Strictly local hull 6-face thermal skin + stereo smell nostrils!
@@ -647,14 +702,12 @@ pub fn collect_u1_dataset(
             t12[7] = sl;
             t12[8] = sr;
             t12[9] = (sr - sl) * 12.0;
-            // Token 13: Fuel budget proprioception + visual drift/spread cue
+            // Token 13: Continuous fuel budget + rendered eye-probe drift/spread ONLY (zero threshold booleans!)
             let t13 = &mut toks[13 * U1_TOK_DIM..(13 + 1) * U1_TOK_DIM];
-            t13[0] = mag_drift;
-            t13[1] = mag_drift.abs() * 2.0;
-            t13[2] = multi_spread;
+            t13[0] = obs_drift;
+            t13[1] = obs_drift.abs() * 2.0;
+            t13[2] = obs_spread;
             t13[3] = fuel_bud;
-            t13[4] = if budget_lvl == 0 { 1.0 } else { -1.0 };
-            t13[5] = if budget_lvl == 1 { 1.0 } else { -1.0 };
             toks[15 * U1_TOK_DIM + 5] = 1.0; // Task 5 CLS query
 
             let mut target = [0.0f32; U1_OUT_DIM];
@@ -728,7 +781,7 @@ pub fn score_u1_predictions(preds: &[f32], test_data: &[U1Sample]) -> ([f32; 6],
                 ok[1] += 0.5 * (s_bend + s_ball);
             }
             2 => {
-                // 360° 4D FMCW 0.5s future ball (<60 cm)
+                // 128-ray 360° Range+Doppler Lidar 0.5s future ball (<60 cm)
                 let fx = p[6] * 3.0;
                 let fz = p[7] * 3.0;
                 let err = ((fx - s.aux_f[0]).powi(2) + (fz - s.aux_f[1]).powi(2)).sqrt();
@@ -821,7 +874,7 @@ fn run_task_u1(engine: &WrelaEngine) -> Result<Vec<TaskU1Row>, String> {
             let mut rng = Rng::new(22_000 + (tier as u64) * 53 + (qmode as u64) * 13);
 
             let t0 = Instant::now();
-            // Balanced muP-scaled LR & 260 steps x B=48 (12,480 presentations) across all 9 models!
+            // Balanced mwidth-scaled LR schedule & 260 steps x B=48 (12,480 presentations) across all 9 models!
             let n_steps = 260usize;
             let per_mod_b = 8usize;
             let b = per_mod_b * 6; // 48

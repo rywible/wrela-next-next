@@ -741,3 +741,37 @@ fn phase3c_atomic_actions_have_zero_omni_action_loophole() {
     let engine = WrelaEngine::new().expect("engine");
     verify_phase3c_strict_atomicity(&engine).expect("Phase 3C strictly atomic actions must hold");
 }
+
+#[test]
+fn section_r2_m12b_executes_synthesized_wrela_formula_physically() {
+    use wrela_runtime::env3d::{CurtainMode, World3DHost};
+    use wrela_train::milestone12_bench::execute_synthesized_logic_and_physical_door;
+    use wrela_train::wrela_synth::{LTOK_A, LTOK_AND, LTOK_B, LTOK_NOT};
+
+    let engine = WrelaEngine::new().expect("engine");
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).expect("host");
+
+    // Ground-truth circuit: A & B (only opens when a=1, b=1)
+    let gt_rpn = [LTOK_A, LTOK_B, LTOK_AND];
+
+    // 1. Matching synthesized `.Wrela` formula -> picks (1,1,0) via compiled WASM -> door opens -> ball hits goal!
+    let ok_match = execute_synthesized_logic_and_physical_door(&engine, &mut host, &gt_rpn, &gt_rpn)
+        .expect("matching synthesized formula must execute cleanly");
+    assert!(ok_match, "matching synthesized .Wrela formula must open physical door and hit goal");
+
+    // 2. Wrong synthesized `.Wrela` formula (!A) -> picks minimal-cost (0,0,0) -> GT circuit returns 0 -> blocked!
+    let wrong_rpn = [LTOK_A, LTOK_NOT];
+    let ok_wrong =
+        execute_synthesized_logic_and_physical_door(&engine, &mut host, &wrong_rpn, &gt_rpn)
+            .expect("wrong synthesized formula must execute cleanly");
+    assert!(
+        !ok_wrong,
+        "wrong synthesized .Wrela formula must fail physical door throw (no oracle truth-table bypass)"
+    );
+
+    // 3. Invalid RPN -> returns Ok(false) cleanly without panic
+    let bad_rpn = [LTOK_AND];
+    let ok_bad = execute_synthesized_logic_and_physical_door(&engine, &mut host, &bad_rpn, &gt_rpn)
+        .expect("invalid RPN must return Ok(false)");
+    assert!(!ok_bad);
+}

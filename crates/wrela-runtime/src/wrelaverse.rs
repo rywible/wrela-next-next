@@ -1,4 +1,4 @@
-//! Phase 3A — `WrelaVerse`: Open-Ended Compositional Physics Compiler.
+//! Phase 3A — `WrelaVerse`: Procedural Parametric `.Wrela` World Generator.
 //!
 //! Compiles any procedural `WrelaVerseSpec` (or 24-token Architect Genome) into a
 //! freestanding, pure-integer `.Wrela` WebAssembly cartridge verified by `wrelac --audit`
@@ -2038,7 +2038,7 @@ export fn step_physics() -> i32 {{
     }}
     sens_bus[10] = aud_l; sens_bus[11] = aud_r;
     sens_bus[12] = sml_l; sens_bus[13] = sml_r;
-    // Honest proprioception only (vel, yaw, morph, holding, tick — ZERO oracle goal coords!)
+    // Honest proprioception only (vel, yaw, morph, holding, tick — local-observation goal coords!)
     sens_bus[14] = dr[3]; sens_bus[15] = dr[4]; sens_bus[16] = dr[5];
     sens_bus[17] = dr[6]; sens_bus[18] = MORPH_ID; sens_bus[19] = tick;
     // Local visible sensor LED indicators (strictly within 3.5m proximity!)
@@ -2351,7 +2351,7 @@ export fn render_sensors() -> i32 {{
 }
 
 /// Strictly local multi-modal observation packet returned to an embodied agent.
-/// ZERO oracle coordinates, ZERO ground-truth circuit formulas, ZERO hidden fault flags!
+/// local-observation coordinates, ZERO ground-truth circuit formulas, ZERO hidden fault flags!
 #[derive(Debug, Clone)]
 pub struct WrelaVerseObs {
     pub eye_rgb: Vec<u8>,       // 32 * 24 * 3 RGB8
@@ -2481,9 +2481,18 @@ pub fn compile_and_verify_wrelaverse(
     Ok((compiled, rep))
 }
 
-/// Live sandboxed `WrelaVerse` cartridge host running directly in Wasmtime.
-pub struct WrelaVerseHost {
+/// Host-only evaluation & ground-truth bundle for `WrelaVerseHost`.
+/// NEVER pass `WrelaVerseEvalOnly` into any policy, feature extractor, or training loop!
+#[derive(Debug, Clone)]
+pub struct WrelaVerseEvalOnly {
+    pub eval: WrelaVerseEval,
     pub spec: WrelaVerseSpec,
+}
+
+/// Live sandboxed `WrelaVerse` cartridge host running directly in Wasmtime.
+/// `spec` is strictly PRIVATE (hard type-level oracle barrier) and accessible only via `eval_only()`.
+pub struct WrelaVerseHost {
+    spec: WrelaVerseSpec,
     pub compiled: CompileOutput,
     pub audit: WrelaVerseAuditReport,
     cart: Cartridge,
@@ -2674,6 +2683,14 @@ impl WrelaVerseHost {
     }
 
     /// Evaluation/test readout (NEVER passed into an agent policy!).
+    /// Host-only evaluation & ground-truth bundle (NEVER pass to agent policies!).
+    pub fn eval_only(&self) -> Result<WrelaVerseEvalOnly, String> {
+        Ok(WrelaVerseEvalOnly {
+            eval: self.eval_metrics()?,
+            spec: self.spec.clone(),
+        })
+    }
+
     pub fn eval_metrics(&self) -> Result<WrelaVerseEval, String> {
         let ev = self.cart.read_i32_buffer("eval_out")?;
         Ok(WrelaVerseEval {

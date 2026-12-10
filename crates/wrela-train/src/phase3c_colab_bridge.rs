@@ -9,11 +9,11 @@
 //!      - `6` (`WATER_EXT_ONLY`) : Liquid-water-only jet push toward local IR peak (NEVER melts solid Ice or shatters Glass!)
 //!      - `7` (`CHARGE_ACOUSTIC`): Low-momentum charged orb (`imp < 2.8 < 3.2`; triggers Coil/Pad without shattering Glass or melting Ice!)
 //!      All followed by **mandatory real physical 3D room transit** (`final_z > 4.25m && burn_ticks == 0`)
-//!      driven strictly by local `WrelaVerseObs` (ZERO oracle coordinates, ZERO locked false passes!).
+//!      driven strictly by local `WrelaVerseObs` (local-observation coordinates, ZERO locked false passes!).
 //!   2. **Exact Rust `W(F4) 0.6875 b/e` Codebook & Quantizer Parity Export (`--export-phase3c-codebook`).**
 //!   3. **12,000+ Live Audited `WrelaVerse` Dataset Exporter (`--export-phase3c-c1`).**
 //!   4. **Persistent Multi-Core Rayon Live `.Wrela` WASM Daemon (`--wrelaverse-daemon`)** for Colab's
-//!      `102M+` 5-Gen Architect-vs-Scientist PAIRED Regret Co-Evolution & 200-world unseen test evaluation.
+//!      `102M+` 5-Gen Architect-vs-Scientist 4p(1-p) Learnability Curriculum Co-Evolution & 200-world unseen test evaluation.
 //!   5. **Local 1:1 Replay Verifier + 4-Decade Scaling Dashboard & Mandatory 6-Frame 3D Playback Filmstrip Renderer (`--render-phase3c`).**
 
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ pub const ATOMIC_ACTION_NAMES: [&str; 8] = [
 
 /// Execute ONE strictly atomic, non-overlapping causal action (`0..8`) LIVE inside `WrelaVerseHost`,
 /// followed by **mandatory real physical 3D room transit** (`final_z > 4.25m && burn_ticks == 0`)
-/// driven strictly by local `WrelaVerseObs` (ZERO oracle coords, ZERO Swiss-Army-Knife omni-actions!).
+/// driven strictly by local `WrelaVerseObs` (local-observation coords, ZERO Swiss-Army-Knife omni-actions!).
 pub fn execute_atomic_causal_solution(
     host: &mut WrelaVerseHost,
     snap_init: &[u8],
@@ -66,7 +66,7 @@ pub fn execute_atomic_causal_solution(
 ) -> Result<(bool, Vec<(f32, f32)>, Option<WrelaVerseObs>, Option<WrelaVerseObs>, String), String> {
     host.restore_state(snap_init)?;
 
-    // Strictly local visual targeting (ZERO oracle coordinates!)
+    // Strictly local visual targeting (local-observation coordinates!)
     let mut best_ir_col = 16usize;
     let mut best_ir_val = i32::MIN;
     let mut glass_x_sum = 0.0f32;
@@ -190,9 +190,11 @@ pub fn execute_atomic_causal_solution(
     let (trail, final_obs) = run_local_physical_room_transit(host, record_details)?;
 
     // Step 3: Post-transit physical verification readout (ZERO shortcuts, ZERO hull-ram cheats!)
-    let ev = host.eval_metrics()?;
+    let ev_bundle = host.eval_only()?;
+    let ev = ev_bundle.eval;
+    let eval_spec = &ev_bundle.spec;
     let ents = host.read_entities_for_eval()?;
-    let p0_kind = host.spec.portals[0].kind;
+    let p0_kind = eval_spec.portals[0].kind;
     let final_z = q16_to_m(ev.drone_pos[2]);
     let physically_crossed = final_z > 4.25 && ev.burn_ticks == 0;
 
@@ -236,8 +238,7 @@ pub fn execute_atomic_causal_solution(
                 }
             }
             PortalKind::OpenArch => {
-                let has_fire = host
-                    .spec
+                let has_fire = eval_spec
                     .entities
                     .iter()
                     .any(|e| e.active && e.chem_tag == ChemTag::FirePlasma);
@@ -260,7 +261,7 @@ pub fn execute_atomic_causal_solution(
 }
 
 /// Strictly pack a `WrelaVerseObs` into compact local visual (`32x24x5 u8` = 3,840 bytes)
-/// and local sensory (`56 f32` = 224 bytes) tensors — ZERO oracle coordinates!
+/// and local sensory (`56 f32` = 224 bytes) tensors — local-observation coordinates!
 pub fn pack_local_obs(obs: &WrelaVerseObs) -> (Vec<u8>, [f32; 56]) {
     let mut vis = Vec::with_capacity(EYE_W * EYE_H * 5);
     for i in 0..(EYE_W * EYE_H) {
@@ -438,11 +439,12 @@ fn build_c1_record(engine: &WrelaEngine, seed: u64) -> Result<(Vec<u8>, bool, bo
     let mut meta = [0u8; 16];
     meta[0] = valid_mask;
     meta[1] = target_action;
-    meta[2] = host.spec.portals[0].kind as u8;
-    meta[3] = host.spec.morphology as u8;
-    meta[4] = host.spec.fault as u8;
+    let ev_meta_spec = host.eval_only()?.spec;
+    meta[2] = ev_meta_spec.portals[0].kind as u8;
+    meta[3] = ev_meta_spec.morphology as u8;
+    meta[4] = ev_meta_spec.fault as u8;
     meta[5] = n_rules as u8;
-    meta[6] = host.spec.gates[0].kind as u8;
+    meta[6] = ev_meta_spec.gates[0].kind as u8;
     meta[7..15].copy_from_slice(&seed.to_le_bytes());
     rec.extend_from_slice(&meta);
     debug_assert_eq!(rec.len(), C1_RECORD_BYTES);

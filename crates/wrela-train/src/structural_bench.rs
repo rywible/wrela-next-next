@@ -1,7 +1,7 @@
 //! Run 66 Item 1 — Structural Inner-Sim Editing (Equation Discovery Benchmark)
 //!
 //! Tests whether an embodied agent observing ONLY noisy 16x12 raycast eye frames
-//! (ZERO oracle leaks!) can discover WHICH structural physics law governs the room:
+//! (local-observation leaks!) can discover WHICH structural physics law governs the room:
 //!   - Law 0: `LinearDrag`       (uniform wind + linear air drag)
 //!   - Law 1: `QuadraticDrag`    (nonlinear aerodynamic drag `-k_quad * v * |v|`)
 //!   - Law 2: `CentralAttractor` (localized mid-room spring/magnetic attractor at `(ax, 3.5m)`)
@@ -125,7 +125,7 @@ fn collect_passive_6frames(
 }
 
 /// Strictly honest 40-dim raycast-only sequence encoder across 6 passive probe frames
-/// (ZERO oracle coordinates! All kinematic & spatial cues derived strictly from 16x12 rays).
+/// (local-observation coordinates! All kinematic & spatial cues derived strictly from 16x12 rays).
 pub fn encode_structural_6frames(frames: &[AgentObservation]) -> Vec<f32> {
     assert!(frames.len() >= 6);
     let mut feat = Vec::with_capacity(40);

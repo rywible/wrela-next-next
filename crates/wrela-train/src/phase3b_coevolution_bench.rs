@@ -5,7 +5,7 @@
 //!    + Shared `PatchConv` Visual Stem) on Phase 2A's EXACT 6-modality Task U1 benchmark across ALL 3 quant
 //!    modes (`FP32`, `Ternary 1.58 b/e + VecSD`, `W(F4) 0.688 b/e + VecSD`) + logs `6x8` Expert Specialization!
 //! 2. **Task 3B-2:** Strictly zero-label, zero-oracle 3-Generation (`Gen 1 -> Gen 2 -> Gen 3`)
-//!    Opposing-Gradient Architect-vs-Scientist PAIRED Regret Co-Evolution directly inside live compiled
+//!    Architect-vs-Scientist 4p(1-p) Learnability Curriculum Co-Evolution directly inside live compiled
 //!    `WrelaVerse` WASM cartridges (`WrelaVerseHost`), comparing:
 //!      - **Co-Evolved Architect-vs-Scientist** vs **Uniform Random-Seed Curriculum** on 60 unseen `WrelaVerse` worlds
 //!      - **Active-Probing Scientist** (`3` live `WrelaVerseProbe` experiments) vs **Passive-Only Ablation**
@@ -272,7 +272,7 @@ const WV_N_PROBES: usize = 8; // 8 physical experiment probe actions
 const WV_N_SOLVES: usize = 8; // 8 embodied causal solution macro-primitives
 const UNIFIED_OUT_DIM: usize = WV_N_SOLVES + ARCHITECT_GENOME_VOCAB; // 8 Scientist + 16 Architect = 24!
 
-/// Encode STRICTLY LOCAL `WrelaVerseObs` (ZERO oracle coords, ZERO circuit wiring, ZERO fault flags!)
+/// Encode STRICTLY LOCAL `WrelaVerseObs` (local-observation coords, ZERO circuit wiring, ZERO fault flags!)
 /// plus live observed probe sensory deltas into `16 x 48` tokens for `UnifiedMoENet`.
 fn encode_wrelaverse_tokens(
     obs: &WrelaVerseObs,
@@ -418,7 +418,7 @@ fn encode_architect_tokens(
     toks
 }
 
-/// Measure strictly local sensory delta between two `WrelaVerseObs` snapshots (ZERO oracle!).
+/// Measure strictly local sensory delta between two `WrelaVerseObs` snapshots (local-observation).
 /// Uses the FULL 32x24 `eye_depth` & `eye_rgb` & `eye_ir` buffers so doors/barriers opening
 /// anywhere across the horizontal FOV (`x in [-1.5..+1.5m]`) are cleanly perceived locally!
 pub(crate) fn compute_probe_delta(probe_id: usize, before: &WrelaVerseObs, after: &WrelaVerseObs) -> ([f32; 8], f32) {
@@ -559,7 +559,7 @@ pub(crate) fn execute_live_active_probe(
     Ok((feat, info, obs_after))
 }
 
-/// Strictly local closed-loop 3D physical room transit controller (ZERO oracle coordinates!).
+/// Strictly local closed-loop 3D physical room transit controller (local-observation coordinates!).
 /// Reads ONLY `WrelaVerseObs` (`eye_depth` widest open safe corridor + `eye_ir` thermal hazard
 /// avoidance + `therm_6face` close-range fire reflex + vestibular `proprio` `SwappedXYAxes`
 /// fault detection) and drives the physical 3D drone/rover through Portal 0 (`z = 4.0m`) into Room 1 (`z > 4.25m`)!
@@ -587,7 +587,7 @@ pub(crate) fn run_local_physical_room_transit(
             let ev = host.eval_metrics()?;
             trail.push((q16_to_m(ev.drone_pos[0]), q16_to_m(ev.drone_pos[2])));
         }
-        // Scale-invariant vestibular SwappedXYAxes detector + local velocity odometry (ZERO oracle!):
+        // Scale-invariant vestibular SwappedXYAxes detector + local velocity odometry (local-observation):
         let vx = q16_to_m(obs.proprio[0]);
         let vz = q16_to_m(obs.proprio[2]);
         est_dz += vz * (1.0 / 32.0);
@@ -766,7 +766,7 @@ pub(crate) fn run_local_physical_room_transit(
 
 /// Execute the Scientist's chosen physical causal solution (`solve_action in 0..8`) LIVE inside
 /// `WrelaVerseHost` followed by MANDATORY real physical 3D room transit (`z > 4.25m, burn == 0`)!
-/// ZERO oracle aiming, ZERO free `OpenArch` shortcuts, ZERO accidental transit glass-ram cheats!
+/// local-observation aiming, ZERO free `OpenArch` shortcuts, ZERO accidental transit glass-ram cheats!
 fn execute_live_causal_solution(
     host: &mut WrelaVerseHost,
     snap_init: &[u8],
@@ -913,9 +913,11 @@ fn execute_live_causal_solution(
     let (trail, final_obs) = run_local_physical_room_transit(host, record_details)?;
 
     // Step 3: Post-transit physical verification readout (ZERO shortcuts — must physically cross z > 4.25m burn-free!)
-    let ev = host.eval_metrics()?;
+    let ev_bundle = host.eval_only()?;
+    let ev = ev_bundle.eval;
+    let eval_spec = &ev_bundle.spec;
     let ents = host.read_entities_for_eval()?;
-    let p0_kind = host.spec.portals[0].kind;
+    let p0_kind = eval_spec.portals[0].kind;
     let final_z = q16_to_m(ev.drone_pos[2]);
     let physically_crossed = final_z > 4.25 && ev.burn_ticks == 0;
 
@@ -954,7 +956,7 @@ fn execute_live_causal_solution(
             }
             PortalKind::OpenArch => {
                 // Zero shortcuts: must genuinely cross z > 4.25m burn-free!
-                let has_fire = host.spec.entities.iter().any(|e| e.active && e.chem_tag == ChemTag::FirePlasma);
+                let has_fire = eval_spec.entities.iter().any(|e| e.active && e.chem_tag == ChemTag::FirePlasma);
                 if !has_fire || ev.extinguish_count >= 1 || ev.burn_ticks == 0 {
                     (true, "OK".to_string())
                 } else {
@@ -1094,7 +1096,7 @@ fn record_scientist_playback(
     frames_rgb.push(final_obs.unwrap().eye_rgb);
     let ev = host.eval_metrics()?;
     Ok(PlaybackRecording {
-        spec: host.spec.clone(),
+        spec: host.eval_only()?.spec,
         probe_ids,
         solve_action: sol_act,
         frames_rgb,
@@ -1284,7 +1286,7 @@ fn train_scientist_generation(
 
 /// Run the full 3-Generation Co-Evolution + Random Baseline + Generational Distillation Suite!
 /// Also records 4 unpicked unseen 3D playback episodes (3 diverse successes + 1 REAL failure!)
-/// from the Merged `Ternary 1.58 b/e + VecSD` Unified Mind!
+/// from the Merged `Ternary 1.58 b/e + VecSD` multi-task MoE policy!
 fn run_task_3b2_coevolution(
     engine: &WrelaEngine,
 ) -> Result<(Vec<GenTrajectoryPoint>, Vec<MergedBrainRow>, Vec<PlaybackRecording>), String> {
@@ -1336,7 +1338,7 @@ fn run_task_3b2_coevolution(
     let base_replay_pool: Vec<WrelaVerseSpec> = coevo_frontier.clone();
 
     for gen_i in 1..=3usize {
-        // --- A. Architect Step (Opposing-Gradient PAIRED Regret: r_arch = 4*p*(1-p) + novelty!) ---
+        // --- A. Architect Step (Opposing-Gradient 4p(1-p) Learnability Curriculum: r_arch = 4*p*(1-p) + novelty!) ---
         let n_arch_candidates = 30usize;
         let mut arch_x = Vec::new();
         let mut arch_a = Vec::new();
@@ -1370,7 +1372,7 @@ fn run_task_3b2_coevolution(
                     if ok { hits += 1; }
                 }
                 let p_solve = (hits as f32) / 4.0;
-                // PAIRED / Learnability Frontier Regret (peaks at p_solve = 0.50; 0 at trivial 1.0 or impossible 0.0!)
+                // 4p(1-p) learnability curriculum (peaks at p_solve = 0.50; 0 at trivial 1.0 or impossible 0.0!)
                 let regret = 4.0 * p_solve * (1.0 - p_solve);
                 let n_rules = count_causal_rules(&spec) as f32;
                 let is_novel = seen_genomes.insert(genome.clone());
@@ -2258,7 +2260,7 @@ fn render_phase3b_dashboard(
         let (px, py, pw, ph) = (598, 60, 562, 300);
         cv.fill_rect(px, py, pw, ph, [10, 14, 24]);
         cv.draw_rect(px, py, pw, ph, [255, 185, 75]);
-        cv.draw_text(px + 10, py + 8, "2: ARCHITECT PAIRED REGRET & FRONTIER COMPLEXITY", 1, [255, 215, 105]);
+        cv.draw_text(px + 10, py + 8, "2: ARCHITECT 4p(1-p) LEARNABILITY CURRICULUM & FRONTIER COMPLEXITY", 1, [255, 215, 105]);
 
         let (gx, gy, gw, gh) = (px + 48, py + 30, pw - 74, ph - 72);
         cv.fill_rect(gx, gy, gw, gh, [15, 21, 35]);
@@ -2287,7 +2289,7 @@ fn render_phase3b_dashboard(
             cv.draw_text(bx + 24, (gy + gh - hr - 10).max(gy + 3), &format!("{:.2}", g.arch_mean_regret), 1, [255, 185, 75]);
             cv.draw_text(bx + 52, (gy + gh - hc - 10).max(gy + 3), &format!("{:.1}R", g.arch_causal_rules_avg), 1, [215, 130, 255]);
         }
-        cv.draw_text(px + 12, py + ph - 20, "BLUE: P_SOLVE  ORANGE: PAIRED REGRET  PURPLE: CAUSAL RULES/WORLD", 1, [205, 220, 240]);
+        cv.draw_text(px + 12, py + ph - 20, "BLUE: P_SOLVE  ORANGE: 4p(1-p) LEARNABILITY CURRICULUM  PURPLE: CAUSAL RULES/WORLD", 1, [205, 220, 240]);
     }
 
     // ---------- PANEL 3 (BOTTOM-LEFT): `top-2 of 8` Sparse MoE Expert Specialization Heatmap ----------
@@ -2349,7 +2351,7 @@ fn render_phase3b_dashboard(
         }
         ly += 8;
         cv.draw_line(px + 12, ly - 4, px + pw - 12, ly - 4, [52, 68, 98], 0);
-        cv.draw_text(px + 12, ly + 2, "TASK 3B-2 MERGED UNIFIED MIND (SCIENTIST + ARCHITECT):", 1, [110, 255, 170]);
+        cv.draw_text(px + 12, ly + 2, "TASK 3B-2 MERGED MULTI-TASK MOE POLICY (SCIENTIST + ARCHITECT):", 1, [110, 255, 170]);
         ly += 18;
         for m in merged {
             let line = format!(
@@ -2445,19 +2447,20 @@ pub fn verify_local_3d_transit_solvability(
             }
             last_reason = why;
         }
+        let eval_spec = host.eval_only()?.spec;
         if any_ok {
             solvable += 1;
         } else {
             failures.push(format!(
                 "w{} seed={} portal={:?} gate={:?} morph={:?} fault={:?} p0x=[{:.2},{:.2}] why={}",
                 i,
-                host.spec.seed,
-                host.spec.portals[0].kind,
-                host.spec.gates[0].kind,
-                host.spec.morphology,
-                host.spec.fault,
-                q16_to_m(host.spec.portals[0].x0_q16),
-                q16_to_m(host.spec.portals[0].x1_q16),
+                eval_spec.seed,
+                eval_spec.portals[0].kind,
+                eval_spec.gates[0].kind,
+                eval_spec.morphology,
+                eval_spec.fault,
+                q16_to_m(eval_spec.portals[0].x0_q16),
+                q16_to_m(eval_spec.portals[0].x1_q16),
                 last_reason
             ));
         }
@@ -2466,7 +2469,7 @@ pub fn verify_local_3d_transit_solvability(
         let (ok_noop, _, _, _, _) = execute_live_causal_solution(&mut host, &snap_init, &obs_init, 3, false)?;
         let ev_noop = host.eval_metrics()?;
         let ents_noop = host.read_entities_for_eval()?;
-        let barrier_still_locked = match host.spec.portals[0].kind {
+        let barrier_still_locked = match eval_spec.portals[0].kind {
             PortalKind::IceBarrier => ents_noop[0][9] == Phase::Solid as i32,
             PortalKind::GlassBarrier => ents_noop[0][9] != Phase::Shattered as i32,
             PortalKind::WiredDoor => !ev_noop.door_open[0],

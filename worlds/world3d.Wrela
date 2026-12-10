@@ -1083,41 +1083,24 @@ fn update_phase_b_senses() {
         smell_out[3] = c_r;
     }
 
-    // 3. Non-Human Local Vector Field / Airspeed + Vestibular Accelerometer (STRICTLY AT (ox, oy, oz)!)
-    let law_id: i32 = world_state[28];
-    let law_p0: i32 = world_state[29];
-    let law_p1: i32 = world_state[30];
-    let mut loc_wx: i32 = world_state[17];
-    if law_id == 3 {
-        let sh: i32 = select(oz < 170394, law_p0, 0 - law_p0);
-        loc_wx = loc_wx + sh;
-    }
-    let mut loc_up: i32 = 0;
-    if world_state[52] > 0 && world_state[54] > 0 {
-        let udx: i64 = i64(ox - world_state[50]);
-        let udz: i64 = i64(oz - world_state[51]);
-        let ud_r: i64 = i64(world_state[53] + 39322);
-        if (udx * udx + udz * udz) <= (ud_r * ud_r) {
-            loc_up = world_state[54];
-        }
-    }
-    let mut f_x: i32 = 0;
-    let mut f_z: i32 = 0;
-    if law_id == 2 {
-        let dx_a: i32 = max(-196608, min(196608, law_p1 - ox));
-        let dz_a: i32 = max(-196608, min(196608, 229376 - oz));
-        f_x = q16_mul(law_p0, dx_a);
-        f_z = q16_mul(law_p0, dz_a);
-    }
-    field_out[0] = loc_wx + zero_mean_jitter(seed, tk, 0x666C00, nq << 4);
-    field_out[1] = loc_up + zero_mean_jitter(seed, tk, 0x666C01, nq << 4);
-    field_out[2] = 0;
-    field_out[3] = f_x + zero_mean_jitter(seed, tk, 0x666C03, nq << 4);
+    // 3. Strictly Local Vestibular IMU & Uncommanded Hull Drift Residual (ZERO global wind/updraft/attractor constants!)
+    // Observed hull acceleration = (v_t - v_{t-1}) * 32; uncommanded drift residual = a_obs - a_cmd + IMU noise.
+    let obs_ax: i32 = (world_state[35] - world_state[62]) << 5;
+    let obs_az: i32 = (world_state[37] - world_state[63]) << 5;
+    let cmd_ax: i32 = select(drone_cmd[0] != 0, agent_cmd[1], 0);
+    let cmd_az: i32 = select(drone_cmd[0] != 0, agent_cmd[3], 0);
+    let res_ax: i32 = obs_ax - cmd_ax;
+    let res_az: i32 = obs_az - cmd_az;
+    let imu_nq: i32 = max(128, nq << 4);
+    field_out[0] = res_ax + zero_mean_jitter(seed, tk, 0x666C00, imu_nq);
+    field_out[1] = zero_mean_jitter(seed, tk, 0x666C01, imu_nq);
+    field_out[2] = res_az + zero_mean_jitter(seed, tk, 0x666C02, imu_nq);
+    field_out[3] = 0;
     field_out[4] = 0;
-    field_out[5] = f_z + zero_mean_jitter(seed, tk, 0x666C05, nq << 4);
-    field_out[6] = (world_state[35] - world_state[62]) << 5;
+    field_out[5] = 0;
+    field_out[6] = obs_ax + zero_mean_jitter(seed, tk, 0x666C06, imu_nq >> 1);
     field_out[7] = 0;
-    field_out[8] = (world_state[37] - world_state[63]) << 5;
+    field_out[8] = obs_az + zero_mean_jitter(seed, tk, 0x666C08, imu_nq >> 1);
     world_state[62] = world_state[35];
     world_state[63] = world_state[37];
 }
@@ -2388,26 +2371,8 @@ fn trace_ray_single(
                 bnx = 0; bny = 0; bnz = ONE;
                 hit_kind = 0;
             }
-            let eff_yaw: i32 = world_state[27];
-            let spd_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
-            let ax: i32 = q16_mul(68813, q14_to_q16(sin_c1_q14(eff_yaw)));
-            let ay: i32 = max(26214, min(147456, 65536 + q16_mul(spd_scale - ONE, 131072)));
-            let az: i32 = AGENT_Z + q16_mul(68813, q14_to_q16(cos_c1_q14(eff_yaw)));
-            let ocx: i32 = rox - ax;
-            let ocy: i32 = roy - ay;
-            let ocz: i32 = roz - az;
-            let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
-            let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 5138;
-            let disc: i64 = ((b * b) >> 16) - c;
-            if disc >= 0 {
-                let t_aim: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
-                if t_aim > 1024 && t_aim < best_t {
-                    best_t = t_aim;
-                    best_mat = 10;
-                    best_shade = 250;
-                    hit_kind = 0;
-                }
-            }
+            // Note: mat=10 speed-scale beacon removed (A3 audit fix); motor speed scaling must be
+            // inferred strictly from observed motion/velocity response to commands.
             let cam_yaw_vis: i32 = world_state[20] + perturb_cfg[1];
             let vx_b: i32 = q16_mul(55706, q14_to_q16(sin_c1_q14(cam_yaw_vis)));
             let vz_b: i32 = AGENT_Z + q16_mul(55706, q14_to_q16(cos_c1_q14(cam_yaw_vis)));

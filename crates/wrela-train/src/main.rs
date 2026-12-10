@@ -325,7 +325,7 @@ fn print_milestone8_report(rep: &wrela_train::closed_loop_bench::Milestone8Repor
 }
 
 fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report) {
-    println!("\n=== MILESTONE 9: UNIFIED CAUSAL OPTICS + SUPRAHUMAN VISION + LEARNED PATCH-CONV ({} SEEDS) ===", rep.seeds);
+    println!("\n=== MILESTONE 9: UNIFIED CAUSAL OPTICS + 360-DEG RANGE+DOPPLER LIDAR + LEARNED PATCH-CONV ({} SEEDS) ===", rep.seeds);
 
     println!("\n--- Task 9A: Unified Fire Light & Hard-Shadow Triangulation (Dark Room amb=0, 48x32 Raw PatchConv, 0 Ball Px) ---");
     println!(
@@ -353,7 +353,7 @@ fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report
         );
     }
 
-    println!("\n--- Task 9C: Suprahuman 360-deg 4D FMCW vs Standard 16x12 Eye (1-Frame, Raw Learned PatchConv Only) ---");
+    println!("\n--- Task 9C: 128-ray 360-deg Range+Doppler Lidar vs Standard 16x12 Eye (1-Frame, Raw Learned PatchConv Only) ---");
     println!(
         "{:<22} | {:<20} | {:>10} | {:>10} | {:>11} | {:>9}",
         "Model", "Modality", "DirMAE deg", "VelMAE m/s", "Fut0.5s m", "Hit<60cm%"
@@ -367,7 +367,7 @@ fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report
     }
 
     let w = &rep.task9c_wasm;
-    println!("\n--- Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary 32x4 4D FMCW PatchConv + Recurrent) ---");
+    println!("\n--- Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary 32x4 Range+Doppler Lidar PatchConv + Recurrent) ---");
     println!(
         "  wasm={} B | tables={} B | compile={:.2} ms | audit_0FP_0DIV_0IMP={} | frames={} | max_abs_lsb_diff={}",
         w.wasm_bytes, w.table_bytes, w.compile_ms, w.audit_0fp_0div_0imp, w.verified_frames, w.max_abs_lsb_diff
@@ -376,7 +376,7 @@ fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report
         "  live WASM parity: DirMAE={:.2} deg | VelMAE={:.3} m/s | Fut0.5s={:.3} m | Hit<60cm={:.1}% | 1-core={:.0} frames/s",
         w.dir_mae_deg, w.vel_mae_ms, w.fut_05s_mae_m, w.hit_60cm_pct, w.infer_ticks_per_sec
     );
-    println!("  visual verification stills saved to: renders/m9_optics/01_fire_hard_shadow.png, 02_physical_wall_mirror.png, 03_suprahuman_fmcw_360.png");
+    println!("  visual verification stills saved to: renders/m9_optics/01_fire_hard_shadow.png, 02_physical_wall_mirror.png, 03_360-deg lidar_fmcw_360.png");
 }
 
 fn print_milestone10_report(rep: &wrela_train::milestone10_bench::Milestone10Report) {
