@@ -10,6 +10,7 @@ use wrela_train::milestone10_bench::run_milestone10_suite;
 use wrela_train::milestone11_bench::run_milestone11_suite;
 use wrela_train::milestone12_bench::run_milestone12_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
+use wrela_train::phase2_scale_bench::run_phase2a_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -522,6 +523,67 @@ fn print_milestone12_report(rep: &wrela_train::milestone12_bench::Milestone12Rep
     );
 }
 
+fn print_phase2a_report(rep: &wrela_train::phase2_scale_bench::Phase2AReport) {
+    println!("\n=== PHASE 2A: APPLE M4 AMX SCALING LAWS (TINY ~120K -> MEDIUM ~1.85M -> LARGE ~10.56M) ===");
+    println!(
+        "  Hardware: {} | Sustained SGEMM: {:.2} TFLOPS ({:.0} GFLOPS) | 10M W(F4) Quant: {:.2} ms | 10M Ternary Quant: {:.2} ms",
+        rep.hw.backend,
+        rep.hw.sgemm_gflops / 1000.0,
+        rep.hw.sgemm_gflops,
+        rep.hw.wf4_10m_quant_ms,
+        rep.hw.ternary_10m_quant_ms
+    );
+
+    println!("\n--- Task U1: Single Unified Multi-Modal Generalist Brain (Joint Across 6 Hard Modalities Simultaneously) ---");
+    println!(
+        "{:<8} | {:<20} | {:>10} | {:>7} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6}",
+        "Tier", "Model Type", "Params", "Tot MB", "BkbMB", "Shdw%", "Mirr%", "FMCW%", "Mon%", "WB%", "DifAb%", "UNIF%", "Lat ms", "Trn s"
+    );
+    println!("{}", "-".repeat(142));
+    for r in &rep.task_u1 {
+        println!(
+            "{:<8} | {:<20} | {:>10} | {:>7.2} | {:>6.2} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>7.2} | {:>6.1}",
+            r.tier.short_name(),
+            r.model_type,
+            r.total_params,
+            r.compressed_mb,
+            r.backbone_mb,
+            r.shadow_pct,
+            r.mirror_pct,
+            r.fmcw_pct,
+            r.monitor_pct,
+            r.wb_pct,
+            r.diff_abs_pct,
+            r.composite_score,
+            r.infer_ms_per_frame,
+            r.train_sec
+        );
+    }
+
+    println!("\n--- Task U4: Monolithic (NON-Modular!) 32 Hz Closed-Loop Embodied Control Scaling (M8 Test 8A + Test 8B) ---");
+    println!(
+        "{:<8} | {:<20} | {:>10} | {:>7} | {:>7} | {:>8} | {:>7} | {:>7} | {:>9} | {:>6}",
+        "Tier", "Model Type", "Params", "Tot MB", "CompOK%", "BurnFr%", "Grab %", "Hit %", "BendCmp%", "Trn s"
+    );
+    println!("{}", "-".repeat(108));
+    for r in &rep.task_u4 {
+        println!(
+            "{:<8} | {:<20} | {:>10} | {:>7.2} | {:>6.1}% | {:>7.1}% | {:>6.1}% | {:>6.1}% | {:>8.1}% | {:>6.1}",
+            r.tier.short_name(),
+            r.model_type,
+            r.total_params,
+            r.compressed_mb,
+            r.comp_ok_pct,
+            r.burn_free_pct,
+            r.grab_pct,
+            r.goal_hit_pct,
+            r.bend_comp_ok_pct,
+            r.train_sec
+        );
+    }
+    println!("  scaling law dashboard saved to: {}", rep.dashboard_png);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -536,6 +598,7 @@ fn main() {
     let milestone10_only = args.iter().any(|a| a == "--milestone10");
     let milestone11_only = args.iter().any(|a| a == "--milestone11");
     let milestone12_only = args.iter().any(|a| a == "--milestone12");
+    let phase2a_only = args.iter().any(|a| a == "--phase2a");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -546,7 +609,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -631,6 +694,13 @@ fn main() {
         if milestone12_only {
             let m12 = run_milestone12_suite(&engine, n_seeds);
             print_milestone12_report(&m12, n_seeds);
+        }
+        if phase2a_only {
+            let p2a = run_phase2a_suite(&engine).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_phase2a_report(&p2a);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

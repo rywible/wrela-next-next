@@ -580,7 +580,7 @@ impl<'a> FastMotorPolicy for WasmSkillBankPolicy<'a> {
 
 /// Smooth reactive closed-loop teacher used **STRICTLY FOR DAgger TRAINING & CLASSICAL PD UPPER BOUND**.
 /// NEVER called during learned neural policy evaluation (`run_learned_episode`)!
-fn reactive_teacher_action(
+pub fn reactive_teacher_action(
     obs: &AgentObservation,
     dp: &DroneProprio,
     subgoal: MotorSubgoal,

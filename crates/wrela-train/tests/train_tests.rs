@@ -460,3 +460,93 @@ fn policy_gradient_bptt_drives_chosen_action_probability_up_under_positive_advan
         "Ternary+VecSD policy gradient must raise positive-advantage action prob ({p_before:.3} -> {p_after:.3})"
     );
 }
+
+#[test]
+fn accel_sgemm_and_batched_wf4_gemm_match_reference_exact() {
+    use wrela_train::accel_gemm::{accel_sgemm, quantize_dequant_into, quantize_wf4_gemm};
+    use wrela_train::quant::quantize_matrix;
+
+    let mut rng = Rng::new(4242);
+    // 1. Verify accel_sgemm across all 4 transpose modes on rectangular shapes
+    let (m, n, k) = (19usize, 23usize, 31usize);
+    for &(ta, tb) in &[(false, false), (false, true), (true, false), (true, true)] {
+        let a: Vec<f32> = (0..m * k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let b: Vec<f32> = (0..k * n).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let mut c_acc: Vec<f32> = (0..m * n).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let mut c_ref = c_acc.clone();
+        accel_sgemm(m, n, k, ta, tb, 1.25, &a, &b, 0.5, &mut c_acc);
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0.0f32;
+                for p in 0..k {
+                    let av = if ta { a[p * m + i] } else { a[i * k + p] };
+                    let bv = if tb { b[j * k + p] } else { b[p * n + j] };
+                    sum += av * bv;
+                }
+                c_ref[i * n + j] = 1.25 * sum + 0.5 * c_ref[i * n + j];
+            }
+        }
+        let max_err = c_acc
+            .iter()
+            .zip(c_ref.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "accel_sgemm mismatch (ta={ta}, tb={tb}): max_err={max_err}"
+        );
+    }
+
+    // 2. Verify batched GEMM W(F4) quantizer matches reference quantize_matrix bit-for-bit!
+    for &(rows, cols) in &[(32usize, 64usize), (17usize, 50usize)] {
+        let w: Vec<f32> = (0..rows * cols).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        let (q_ref, deq_ref) = quantize_matrix(&w, rows, cols, QuantMode::WF4);
+        let (q_fast, deq_fast) = quantize_wf4_gemm(&w, rows, cols);
+        assert_eq!(q_fast.wf4_indices, q_ref.wf4_indices, "W(F4) indices mismatch ({rows}x{cols})");
+        assert_eq!(q_fast.codes, q_ref.codes, "W(F4) codes mismatch ({rows}x{cols})");
+        for (&sr, &sf) in q_ref.row_scales.iter().zip(q_fast.row_scales.iter()) {
+            assert!((sr - sf).abs() < 1e-6, "W(F4) scale mismatch: {sr} vs {sf}");
+        }
+        let mut deq_into = vec![0.0f32; rows * cols];
+        quantize_dequant_into(&w, rows, cols, QuantMode::WF4, &mut deq_into);
+        for (&a, &b) in deq_ref.iter().zip(deq_fast.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        for (&a, &b) in deq_ref.iter().zip(deq_into.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn unified_wrela_net_analytical_gradients_match_finite_differences() {
+    use wrela_train::unified_net::{ScaleTier, UnifiedNetConfig, UnifiedWrelaNet};
+
+    let cfg = UnifiedNetConfig {
+        tier: ScaleTier::Tiny,
+        seq_len: 4,
+        token_in_dim: 12,
+        d_model: 32,
+        n_layers: 2,
+        n_heads: 4,
+        d_ff: 48,
+        out_dim: 5,
+        quant_mode: QuantMode::Fp32,
+        use_vecsd: true,
+    };
+    let mut net = UnifiedWrelaNet::new(cfg.clone(), 9876);
+    let mut rng = Rng::new(5432);
+    let b = 3usize;
+    let tokens: Vec<f32> = (0..b * cfg.seq_len * cfg.token_in_dim)
+        .map(|_| rng.uniform(-0.8, 0.8))
+        .collect();
+    let targets: Vec<f32> = (0..b * cfg.out_dim)
+        .map(|_| rng.uniform(-1.0, 1.0))
+        .collect();
+
+    let max_rel = net.finite_diff_grad_check(&tokens, &targets, b);
+    assert!(
+        max_rel < 3e-3,
+        "UnifiedWrelaNet analytical gradient check failed: max_rel={max_rel:.6}"
+    );
+}

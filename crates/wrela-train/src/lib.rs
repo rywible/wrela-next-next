@@ -7,6 +7,7 @@
 //!   - Frozen integer-only `.Wrela` policy exporter with bit-exact Q16 verification
 //!   - Full Stage 1, Stage 2-3, and Stage 4 causal ablation benchmark suite.
 
+pub mod accel_gemm;
 pub mod benchmarks;
 pub mod closed_loop_bench;
 pub mod conv_encoder;
@@ -18,6 +19,7 @@ pub mod milestone11_bench;
 pub mod milestone12_bench;
 pub mod milestone9_bench;
 pub mod models;
+pub mod phase2_scale_bench;
 pub mod quant;
 pub mod risk_bench;
 pub mod scaling_bench;
@@ -25,4 +27,5 @@ pub mod sensory_a_bench;
 pub mod sensory_b_bench;
 pub mod storyboard;
 pub mod structural_bench;
+pub mod unified_net;
 pub mod wrela_synth;
