@@ -7,6 +7,7 @@ use wrela_train::closed_loop_bench::run_milestone8_benchmark;
 use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::milestone10_bench::run_milestone10_suite;
+use wrela_train::milestone11_bench::run_milestone11_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
@@ -411,6 +412,55 @@ fn print_milestone10_report(rep: &wrela_train::milestone10_bench::Milestone10Rep
     println!("  visual verification stills saved to: renders/m10_memory/01_readable_3d_monitor.png, 02_wall_whiteboard_wipe.png");
 }
 
+fn print_milestone11_report(rep: &wrela_train::milestone11_bench::Milestone11Report) {
+    println!("\n=== MILESTONE 11: HIGHER-FIDELITY MULTI-OBJECT WORLD + 16X4X16 DIFFUSION + SCIENTIFIC ABSTRACTION ({} SEEDS) ===", rep.seeds);
+
+    println!("\n--- Task 11A: Multi-Body Billiards + Magnus Spin + Fuel-Budgeted Scientific Abstraction (+1 Hit / -2 Miss or Blowout / 0 Abstain) ---");
+    println!(
+        "{:<32} | {:>8} | {:>7} | {:>8} | {:>7} | {:>8} | {:>9}",
+        "Strategy", "TierAcc%", "Hit %", "Blowout%", "Abst%", "NetUtil", "AvgFuel k"
+    );
+    println!("{}", "-".repeat(98));
+    for r in &rep.task11a {
+        println!(
+            "{:<32} | {:>7.1}% | {:>6.1}% | {:>7.1}% | {:>6.1}% | {:>+8.3} | {:>9.1}",
+            r.strategy, r.tier_acc_pct, r.hit_pct, r.fuel_blowout_pct, r.abstain_pct, r.net_utility, r.avg_fuel_k
+        );
+    }
+    let w = &rep.task11a_wasm;
+    println!(
+        "  Task 11A Pure SIMD128 WASM (1.58-bit Ternary Selector): wasm={} B | tables={} B | compile={:.2} ms | audit={} | samples={} | max_lsb={} | TierAcc={:.1}% | 1-core={:.0} ticks/s",
+        w.wasm_bytes, w.table_bytes, w.compile_ms, w.audit_0fp_0div_0imp, w.samples_checked, w.max_abs_lsb_diff, w.tier_acc_pct, w.infer_ticks_per_sec
+    );
+
+    println!("\n--- Task 11B: Pitch-Dark 3D Diffusion Navigation Around Solid Wall (`smoke_blind=true`, 16x4x16 Integer Grid) ---");
+    println!(
+        "{:<24} | {:<18} | {:>8} | {:>9} | {:>9}",
+        "Model", "Condition", "GapAcc%", "NavClr%", "BurnFree%"
+    );
+    println!("{}", "-".repeat(82));
+    for r in &rep.task11b {
+        println!(
+            "{:<24} | {:<18} | {:>7.1}% | {:>8.1}% | {:>8.1}%",
+            r.model_name, r.condition, r.gap_acc_pct, r.nav_clear_pct, r.burn_free_pct
+        );
+    }
+
+    println!("\n--- Task 11C: Physical Switch-and-Door Causal Logic Puzzles (A, A AND B, A OR B, A AND NOT B) ---");
+    println!(
+        "{:<24} | {:<20} | {:>8} | {:>9} | {:>9}",
+        "Model", "Condition", "GateAcc%", "DoorOpen%", "GoalHit%"
+    );
+    println!("{}", "-".repeat(84));
+    for r in &rep.task11c {
+        println!(
+            "{:<24} | {:<20} | {:>7.1}% | {:>8.1}% | {:>8.1}%",
+            r.model_name, r.condition, r.gate_acc_pct, r.door_open_pct, r.goal_hit_pct
+        );
+    }
+    println!("  visual verification stills saved to: renders/m11_rich_world/01_multibody_magnus_billiards.png, 02_diffusion_around_wall.png, 03_switches_and_door.png");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -423,6 +473,7 @@ fn main() {
     let milestone8_only = args.iter().any(|a| a == "--milestone8");
     let milestone9_only = args.iter().any(|a| a == "--milestone9");
     let milestone10_only = args.iter().any(|a| a == "--milestone10");
+    let milestone11_only = args.iter().any(|a| a == "--milestone11");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -433,7 +484,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -507,6 +558,13 @@ fn main() {
                 process::exit(1);
             });
             print_milestone10_report(&m10);
+        }
+        if milestone11_only {
+            let m11 = run_milestone11_suite(n_seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_milestone11_report(&m11);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

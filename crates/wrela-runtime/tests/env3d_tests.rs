@@ -1122,3 +1122,251 @@ fn milestone10_readable_3d_monitor_and_physical_wall_whiteboard() {
     let fov_wiped = host.render_fovea().unwrap();
     assert_eq!(fov_wiped.mat.iter().filter(|&&m| m == 18).count(), 0);
 }
+
+#[test]
+fn milestone11_multibody_magnus_switches_door_and_diffusion_grid() {
+    use wrela_runtime::env3d::{
+        DroneAction, DronePerturbation, M11Block, M11Config, M11ExtraBall, ObjectPropsConfig,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    // 1. Elastic Ball-Ball Momentum Conservation & Billiard Deflection
+    let mut m11_bil = M11Config {
+        enable: true,
+        num_extra_balls: 1,
+        ..M11Config::default()
+    };
+    m11_bil.extra_balls[0] = M11ExtraBall {
+        pos: [0, 16384, (3.20 * 65536.0) as i32], // resting target ball at (0, 0.25m, 3.2m)
+        vel: [0, 0, 0],
+        mass_q16: 65536,
+        spin_y_q16: 0,
+    };
+    let ep_bil = EpisodeConfig {
+        ball_pos: [0, 16384, (1.50 * 65536.0) as i32],
+        ball_vel: [0, 0, (6.0 * 65536.0) as i32], // cue ball rolling straight +Z into target ball!
+        goal_x: 0,
+        goal_z: (5.20 * 65536.0) as i32,
+        goal_radius: 49152,
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        restitution_q16: 62259, // ~0.95 elastic
+        m11: m11_bil,
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep_bil, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    let mut hit_seen = false;
+    for _ in 0..40 {
+        let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+        if host.host_eval_metrics().unwrap().hit_goal {
+            hit_seen = true;
+        }
+    }
+    let st_bil = host.m11_status().unwrap();
+    assert!(st_bil[5] >= 1, "ball-ball elastic collision must occur (hits={})", st_bil[5]);
+    let (eb, _) = host.host_read_m11_bodies().unwrap();
+    assert!(
+        eb[2] > (4.5 * 65536.0) as i32,
+        "struck target ball 1 must accelerate forward into goal (z={:.2}m)",
+        eb[2] as f32 / 65536.0
+    );
+    assert!(hit_seen, "billiard deflection of ball 1 must trigger hit_goal");
+
+    // 2. Real Spin / Magnus Lateral Curve (spin_y > 0 curves +X vs spin_y == 0 straight!)
+    let mut run_magnus = |spin_y: i32| -> f32 {
+        let ep_mag = EpisodeConfig {
+            ball_pos: [0, 65536, (1.0 * 65536.0) as i32],
+            ball_vel: [0, (2.5 * 65536.0) as i32, (6.5 * 65536.0) as i32],
+            barrier_x0: 0,
+            barrier_x1: 0,
+            barrier_y1: 0,
+            barrier_z0: 0,
+            ramp_x0: 0,
+            ramp_x1: 0,
+            ramp_slope_q16: 0,
+            m11: M11Config {
+                enable: true,
+                ball0_spin_y_q16: spin_y,
+                magnus_k_q16: 26214, // 0.40 Magnus coeff
+                ..M11Config::default()
+            },
+            ..EpisodeConfig::default()
+        };
+        host.reset_drone(ep_mag, PerturbationConfig::default(), DronePerturbation::default())
+            .unwrap();
+        for _ in 0..24 {
+            let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+        }
+        host.host_eval_metrics().unwrap().ball_x as f32 / 65536.0
+    };
+    let x_nospin = run_magnus(0);
+    let x_posspin = run_magnus((3.0 * 65536.0) as i32);
+    let x_negspin = run_magnus((-3.0 * 65536.0) as i32);
+    assert!(x_nospin.abs() < 0.05, "zero-spin ball must fly straight (got {x_nospin:.3}m)");
+    assert!(
+        x_posspin > 0.65 && x_negspin < -0.65,
+        "Magnus spin must curve ball laterally (+spin={x_posspin:.3}m, -spin={x_negspin:.3}m)"
+    );
+
+    // 3. Physical Switch `A AND B` + `A AND NOT B` Sliding Door Actuation
+    let mut m11_door = M11Config {
+        enable: true,
+        num_blocks: 2,
+        door_enable: true,
+        door_logic_mode: 1, // A AND B
+        door_gap_x0: (-0.75 * 65536.0) as i32,
+        door_gap_x1: (0.75 * 65536.0) as i32,
+        door_wall_z: (3.50 * 65536.0) as i32,
+        door_wall_h: (2.80 * 65536.0) as i32,
+        sw_a_x: (-1.60 * 65536.0) as i32,
+        sw_a_z: (2.00 * 65536.0) as i32,
+        sw_b_x: (1.60 * 65536.0) as i32,
+        sw_b_z: (2.00 * 65536.0) as i32,
+        ..M11Config::default()
+    };
+    // Only Block 0 sits on Switch A; Block 1 is off Switch B -> A=1, B=0 -> A AND B = CLOSED!
+    m11_door.blocks[0] = M11Block {
+        x: m11_door.sw_a_x,
+        z: m11_door.sw_a_z,
+        half_w: 22938,
+        height: 32768,
+        ..M11Block::default()
+    };
+    m11_door.blocks[1] = M11Block {
+        x: (2.80 * 65536.0) as i32,
+        z: (1.40 * 65536.0) as i32,
+        half_w: 22938,
+        height: 32768,
+        ..M11Block::default()
+    };
+    let ep_closed = EpisodeConfig {
+        ball_pos: [0, 16384, (1.20 * 65536.0) as i32],
+        ball_vel: [0, 0, (6.0 * 65536.0) as i32],
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        m11: m11_door,
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep_closed, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    for _ in 0..25 {
+        let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+    }
+    let st_c = host.m11_status().unwrap();
+    assert_eq!((st_c[1], st_c[2], st_c[3]), (1, 0, 0), "A=1,B=0 under A AND B must stay CLOSED");
+    assert!(
+        host.host_eval_metrics().unwrap().ball_z < (3.50 * 65536.0) as i32,
+        "closed solid door must physically block ball from crossing z=3.5m"
+    );
+
+    // Now switch logic to `A AND NOT B` (mode=3) with same A=1, B=0 -> door OPENS and ball passes through!
+    let mut ep_open = ep_closed;
+    ep_open.m11.door_logic_mode = 3; // A AND NOT B -> TRUE when A=1, B=0!
+    host.reset_drone(ep_open, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Wait 10 ticks for sliding door to open, then roll ball through doorway!
+    let mut ep_open_ready = ep_open;
+    ep_open_ready.ball_pos = [0, 16384, (0.60 * 65536.0) as i32];
+    ep_open_ready.ball_vel = [0, 0, (5.5 * 65536.0) as i32];
+    host.reset_drone(ep_open_ready, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    for _ in 0..36 {
+        let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+    }
+    let st_o = host.m11_status().unwrap();
+    assert_eq!((st_o[1], st_o[2], st_o[3]), (1, 0, 1), "A=1,B=0 under A AND NOT B must OPEN door");
+    assert!(
+        host.host_eval_metrics().unwrap().ball_z > (4.20 * 65536.0) as i32,
+        "opened sliding door must allow ball to pass cleanly beyond z=3.5m (got {:.2}m)",
+        host.host_eval_metrics().unwrap().ball_z as f32 / 65536.0
+    );
+
+    // 4. 16x4x16 Integer 3D Diffusion Grid: blocked by solid wall, flows around through open LEFT doorway gap!
+    let ep_diff = EpisodeConfig {
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 0,
+            fire_z_q16: (4.80 * 65536.0) as i32, // fire behind wall at z=4.8m
+            fire_power_q16: (40.0 * 65536.0) as i32,
+            odor_x_q16: 0,
+            odor_z_q16: (4.80 * 65536.0) as i32,
+            odor_strength_q16: (40.0 * 65536.0) as i32,
+            drone_start_x_q16: 0,
+            drone_start_y_q16: (0.75 * 65536.0) as i32,
+            drone_start_z_q16: (2.20 * 65536.0) as i32,
+            smoke_blind: true,
+            ..ObjectPropsConfig::default()
+        },
+        m11: M11Config {
+            enable: true,
+            num_blocks: 1,
+            door_enable: true,
+            door_logic_mode: 0, // A -> block sits on A so doorway is OPEN!
+            door_gap_x0: (-2.80 * 65536.0) as i32, // OPEN GAP ON LEFT SIDE [-2.8, -1.2]m!
+            door_gap_x1: (-1.20 * 65536.0) as i32,
+            door_wall_z: (3.20 * 65536.0) as i32,
+            door_wall_h: (3.80 * 65536.0) as i32,
+            sw_a_x: (3.20 * 65536.0) as i32,
+            sw_a_z: (1.00 * 65536.0) as i32,
+            blocks: [
+                M11Block {
+                    x: (3.20 * 65536.0) as i32,
+                    z: (1.00 * 65536.0) as i32,
+                    half_w: 22938,
+                    height: 32768,
+                    ..M11Block::default()
+                },
+                M11Block::default(),
+            ],
+            diffusion_enable: true,
+            ..M11Config::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep_diff, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Advance 10 physics ticks to slide door open, then settle 50 diffusion steps!
+    for _ in 0..10 {
+        let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+    }
+    host.step_diffusion(50).unwrap();
+    let (dh, ds) = host.host_read_diffusion_grids().unwrap();
+    // Wall sits at z=3.2m (vz=6). Right side at (vx=12, vz=6) is SOLID -> heat MUST be 0!
+    assert_eq!(dh[6 * 16 + 12], 0, "solid wall voxel must have 0 diffused heat");
+    // In front of wall (vz=4, z=2.25m): LEFT gap side (vx=4, x=-1.75m) MUST be much hotter/smellier than RIGHT solid side (vx=12, x=+2.25m)!
+    let left_h = dh[4 * 16 + 4];
+    let right_h = dh[4 * 16 + 12];
+    let left_s = ds[4 * 16 + 4];
+    let right_s = ds[4 * 16 + 12];
+    assert!(
+        left_h > right_h * 2 + 50 && left_s > right_s * 2 + 50,
+        "16x4x16 diffusion must wrap around wall through open LEFT gap (heat L={left_h} vs R={right_h}, smell L={left_s} vs R={right_s})"
+    );
+    // And drone's strictly local thermal skin at x=0 MUST feel warmer on -X (left face [1]) than +X (right face [0])!
+    let obs_d = host.observe().unwrap();
+    assert!(
+        obs_d.thermal[1] > obs_d.thermal[0],
+        "local hull thermal skin -X ({}) must be warmer than +X ({}) pointing toward open left gap!",
+        obs_d.thermal[1],
+        obs_d.thermal[0]
+    );
+}

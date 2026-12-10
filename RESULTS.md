@@ -511,6 +511,67 @@ Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **27,850 B | 35 funcs | 13,52
   - `renders/m10_memory/01_readable_3d_monitor.png` — razor-sharp 1:1 `48×32` fovea renders of `GO:SOUR / ERR:W`, counterfactual `GO:SWET / OK:SIM`, `MONITOR BLANK`, and amber `GO:BITR / ERR:G`.
   - `renders/m10_memory/02_wall_whiteboard_wipe.png` — Phase 3 (`h = 0`) `48×32` fovea renders of the physically stylus-drawn `16×16` Wall Whiteboard (`KEPT` vs `CORRUPTED` vs `WIPED` + raw `16×16` grid).
 
+---
+
+## Milestone 11 — Higher-Fidelity Multi-Object World + `16×4×16` Integer Diffusion Grid + Fuel-Budgeted Scientific Abstraction
+
+Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **38,312 B | 49 funcs | 18,665 insns | 56 distinct opcodes | 0 FP | 0 DIV/REM | 0 imports**, 100% opt-in via `m11_cfg[16]` so M1–M10 remain bit-exact) with:
+1. **Sub-Stepped `dt = 1/64 s` (`>> 6`) Multi-Body Physics & Magnus Spin:** Up to `4` dynamic balls (`1` primary + `3` extra) with pairwise elastic momentum-conserving ball-ball collisions (`resolve_ball_pair`), aerodynamic spin/Magnus lateral curve (`ax += k_magnus * spin_y * vz`), and `2` pushable solid floor blocks (`m11_blocks[12]`).
+2. **Physical Pressure Switches (`A`, `B`) & Boolean Sliding Door:** Solid floor-to-ceiling dividing wall with an openable doorway controlled by 4 real physical Boolean logic modes (`0: A`, `1: A AND B`, `2: A OR B`, `3: A AND NOT B`) driven purely by physical block/ball/drone weights on switches `A` and `B`, blocking both balls/drone collisions and vision/echo rays when closed.
+3. **Conservative `16×4×16` (`1,024`-cell) Integer 3D Diffusion Grid (`diff_heat`, `diff_smell`):** Exact 6-neighbor conservative integer diffusion (`step_diffusion(steps)`) using cached solid-voxel mask (`diff_solid[1024]`, zero flux across solid walls and closed doors) wired via smooth XZ bilinear interpolation directly into local hull `therm_out` and stereo `smell_out` nostrils (`0 FP / 0 DIV`).
+4. **Console Stylus Backplate Z-Slab Fix:** Bounded the console backplate stylus stop in `worlds/world3d.Wrela` to the physical console Z slab (`2.00 m < nub_z <= 2.25 m`) so drones flying cleanly behind the console (`z = 2.65..4.10 m`) experience zero phantom Z-clamping.
+
+### Task 11A — Multi-Body Billiards + Magnus Spin + Fuel-Budgeted Scientific Abstraction (`+1` Hit / `-2` Miss or Blowout / `0` Abstain, 3 Seeds)
+
+All models evaluate 3 real compiled `.Wrela` inner-sim tiers (`Tier 0` Minimal Ballistic `~228k` fuel, `Tier 1` +Magnus Spin `~480k` fuel, `Tier 2` Full Multi-Body + Spin `~900k` fuel) under real Wasmtime fuel budgets (`LOW = 320k`, `MED = 640k`, `HIGH = 1,400k`) using strictly raw raycast observations + fuel budget proprioception:
+
+| Strategy | Tier Acc % | Hit % | Blowout % | Abstain % | Net Utility | Avg Fuel (k) |
+|---|---:|---:|---:|---:|---:|---:|
+| Always-Minimal (Tier 0) | 38.9% | 62.3% | 0.0% | 0.0% | -0.130 | 245.3 |
+| Always-Full (Tier 2) | 11.1% | 59.9% | 40.1% | 0.0% | -0.204 | 540.1 |
+| **Learned (FP32 Recurrent)** | **100.0%** | **72.2%** | **0.0%** | **27.8%** | **+0.722** | **332.9** |
+| **Learned (Ternary `1.58 b/e + VecSD`)** | **100.0%** | **72.2%** | **0.0%** | **27.8%** | **+0.722** | **332.9** |
+| **Learned (`W(F4) 0.688 b/e + VecSD`)** | **100.0%** | **72.2%** | **0.0%** | **27.8%** | **+0.722** | **332.9** |
+
+- **Task 11A Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary Abstraction Selector):**
+  - **`2,086 B`** WASM code | **`2,656 B`** packed 2-bit tables | **`11.60 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
+  - **`max_abs_lsb_diff = 0`** across all `54` held-out test episodes (**`100.0%` TierAcc**)
+  - **1-Core Throughput:** **`170,737 ticks/s`** (`5.86 µs/tick` in pure integer SIMD128 WASM!).
+
+### Task 11B — Pitch-Dark 3D Diffusion Navigation Around Solid Wall (`smoke_blind = true`, `16×4×16` Integer Grid, 3 Seeds)
+
+| Model | Condition | Gap Acc % | Physical Nav Clear % | Burn-Free % |
+|---|---|---:|---:|---:|
+| **FP32 Recurrent** | **Diffusion ON** | **90.6%** | **90.6%** | **100.0%** |
+| FP32 Recurrent | Diffusion OFF | 55.2% | 55.2% | 100.0% |
+| FP32 Recurrent | SCRAMBLED | 57.3% | 57.3% | 100.0% |
+| **Ternary `1.58 b/e + VecSD`** | **Diffusion ON** | **89.6%** | **89.6%** | **100.0%** |
+| Ternary `1.58 b/e + VecSD` | Diffusion OFF | 53.1% | 53.1% | 100.0% |
+| Ternary `1.58 b/e + VecSD` | SCRAMBLED | 58.3% | 58.3% | 100.0% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Diffusion ON** | **89.6%** | **89.6%** | **100.0%** |
+| `W(F4) 0.688 b/e + VecSD` | Diffusion OFF | 55.2% | 55.2% | 100.0% |
+| `W(F4) 0.688 b/e + VecSD` | SCRAMBLED | 59.4% | 59.4% | 100.0% |
+
+### Task 11C — Physical Switch-and-Door Causal Logic Puzzles (`A`, `A AND B`, `A OR B`, `A AND NOT B`, 3 Seeds)
+
+| Model | Condition | Gate Acc % | Door Open % | Goal Hit % |
+|---|---|---:|---:|---:|
+| **FP32 Recurrent** | **Probe Feedback ON** | **100.0%** | **100.0%** | **100.0%** |
+| FP32 Recurrent | Probe Feedback OFF | 29.2% | 69.4% | 69.4% |
+| FP32 Recurrent | SCRAMBLED | 21.5% | 46.5% | 46.5% |
+| **Ternary `1.58 b/e + VecSD`** | **Probe Feedback ON** | **100.0%** | **100.0%** | **100.0%** |
+| Ternary `1.58 b/e + VecSD` | Probe Feedback OFF | 30.6% | 69.4% | 69.4% |
+| Ternary `1.58 b/e + VecSD` | SCRAMBLED | 26.4% | 59.7% | 59.7% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Probe Feedback ON** | **100.0%** | **100.0%** | **100.0%** |
+| `W(F4) 0.688 b/e + VecSD` | Probe Feedback OFF | 32.6% | 69.4% | 69.4% |
+| `W(F4) 0.688 b/e + VecSD` | SCRAMBLED | 21.5% | 61.1% | 61.1% |
+
+- **Visual Verification Stills (`renders/m11_rich_world/`):**
+  - `renders/m11_rich_world/01_multibody_magnus_billiards.png` — top-down XZ Magnus curve vs zero-spin straight reference + elastic billiard deflection of target ball 1 + `48×32` fovea of 4 balls, purple block, and green goal.
+  - `renders/m11_rich_world/02_diffusion_around_wall.png` — side-by-side `16×4×16` integer `diff_heat` and `diff_smell` `y=0` heatmaps wrapping through the open LEFT doorway around the 0-flux impermeable gray wall, with pitch-dark cyan drone flight trajectory.
+  - `renders/m11_rich_world/03_switches_and_door.png` — `48×32` fovea comparison of `A=1, B=0` (orange sliding door physically blocking ball under `A AND B`) vs `A=1, B=1` (door slides open, red ball rolls into green goal cup).
+
+
 
 
 

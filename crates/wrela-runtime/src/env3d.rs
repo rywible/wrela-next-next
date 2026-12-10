@@ -389,6 +389,101 @@ impl FmcwFrame {
     }
 }
 
+/// Milestone 11 extra dynamic ball descriptor (up to 3 extra balls -> 4 total dynamic balls).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct M11ExtraBall {
+    pub pos: [i32; 3],
+    pub vel: [i32; 3],
+    pub mass_q16: i32,
+    pub spin_y_q16: i32,
+}
+
+/// Milestone 11 pushable solid floor block descriptor (up to 2 blocks).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct M11Block {
+    pub x: i32,
+    pub z: i32,
+    pub vx: i32,
+    pub vz: i32,
+    pub half_w: i32,
+    pub height: i32,
+}
+
+/// Milestone 11 Higher-Fidelity Multi-Object World, Switches/Door & 16x4x16 Diffusion config.
+/// Default is all zeros so M1–M10 remain 100% bit-exact backwards-compatible.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct M11Config {
+    pub enable: bool,
+    pub extra_balls: [M11ExtraBall; 3],
+    pub num_extra_balls: usize,
+    pub blocks: [M11Block; 2],
+    pub num_blocks: usize,
+    pub ball0_spin_y_q16: i32,
+    pub magnus_k_q16: i32,
+    pub door_enable: bool,
+    /// `0 = A`, `1 = A AND B`, `2 = A OR B`, `3 = A AND NOT B`
+    pub door_logic_mode: i32,
+    pub door_gap_x0: i32,
+    pub door_gap_x1: i32,
+    pub door_wall_z: i32,
+    pub door_wall_h: i32,
+    pub sw_a_x: i32,
+    pub sw_a_z: i32,
+    pub sw_b_x: i32,
+    pub sw_b_z: i32,
+    pub diffusion_enable: bool,
+}
+
+impl M11Config {
+    pub fn to_cfg_array(&self) -> [i32; 16] {
+        [
+            if self.enable { 1 } else { 0 },
+            self.num_extra_balls.min(3) as i32,
+            self.num_blocks.min(2) as i32,
+            self.ball0_spin_y_q16,
+            self.magnus_k_q16,
+            if self.door_enable { 1 } else { 0 },
+            self.door_logic_mode,
+            self.door_gap_x0,
+            self.door_gap_x1,
+            self.door_wall_z,
+            self.sw_a_x,
+            self.sw_a_z,
+            self.sw_b_x,
+            self.sw_b_z,
+            if self.diffusion_enable { 1 } else { 0 },
+            self.door_wall_h,
+        ]
+    }
+
+    pub fn to_init_array(&self) -> [i32; 36] {
+        let mut out = [0i32; 36];
+        for i in 0..3 {
+            let b = self.extra_balls[i];
+            let o = i * 8;
+            out[o] = b.pos[0];
+            out[o + 1] = b.pos[1];
+            out[o + 2] = b.pos[2];
+            out[o + 3] = b.vel[0];
+            out[o + 4] = b.vel[1];
+            out[o + 5] = b.vel[2];
+            out[o + 6] = if b.mass_q16 > 0 { b.mass_q16 } else { 65536 };
+            out[o + 7] = b.spin_y_q16;
+        }
+        for k in 0..2 {
+            let bk = self.blocks[k];
+            let o = 24 + k * 6;
+            out[o] = bk.x;
+            out[o + 1] = bk.z;
+            out[o + 2] = bk.vx;
+            out[o + 3] = bk.vz;
+            out[o + 4] = if bk.half_w > 0 { bk.half_w } else { 22938 };
+            out[o + 5] = if bk.height > 0 { bk.height } else { 32768 };
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EpisodeConfig {
     pub ball_pos: [i32; 3],
@@ -413,6 +508,7 @@ pub struct EpisodeConfig {
     pub law_param1: i32,
     pub obj_props: ObjectPropsConfig,
     pub optics: OpticsConfig,
+    pub m11: M11Config,
 }
 
 impl Default for EpisodeConfig {
@@ -440,6 +536,7 @@ impl Default for EpisodeConfig {
             law_param1: 0,
             obj_props: ObjectPropsConfig::default(),
             optics: OpticsConfig::default(),
+            m11: M11Config::default(),
         }
     }
 }
@@ -1376,6 +1473,10 @@ impl World3DHost {
         self.cart.write_i32_buffer("monitor_fb", &[0i32; 32])?;
         self.cart
             .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
+        self.cart
+            .write_i32_buffer("m11_cfg", &ep.m11.to_cfg_array())?;
+        self.cart
+            .write_i32_buffer("m11_init", &ep.m11.to_init_array())?;
         self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
@@ -1488,6 +1589,10 @@ impl World3DHost {
         self.cart.write_i32_buffer("monitor_fb", &[0i32; 32])?;
         self.cart
             .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
+        self.cart
+            .write_i32_buffer("m11_cfg", &ep.m11.to_cfg_array())?;
+        self.cart
+            .write_i32_buffer("m11_init", &ep.m11.to_init_array())?;
         self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
         self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
@@ -1527,6 +1632,37 @@ impl World3DHost {
             self.monitor_status,
         ];
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)
+    }
+
+    /// Milestone 11: Advance the 16x4x16 integer 3D diffusion grid by `steps` iterations (0 DIV!).
+    pub fn step_diffusion(&mut self, steps: i32) -> Result<i32, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        self.cart.call_i32("step_diffusion", &[steps])
+    }
+
+    /// Milestone 11: Read live switch/door/collision/diffusion metadata (`m11_out[0..8]`).
+    /// `[0]=ball0_spin_y, [1]=sw_a, [2]=sw_b, [3]=door_open, [4]=door_slide_q16, [5]=ball_ball_hits, [6]=diff_steps`.
+    pub fn m11_status(&self) -> Result<[i32; 8], String> {
+        let v = self.cart.read_i32_buffer("m11_out")?;
+        let mut out = [0i32; 8];
+        out.copy_from_slice(&v[..8]);
+        Ok(out)
+    }
+
+    /// Milestone 11: Read raw 16x4x16 integer diffusion heat/smell grids (strictly for host tests & visualization!).
+    pub fn host_read_diffusion_grids(&self) -> Result<(Vec<i32>, Vec<i32>), String> {
+        Ok((
+            self.cart.read_i32_buffer("diff_heat")?,
+            self.cart.read_i32_buffer("diff_smell")?,
+        ))
+    }
+
+    /// Milestone 11: Read live extra balls & pushable blocks (strictly for host tests & visualization!).
+    pub fn host_read_m11_bodies(&self) -> Result<(Vec<i32>, Vec<i32>), String> {
+        Ok((
+            self.cart.read_i32_buffer("m11_balls")?,
+            self.cart.read_i32_buffer("m11_blocks")?,
+        ))
     }
 
     /// Milestone 10: Write crisp 5x7 ASCII bitmap text onto the 3D computer monitor (`monitor_fb[32]`).

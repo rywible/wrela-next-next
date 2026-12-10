@@ -62,6 +62,16 @@ state buffer code_buf[64]: i32;
 // Milestone 10: 16x16 Wall Whiteboard (0=white, 1=blue, 2=red, 3=green; writable via stylus contact!)
 state buffer whiteboard[256]: i32;
 
+// Milestone 11: Multi-Body Dynamics (3 extra balls x 8, 2 pushable blocks x 6), Switch/Door meta, & 16x4x16 Diffusion Grid
+state buffer m11_balls[24]: i32;
+state buffer m11_blocks[12]: i32;
+// m11_meta[0..8]: [0]=ball0_spin_y, [1]=sw_a, [2]=sw_b, [3]=door_open, [4]=door_slide_q16, [5]=ball_ball_hits, [6]=diff_steps, [7]=res
+state buffer m11_meta[8]: i32;
+state buffer diff_heat[1024]: i32;
+state buffer diff_smell[1024]: i32;
+scratch buffer diff_tmp[1024]: i32;
+scratch buffer diff_solid[1024]: i32;
+
 // Previous first-person eye frame for event-change stream (`eye_event[192]`)
 state buffer prev_eye_depth[192]: i32;
 state buffer prev_eye_shade[192]: i32;
@@ -134,6 +144,17 @@ input buffer monitor_fb[32]: i32;
 //   2: whiteboard_en (0=off for M1-M9, 1=separate physical 16x16 Wall Whiteboard)
 //   3: monitor_fg_mat (0 -> mat=14 bright green, 1 -> mat=15 bright amber/red)
 input buffer stylus_ink[4]: i32;
+
+// Milestone 11 Higher-Fidelity World config (default ALL 0 -> M1-M10 100% bit-exact!)
+//   0: m11_enable (1 = dt=1/64s 2x substepping + multi-body + Magnus + blocks + switches/door)
+//   1: num_extra_balls (0..3), 2: num_blocks (0..2), 3: ball0_spin_y_q16, 4: magnus_k_q16
+//   5: door_enable (0/1), 6: door_logic_mode (0=A, 1=A&B, 2=A|B, 3=A&!B)
+//   7: door_gap_x0, 8: door_gap_x1, 9: door_wall_z
+//  10: sw_a_x, 11: sw_a_z, 12: sw_b_x, 13: sw_b_z, 14: diffusion_enable (0/1), 15: door_wall_h
+input buffer m11_cfg[16]: i32;
+// m11_init[0..36]: 3 extra balls x 8 [x,y,z,vx,vy,vz,mass,spin_y] + 2 blocks x 6 [x,z,vx,vz,half_w,height]
+input buffer m11_init[36]: i32;
+output buffer m11_out[8]: i32;
 
 // Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
 // [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
@@ -305,6 +326,38 @@ export fn reset_world() {
         whiteboard[wi] = 0;
         wi += 1;
     }
+    // Reset Milestone 11 multi-body, switches/door, and 16x4x16 integer diffusion grid
+    let mut bi: i32 = 0;
+    while bi < 24 {
+        m11_balls[bi] = m11_init[bi];
+        bi += 1;
+    }
+    let mut ki: i32 = 0;
+    while ki < 12 {
+        m11_blocks[ki] = m11_init[24 + ki];
+        ki += 1;
+    }
+    m11_meta[0] = m11_cfg[3]; // ball0_spin_y
+    m11_meta[1] = 0;
+    m11_meta[2] = 0;
+    m11_meta[3] = 0;
+    m11_meta[4] = 0;
+    m11_meta[5] = 0;
+    m11_meta[6] = 0;
+    m11_meta[7] = 0;
+    let mut di: i32 = 0;
+    while di < 1024 {
+        diff_heat[di] = 0;
+        diff_smell[di] = 0;
+        di += 1;
+    }
+    if m11_cfg[5] != 0 {
+        update_switches_and_door(0);
+    }
+    if m11_cfg[14] != 0 {
+        step_diffusion_once();
+    }
+    sync_m11_out();
     let mut pi: i32 = 0;
     while pi < 192 {
         prev_eye_depth[pi] = 0;
@@ -352,6 +405,563 @@ export fn clear_whiteboard() {
     }
 }
 
+// ==================== MILESTONE 11: MULTI-BODY + MAGNUS + SWITCHES/DOOR + 16x4x16 DIFFUSION ====================
+
+fn sync_m11_out() {
+    m11_out[0] = m11_meta[0]; // ball0_spin_y
+    m11_out[1] = m11_meta[1]; // sw_a_active
+    m11_out[2] = m11_meta[2]; // sw_b_active
+    m11_out[3] = m11_meta[3]; // door_open
+    m11_out[4] = m11_meta[4]; // door_slide_q16
+    m11_out[5] = m11_meta[5]; // ball_ball_collisions
+    m11_out[6] = m11_meta[6]; // diff_steps
+    m11_out[7] = m11_cfg[1];  // num_extra_balls
+}
+
+// Check whether coarse 16x4x16 voxel (vx, vy, vz) is blocked by a solid barrier, doorway wall, or closed door.
+// Voxel center: x = -4.0 + (vx + 0.5)*0.5, y = (vy + 0.5)*1.0, z = (vz + 0.5)*0.5 (0 DIV!).
+fn is_solid_voxel(vx: i32, vy: i32, vz: i32) -> i32 {
+    let cx: i32 = (0 - ROOM_HALF_X) + (vx << 15) + 16384;
+    let cy: i32 = (vy << 16) + 32768;
+    let cz: i32 = (vz << 15) + 16384;
+    // 1. Standard solid barrier world_state[9..13]
+    let by1: i32 = world_state[11];
+    if by1 > 0 && world_state[10] > world_state[9] {
+        if cx >= (world_state[9] - 16384) && cx <= (world_state[10] + 16384)
+            && cy <= by1
+            && cz >= (world_state[12] - 16384) && cz <= (world_state[12] + 42598)
+        {
+            return 1;
+        }
+    }
+    // 2. Room-dividing doorway wall + sliding door (m11_cfg[5] != 0)
+    if m11_cfg[5] != 0 {
+        let wz: i32 = m11_cfg[9];
+        let wh: i32 = select(m11_cfg[15] > 0, m11_cfg[15], 196608);
+        if cy <= wh && cz >= (wz - 16384) && cz <= (wz + 42598) {
+            let gx0: i32 = m11_cfg[7];
+            let gx1: i32 = m11_cfg[8];
+            if cx <= gx0 || cx >= gx1 {
+                return 1; // solid wall on left/right of doorway gap!
+            }
+            // Inside doorway gap: blocked if sliding door is closed!
+            if m11_meta[4] < 49152 {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+// Bilinear XZ local sample of 16x4x16 integer diffusion grid (0 DIV, smooth 3D gradient!).
+fn sample_diff_grid(grid: &[i32], px: i32, py: i32, pz: i32) -> i32 {
+    let fx: i32 = (px + ROOM_HALF_X) - 16384;
+    let fz: i32 = pz - 16384;
+    let ix: i32 = max(0, min(14, fx >> 15));
+    let iz: i32 = max(0, min(14, fz >> 15));
+    let iy: i32 = max(0, min(3, py >> 16));
+    let tx: i32 = max(0, min(32767, fx - (ix << 15)));
+    let tz: i32 = max(0, min(32767, fz - (iz << 15)));
+    let itx: i32 = 32768 - tx;
+    let itz: i32 = 32768 - tz;
+    let base: i32 = (iy << 8) + (iz << 4) + ix;
+    let v00: i32 = grid[base];
+    let v10: i32 = grid[base + 1];
+    let v01: i32 = grid[base + 16];
+    let v11: i32 = grid[base + 17];
+    let r0: i32 = i32((i64(v00) * i64(itx) + i64(v10) * i64(tx)) >> 15);
+    let r1: i32 = i32((i64(v01) * i64(itx) + i64(v11) * i64(tx)) >> 15);
+    i32((i64(r0) * i64(itz) + i64(r1) * i64(tz)) >> 15)
+}
+
+fn build_solid_voxel_mask() {
+    let mut vy: i32 = 0;
+    while vy < 4 {
+        let mut vz: i32 = 0;
+        while vz < 16 {
+            let mut vx: i32 = 0;
+            while vx < 16 {
+                let idx: i32 = (vy << 8) + (vz << 4) + vx;
+                diff_solid[idx] = is_solid_voxel(vx, vy, vz);
+                vx += 1;
+            }
+            vz += 1;
+        }
+        vy += 1;
+    }
+}
+
+fn diffuse_field_step(src: &mut [i32], inj_x: i32, inj_z: i32, inj_val: i32) {
+    let wx: i32 = world_state[17];
+    let mut vy: i32 = 0;
+    while vy < 4 {
+        let mut vz: i32 = 0;
+        while vz < 16 {
+            let mut vx: i32 = 0;
+            while vx < 16 {
+                let idx: i32 = (vy << 8) + (vz << 4) + vx;
+                if diff_solid[idx] != 0 {
+                    diff_tmp[idx] = 0;
+                } else {
+                    let cur: i32 = src[idx];
+                    let mut flux: i32 = 0;
+                    if vx > 0 && diff_solid[idx - 1] == 0 {
+                        flux = flux + ((src[idx - 1] - cur) >> 3);
+                        if wx > 32768 { flux = flux + ((src[idx - 1] - cur) >> 4); }
+                    }
+                    if vx < 15 && diff_solid[idx + 1] == 0 {
+                        flux = flux + ((src[idx + 1] - cur) >> 3);
+                        if wx < -32768 { flux = flux + ((src[idx + 1] - cur) >> 4); }
+                    }
+                    if vz > 0 && diff_solid[idx - 16] == 0 {
+                        flux = flux + ((src[idx - 16] - cur) >> 3);
+                    }
+                    if vz < 15 && diff_solid[idx + 16] == 0 {
+                        flux = flux + ((src[idx + 16] - cur) >> 3);
+                    }
+                    if vy > 0 && diff_solid[idx - 256] == 0 {
+                        flux = flux + ((src[idx - 256] - cur) >> 3);
+                    }
+                    if vy < 3 && diff_solid[idx + 256] == 0 {
+                        flux = flux + ((src[idx + 256] - cur) >> 3);
+                    }
+                    // Slight natural decay (1/128) so gradients remain sharp around corners & doorways!
+                    let nxt: i32 = cur + flux - (cur >> 7);
+                    diff_tmp[idx] = max(0, min(65535, nxt));
+                }
+                vx += 1;
+            }
+            vz += 1;
+        }
+        vy += 1;
+    }
+    let mut k: i32 = 0;
+    while k < 1024 {
+        src[k] = diff_tmp[k];
+        k += 1;
+    }
+    // Inject physical source at its voxel (clamped in-bounds, only if non-solid)
+    if inj_val > 0 {
+        let sx: i32 = max(0, min(15, (inj_x + ROOM_HALF_X) >> 15));
+        let sz: i32 = max(0, min(15, inj_z >> 15));
+        let i0: i32 = (sz << 4) + sx;
+        if diff_solid[i0] == 0 {
+            src[i0] = max(src[i0], min(65535, inj_val));
+        }
+        if diff_solid[256 + i0] == 0 {
+            src[256 + i0] = max(src[256 + i0], min(65535, inj_val >> 1));
+        }
+    }
+}
+
+fn step_diffusion_once_cached() {
+    let fpow: i32 = world_state[52];
+    let h_inj: i32 = select(fpow > 0, min(65535, fpow >> 5), 0);
+    diffuse_field_step(&mut diff_heat, world_state[50], world_state[51], h_inj);
+
+    let ostr: i32 = sense_cfg2[2];
+    let s_x: i32 = select(ostr > 0, sense_cfg2[0], world_state[50]);
+    let s_z: i32 = select(ostr > 0, sense_cfg2[1], world_state[51]);
+    let s_inj: i32 = select(ostr > 0, min(65535, ostr >> 5), h_inj);
+    diffuse_field_step(&mut diff_smell, s_x, s_z, s_inj);
+    m11_meta[6] = m11_meta[6] + 1;
+}
+
+fn step_diffusion_once() {
+    build_solid_voxel_mask();
+    step_diffusion_once_cached();
+}
+
+export fn step_diffusion(steps: i32) -> i32 {
+    let lim: i32 = max(1, min(128, steps));
+    build_solid_voxel_mask();
+    let mut s: i32 = 0;
+    while s < lim {
+        step_diffusion_once_cached();
+        s += 1;
+    }
+    update_thermal_skin();
+    update_phase_b_senses();
+    sync_m11_out();
+    m11_meta[6]
+}
+
+// Check if any physical ball, pushable block, or low drone rests on pressure switch pad (sx, sz).
+fn check_switch_pressed(sx: i32, sz: i32) -> i32 {
+    let pad_r: i32 = 29491; // 0.45 m pad radius
+    // Primary ball 0
+    if world_state[1] <= 32768 && abs(world_state[0] - sx) <= pad_r && abs(world_state[2] - sz) <= pad_r {
+        return 1;
+    }
+    // Extra balls 1..3
+    let nb: i32 = min(3, max(0, m11_cfg[1]));
+    let mut i: i32 = 0;
+    while i < nb {
+        let o: i32 = i << 3;
+        if m11_balls[o + 1] <= 32768 && abs(m11_balls[o] - sx) <= pad_r && abs(m11_balls[o + 2] - sz) <= pad_r {
+            return 1;
+        }
+        i += 1;
+    }
+    // Pushable blocks 0..2
+    let nk: i32 = min(2, max(0, m11_cfg[2]));
+    let mut k: i32 = 0;
+    while k < nk {
+        let o: i32 = k * 6;
+        let hw: i32 = max(16384, m11_blocks[o + 4]);
+        if abs(m11_blocks[o] - sx) <= (pad_r + hw) && abs(m11_blocks[o + 1] - sz) <= (pad_r + hw) {
+            return 1;
+        }
+        k += 1;
+    }
+    // Drone resting low on switch pad
+    if drone_cmd[0] != 0 && world_state[33] <= 45875
+        && abs(world_state[32] - sx) <= pad_r && abs(world_state[34] - sz) <= pad_r
+    {
+        return 1;
+    }
+    0
+}
+
+fn update_switches_and_door(advance_slide: i32) {
+    let sa: i32 = check_switch_pressed(m11_cfg[10], m11_cfg[11]);
+    let sb: i32 = check_switch_pressed(m11_cfg[12], m11_cfg[13]);
+    let mode: i32 = m11_cfg[6];
+    let mut open: i32 = 0;
+    if mode == 0 {
+        open = sa;
+    } else if mode == 1 {
+        open = select(sa != 0 && sb != 0, 1, 0); // A AND B
+    } else if mode == 2 {
+        open = select(sa != 0 || sb != 0, 1, 0); // A OR B
+    } else {
+        open = select(sa != 0 && sb == 0, 1, 0); // A AND NOT B
+    }
+    m11_meta[1] = sa;
+    m11_meta[2] = sb;
+    m11_meta[3] = open;
+    if advance_slide != 0 {
+        let cur: i32 = m11_meta[4];
+        if open != 0 {
+            m11_meta[4] = min(ONE, cur + 8192);
+        } else {
+            m11_meta[4] = max(0, cur - 8192);
+        }
+    }
+}
+
+// Collide one point-sphere (x,y,z,vx,vy,vz,r) against the doorway wall + closed sliding door.
+// Writes back updated (x,y,z,vx,vy,vz) via ray_hit[0..6] scratch buffer!
+fn collide_doorway_wall(x0: i32, y0: i32, z0: i32, vx0: i32, vy0: i32, vz0: i32, rad: i32, rest: i32) {
+    let mut x: i32 = x0;
+    let mut y: i32 = y0;
+    let mut z: i32 = z0;
+    let mut vx: i32 = vx0;
+    let mut vy: i32 = vy0;
+    let mut vz: i32 = vz0;
+
+    if m11_cfg[5] != 0 {
+        let wz0: i32 = m11_cfg[9] - rad;
+        let wz1: i32 = m11_cfg[9] + 26214 + rad;
+        let wh: i32 = select(m11_cfg[15] > 0, m11_cfg[15], 196608) + rad;
+        if y < wh && z > wz0 && z < wz1 {
+            let gx0: i32 = m11_cfg[7] + rad;
+            let gx1: i32 = m11_cfg[8] - rad;
+            let door_closed: i32 = select(m11_meta[4] < 49152, 1, 0);
+            let blocked: i32 = select(door_closed != 0 || x < gx0 || x > gx1, 1, 0);
+            if blocked != 0 {
+                let wz_mid: i32 = m11_cfg[9] + 13107;
+                if z < wz_mid {
+                    z = wz0;
+                    if vz > 0 { vz = 0 - q16_mul(vz, rest); }
+                } else {
+                    z = wz1;
+                    if vz < 0 { vz = 0 - q16_mul(vz, rest); }
+                }
+            }
+        }
+    }
+    ray_hit[0] = x; ray_hit[1] = y; ray_hit[2] = z;
+    ray_hit[3] = vx; ray_hit[4] = vy; ray_hit[5] = vz;
+}
+
+// Integrate one ball by dt = 1/64 s (>> 6) with gravity, wind, Magnus spin, room/barrier/door/block collisions.
+fn step_single_ball_dt64(
+    x0: i32, y0: i32, z0: i32,
+    vx0: i32, vy0: i32, vz0: i32,
+    mass_q16: i32, spin_y: i32
+) {
+    let mut x: i32 = x0;
+    let mut y: i32 = y0;
+    let mut z: i32 = z0;
+    let mut vx: i32 = vx0;
+    let mut vy: i32 = vy0;
+    let mut vz: i32 = vz0;
+    let rest: i32 = world_state[18];
+    let drag_sub: i32 = 65372; // ~0.9975 per 1/64s -> ~0.995 per 1/32s
+    let grav_y: i32 = world_state[16];
+    let wind_raw: i32 = world_state[17];
+    let eff_wx: i32 = select(mass_q16 != ONE && mass_q16 > 0, q16_mul(wind_raw, inv_q16(mass_q16)), wind_raw);
+
+    // Real aerodynamic Magnus lateral acceleration: a_mag = k_mag * (spin_y x v)
+    let kmag: i32 = m11_cfg[4];
+    let mut ax_mag: i32 = 0;
+    let mut az_mag: i32 = 0;
+    if kmag != 0 && spin_y != 0 {
+        ax_mag = q16_mul(kmag, q16_mul(spin_y, vz));
+        az_mag = 0 - q16_mul(kmag, q16_mul(spin_y, vx));
+    }
+
+    vx = q16_mul(vx + ((eff_wx + ax_mag) >> 6), drag_sub);
+    vy = q16_mul(vy + (grav_y >> 6), drag_sub);
+    vz = q16_mul(vz + (az_mag >> 6), drag_sub);
+
+    x = x + (vx >> 6);
+    y = y + (vy >> 6);
+    z = z + (vz >> 6);
+
+    if y < BALL_R {
+        y = BALL_R;
+        if vy < -4096 {
+            emit_sound_event(x, y, z, max(65536, (0 - vy) << 2), rest >> 4, 1);
+            vy = 0 - q16_mul(vy, rest);
+        } else {
+            vy = 0;
+            vx = q16_mul(vx, 64552);
+            vz = q16_mul(vz, 64552);
+        }
+    }
+    let max_y: i32 = ROOM_MAX_Y - BALL_R;
+    if y > max_y { y = max_y; if vy > 0 { vy = 0 - q16_mul(vy, rest); } }
+    let max_x: i32 = ROOM_HALF_X - BALL_R;
+    if x < (0 - max_x) { x = 0 - max_x; if vx < 0 { vx = 0 - q16_mul(vx, rest); } }
+    if x > max_x { x = max_x; if vx > 0 { vx = 0 - q16_mul(vx, rest); } }
+    let max_z: i32 = ROOM_MAX_Z - BALL_R;
+    if z < BALL_R { z = BALL_R; if vz < 0 { vz = 0 - q16_mul(vz, rest); } }
+    if z > max_z { z = max_z; if vz > 0 { vz = 0 - q16_mul(vz, rest); } }
+
+    // Standard barrier AABB
+    let by1: i32 = world_state[11];
+    if by1 > 0 && world_state[10] > world_state[9] {
+        let ex0: i32 = world_state[9] - BALL_R;
+        let ex1: i32 = world_state[10] + BALL_R;
+        let ey1: i32 = by1 + BALL_R;
+        let ez0: i32 = world_state[12] - BALL_R;
+        let ez1: i32 = world_state[12] + 26214 + BALL_R;
+        if x > ex0 && x < ex1 && y < ey1 && z > ez0 && z < ez1 {
+            let bz_mid: i32 = world_state[12] + 13107;
+            if z < bz_mid { z = ez0; if vz > 0 { vz = 0 - q16_mul(vz, rest); } }
+            else { z = ez1; if vz < 0 { vz = 0 - q16_mul(vz, rest); } }
+        }
+    }
+
+    // Doorway wall + sliding door
+    collide_doorway_wall(x, y, z, vx, vy, vz, BALL_R, rest);
+    x = ray_hit[0]; y = ray_hit[1]; z = ray_hit[2];
+    vx = ray_hit[3]; vy = ray_hit[4]; vz = ray_hit[5];
+
+    // Pushable solid blocks collision (transfers horizontal momentum to block!)
+    let nk: i32 = min(2, max(0, m11_cfg[2]));
+    let mut k: i32 = 0;
+    while k < nk {
+        let ko: i32 = k * 6;
+        let bkx: i32 = m11_blocks[ko];
+        let bkz: i32 = m11_blocks[ko + 1];
+        let hw: i32 = max(16384, m11_blocks[ko + 4]);
+        let bh: i32 = max(16384, m11_blocks[ko + 5]);
+        let ex0: i32 = bkx - hw - BALL_R;
+        let ex1: i32 = bkx + hw + BALL_R;
+        let ez0: i32 = bkz - hw - BALL_R;
+        let ez1: i32 = bkz + hw + BALL_R;
+        if x > ex0 && x < ex1 && y < (bh + BALL_R) && z > ez0 && z < ez1 {
+            let px0: i32 = x - ex0;
+            let px1: i32 = ex1 - x;
+            let pz0: i32 = z - ez0;
+            let pz1: i32 = ez1 - z;
+            if min(pz0, pz1) <= min(px0, px1) {
+                m11_blocks[ko + 3] = m11_blocks[ko + 3] + q16_mul(vz, 22938);
+                if pz0 < pz1 { z = ez0; if vz > 0 { vz = 0 - q16_mul(vz, rest); } }
+                else { z = ez1; if vz < 0 { vz = 0 - q16_mul(vz, rest); } }
+            } else {
+                m11_blocks[ko + 2] = m11_blocks[ko + 2] + q16_mul(vx, 22938);
+                if px0 < px1 { x = ex0; if vx > 0 { vx = 0 - q16_mul(vx, rest); } }
+                else { x = ex1; if vx < 0 { vx = 0 - q16_mul(vx, rest); } }
+            }
+        }
+        k += 1;
+    }
+
+    ray_hit[0] = x; ray_hit[1] = y; ray_hit[2] = z;
+    ray_hit[3] = vx; ray_hit[4] = vy; ray_hit[5] = vz;
+}
+
+// Elastic sphere-sphere collision between ball A (idx 0 = world_state, 1..3 = m11_balls) and ball B (1..3).
+fn resolve_ball_pair(ia: i32, ib: i32) {
+    let mut xa: i32 = 0; let mut ya: i32 = 0; let mut za: i32 = 0;
+    let mut vxa: i32 = 0; let mut vya: i32 = 0; let mut vza: i32 = 0;
+    let mut ma: i32 = ONE;
+    if ia == 0 {
+        xa = world_state[0]; ya = world_state[1]; za = world_state[2];
+        vxa = world_state[3]; vya = world_state[4]; vza = world_state[5];
+        ma = max(16384, world_state[48]);
+    } else {
+        let oa: i32 = (ia - 1) << 3;
+        xa = m11_balls[oa]; ya = m11_balls[oa + 1]; za = m11_balls[oa + 2];
+        vxa = m11_balls[oa + 3]; vya = m11_balls[oa + 4]; vza = m11_balls[oa + 5];
+        ma = max(16384, m11_balls[oa + 6]);
+    }
+    let ob: i32 = (ib - 1) << 3;
+    let mut xb: i32 = m11_balls[ob];
+    let mut yb: i32 = m11_balls[ob + 1];
+    let mut zb: i32 = m11_balls[ob + 2];
+    let mut vxb: i32 = m11_balls[ob + 3];
+    let mut vyb: i32 = m11_balls[ob + 4];
+    let mut vzb: i32 = m11_balls[ob + 5];
+    let mb: i32 = max(16384, m11_balls[ob + 6]);
+
+    let min_d: i32 = BALL_R << 1; // 0.50 m
+    let dx: i32 = xb - xa;
+    let dy: i32 = yb - ya;
+    let dz: i32 = zb - za;
+    if abs(dx) >= min_d || abs(dy) >= min_d || abs(dz) >= min_d {
+        return;
+    }
+    let dist: i32 = vec3_norm_q16(dx, dy, dz);
+    if dist >= min_d {
+        return;
+    }
+    let inv_d: i32 = inv_q16_fast(dist);
+    let nx: i32 = q16_mul(dx, inv_d);
+    let ny: i32 = q16_mul(dy, inv_d);
+    let nz: i32 = q16_mul(dz, inv_d);
+
+    let inv_ma: i32 = inv_q16(ma);
+    let inv_mb: i32 = inv_q16(mb);
+    let inv_sum: i32 = inv_q16(inv_ma + inv_mb);
+
+    // Mass-weighted separation
+    let pen: i32 = (min_d - dist) + 256;
+    let sep_a: i32 = q16_mul(pen, q16_mul(inv_ma, inv_sum));
+    let sep_b: i32 = pen - sep_a;
+    xa = xa - q16_mul(sep_a, nx); ya = ya - q16_mul(sep_a, ny); za = za - q16_mul(sep_a, nz);
+    xb = xb + q16_mul(sep_b, nx); yb = yb + q16_mul(sep_b, ny); zb = zb + q16_mul(sep_b, nz);
+
+    let vn: i32 = q16_mul(vxb - vxa, nx) + q16_mul(vyb - vya, ny) + q16_mul(vzb - vza, nz);
+    if vn < 0 {
+        let rest: i32 = max(49152, world_state[18]);
+        let j: i32 = 0 - q16_mul(q16_mul(ONE + rest, vn), inv_sum);
+        let dva: i32 = q16_mul(j, inv_ma);
+        let dvb: i32 = q16_mul(j, inv_mb);
+        vxa = vxa - q16_mul(dva, nx); vya = vya - q16_mul(dva, ny); vza = vza - q16_mul(dva, nz);
+        vxb = vxb + q16_mul(dvb, nx); vyb = vyb + q16_mul(dvb, ny); vzb = vzb + q16_mul(dvb, nz);
+        m11_meta[5] = m11_meta[5] + 1;
+        emit_sound_event((xa + xb) >> 1, (ya + yb) >> 1, (za + zb) >> 1, max(65536, (0 - vn) << 2), 3800, 4);
+    }
+
+    if ia == 0 {
+        world_state[0] = xa; world_state[1] = ya; world_state[2] = za;
+        world_state[3] = vxa; world_state[4] = vya; world_state[5] = vza;
+    } else {
+        let oa: i32 = (ia - 1) << 3;
+        m11_balls[oa] = xa; m11_balls[oa + 1] = ya; m11_balls[oa + 2] = za;
+        m11_balls[oa + 3] = vxa; m11_balls[oa + 4] = vya; m11_balls[oa + 5] = vza;
+    }
+    m11_balls[ob] = xb; m11_balls[ob + 1] = yb; m11_balls[ob + 2] = zb;
+    m11_balls[ob + 3] = vxb; m11_balls[ob + 4] = vyb; m11_balls[ob + 5] = vzb;
+}
+
+// Run 2 internal dt = 1/64 s substeps of Milestone 11 multi-body, Magnus, pushable blocks, & switches/door!
+fn step_m11_world() {
+    let nb: i32 = min(3, max(0, m11_cfg[1]));
+    let nk: i32 = min(2, max(0, m11_cfg[2]));
+    let holding0: i32 = select(drone_cmd[0] != 0 && world_state[40] != 0, 1, 0);
+
+    let mut sub: i32 = 0;
+    while sub < 2 {
+        // 1. Primary ball 0 (unless clamped to drone)
+        if holding0 == 0 {
+            step_single_ball_dt64(
+                world_state[0], world_state[1], world_state[2],
+                world_state[3], world_state[4], world_state[5],
+                world_state[48], m11_meta[0]
+            );
+            world_state[0] = ray_hit[0]; world_state[1] = ray_hit[1]; world_state[2] = ray_hit[2];
+            world_state[3] = ray_hit[3]; world_state[4] = ray_hit[4]; world_state[5] = ray_hit[5];
+        }
+        // 2. Extra balls 1..3
+        let mut bi: i32 = 0;
+        while bi < nb {
+            let o: i32 = bi << 3;
+            step_single_ball_dt64(
+                m11_balls[o], m11_balls[o + 1], m11_balls[o + 2],
+                m11_balls[o + 3], m11_balls[o + 4], m11_balls[o + 5],
+                m11_balls[o + 6], m11_balls[o + 7]
+            );
+            m11_balls[o] = ray_hit[0]; m11_balls[o + 1] = ray_hit[1]; m11_balls[o + 2] = ray_hit[2];
+            m11_balls[o + 3] = ray_hit[3]; m11_balls[o + 4] = ray_hit[4]; m11_balls[o + 5] = ray_hit[5];
+            bi += 1;
+        }
+        // 3. All pairwise elastic ball-ball collisions (i < j)
+        let total_b: i32 = 1 + nb;
+        let mut a: i32 = 0;
+        while a < total_b {
+            let mut b: i32 = a + 1;
+            while b < total_b {
+                resolve_ball_pair(a, b);
+                b += 1;
+            }
+            a += 1;
+        }
+        // 4. Pushable blocks integration + drone pushing + floor friction
+        let mut k: i32 = 0;
+        while k < nk {
+            let ko: i32 = k * 6;
+            let mut bkx: i32 = m11_blocks[ko];
+            let mut bkz: i32 = m11_blocks[ko + 1];
+            let mut bvx: i32 = m11_blocks[ko + 2];
+            let mut bvz: i32 = m11_blocks[ko + 3];
+            let hw: i32 = max(16384, m11_blocks[ko + 4]);
+            let bh: i32 = max(16384, m11_blocks[ko + 5]);
+
+            // Drone body / stylus physically pushing the block!
+            if drone_cmd[0] != 0 {
+                let dpx: i32 = world_state[32];
+                let dpy: i32 = world_state[33];
+                let dpz: i32 = world_state[34];
+                if dpy < (bh + DRONE_R)
+                    && abs(dpx - bkx) < (hw + DRONE_R + 13107)
+                    && abs(dpz - bkz) < (hw + DRONE_R + 13107)
+                {
+                    bvx = bvx + q16_mul(world_state[35], 39322);
+                    bvz = bvz + q16_mul(world_state[37], 39322);
+                }
+            }
+            bvx = q16_mul(bvx, 55050); // strong floor friction ~0.84
+            bvz = q16_mul(bvz, 55050);
+            bkx = max((0 - ROOM_HALF_X) + hw, min(ROOM_HALF_X - hw, bkx + (bvx >> 6)));
+            bkz = max(hw, min(ROOM_MAX_Z - hw, bkz + (bvz >> 6)));
+            if m11_cfg[5] != 0 {
+                collide_doorway_wall(bkx, 16384, bkz, bvx, 0, bvz, hw, 16384);
+                bkx = ray_hit[0]; bkz = ray_hit[2]; bvx = ray_hit[3]; bvz = ray_hit[5];
+            }
+            m11_blocks[ko] = bkx;
+            m11_blocks[ko + 1] = bkz;
+            m11_blocks[ko + 2] = bvx;
+            m11_blocks[ko + 3] = bvz;
+            k += 1;
+        }
+        sub += 1;
+    }
+
+    if m11_cfg[5] != 0 {
+        update_switches_and_door(1);
+    }
+    if m11_cfg[14] != 0 {
+        step_diffusion_once();
+    }
+    sync_m11_out();
+}
+
 // Record a physical acoustic collision event in world_state[56..62].
 fn emit_sound_event(ex: i32, ey: i32, ez: i32, energy: i32, hardness: i32, kind: i32) {
     if energy > world_state[59] {
@@ -366,6 +976,9 @@ fn emit_sound_event(ex: i32, ey: i32, ez: i32, energy: i32, hardness: i32, kind:
 
 // Sample wind-advected plume concentration from source (sx, sz, ostr) at (px, pz) in Q12 (0 DIV!).
 fn sample_plume_at(px: i32, pz: i32, sx: i32, sz: i32, ostr: i32) -> i32 {
+    if m11_cfg[14] != 0 {
+        return sample_diff_grid(&diff_smell, px, 32768, pz);
+    }
     if ostr <= 0 {
         return 0;
     }
@@ -508,6 +1121,9 @@ fn update_phase_b_senses() {
 
 // Sample local thermal radiance T(px, py, pz) = Q * wall_atten / (d^2 + eps) in Q12 (0 DIV!).
 fn sample_temp_at(px: i32, py: i32, pz: i32) -> i32 {
+    if m11_cfg[14] != 0 {
+        return sample_diff_grid(&diff_heat, px, py, pz);
+    }
     let fpow: i32 = world_state[52];
     if fpow <= 0 {
         return 0;
@@ -600,12 +1216,26 @@ fn update_eval_metrics() {
     let gr: i32 = world_state[8];
     let dx: i64 = i64(bx - gx);
     let dz: i64 = i64(bz - gz);
-    let dist: i32 = i32(isqrt64_exact(dx * dx + dz * dz));
+    let mut dist: i32 = i32(isqrt64_exact(dx * dx + dz * dz));
+    let mut hit: i32 = select(dist <= gr && by <= (BALL_R + 16384), 1, 0);
+    if m11_cfg[0] != 0 && m11_cfg[1] > 0 {
+        let nb: i32 = min(3, max(0, m11_cfg[1]));
+        let mut bi: i32 = 0;
+        while bi < nb {
+            let o: i32 = bi << 3;
+            let ex: i64 = i64(m11_balls[o] - gx);
+            let ez: i64 = i64(m11_balls[o + 2] - gz);
+            let ed: i32 = i32(isqrt64_exact(ex * ex + ez * ez));
+            if ed < dist { dist = ed; }
+            if ed <= gr && m11_balls[o + 1] <= (BALL_R + 16384) { hit = 1; }
+            bi += 1;
+        }
+    }
     eval_metrics[0] = bx;
     eval_metrics[1] = by;
     eval_metrics[2] = bz;
     eval_metrics[3] = dist;
-    eval_metrics[4] = select(dist <= gr && by <= (BALL_R + 16384), 1, 0);
+    eval_metrics[4] = hit;
     eval_metrics[5] = world_state[23];
     eval_metrics[6] = world_state[55]; // drone_burn_ticks
     eval_metrics[7] = select(world_state[21] != 0 && (world_state[49] == 1 || world_state[49] == 2), 1, 0);
@@ -726,6 +1356,16 @@ export fn step_physics() -> i32 {
                 }
             }
         }
+        // Milestone 11 doorway wall + closed sliding door collision for drone body
+        if m11_cfg[5] != 0 {
+            let old_dvz: i32 = dvz;
+            collide_doorway_wall(dx_p, dy_p, dz_p, dvx, dvy, dvz, DRONE_R, 32768);
+            if ray_hit[2] != dz_p {
+                bump_z = 0 - old_dvz;
+            }
+            dx_p = ray_hit[0]; dy_p = ray_hit[1]; dz_p = ray_hit[2];
+            dvx = ray_hit[3]; dvy = ray_hit[4]; dvz = ray_hit[5];
+        }
 
         // Rigid front stylus tip derived strictly from body pose + NUB_LEN + hidden nub_offset
         let sy_d: i32 = q14_to_q16(sin_c1_q14(dyaw));
@@ -758,8 +1398,8 @@ export fn step_physics() -> i32 {
                 row += 1;
             }
         }
-        // Physical backplate stop if stylus pushes into the console face
-        if nub_x >= -186778 && nub_x <= -42598 && nub_y >= 36045 && nub_y <= 206438 && nub_z > KP_Z_BACK {
+        // Physical backplate stop if stylus pushes into the console face (only inside console Z slab [2.00, 2.25]m!)
+        if nub_x >= -186778 && nub_x <= -42598 && nub_y >= 36045 && nub_y <= 206438 && nub_z > KP_Z_BACK && nub_z <= 147456 {
             let pen: i32 = nub_z - KP_Z_BACK;
             dz_p = dz_p - pen;
             nub_z = KP_Z_BACK;
@@ -921,6 +1561,17 @@ export fn step_physics() -> i32 {
             taste_out[2] = 0;
             taste_out[3] = 0;
         }
+    }
+
+    // Milestone 11 Higher-Fidelity World: dt=1/64s 2x substeps + multi-body + Magnus + blocks + door + diffusion!
+    if m11_cfg[0] != 0 {
+        step_m11_world();
+        world_state[22] = world_state[22] + 1;
+        update_thermal_skin();
+        update_phase_b_senses();
+        update_drone_proprio();
+        update_eval_metrics();
+        return world_state[22];
     }
 
     // Skip free-ball integration while physically clamped to the drone stylus!
@@ -1454,6 +2105,109 @@ fn trace_ray_single(
             best_mat = 6;
             best_shade = 165;
             hit_kind = 1;
+        }
+    }
+
+    // 5b. Milestone 11 Doorway Wall + Sliding Door + Pressure Switches + Pushable Blocks + Extra Balls!
+    if m11_cfg[5] != 0 {
+        let wz0: i32 = m11_cfg[9];
+        let wz1: i32 = wz0 + 26214;
+        let wh: i32 = select(m11_cfg[15] > 0, m11_cfg[15], 196608);
+        let gx0: i32 = m11_cfg[7];
+        let gx1: i32 = m11_cfg[8];
+        // Left wall segment
+        let tl: i32 = ray_aabb_t(rox, roy, roz, idx, idy, idz, 0 - ROOM_HALF_X, gx0, 0, wh, wz0, wz1);
+        if tl < best_t {
+            best_t = tl; best_mat = 6; best_shade = 155;
+            bnx = 0; bny = 0; bnz = select(dz > 0, 0 - ONE, ONE); hit_kind = 0;
+        }
+        // Right wall segment
+        let trw: i32 = ray_aabb_t(rox, roy, roz, idx, idy, idz, gx1, ROOM_HALF_X, 0, wh, wz0, wz1);
+        if trw < best_t {
+            best_t = trw; best_mat = 6; best_shade = 155;
+            bnx = 0; bny = 0; bnz = select(dz > 0, 0 - ONE, ONE); hit_kind = 0;
+        }
+        // Sliding door panel (slides right as m11_meta[4] increases from 0 -> ONE!)
+        let gap_w: i32 = gx1 - gx0;
+        let d_off: i32 = q16_mul(gap_w, m11_meta[4]);
+        let td_pan: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            gx0 + d_off, gx1 + d_off, 0, wh, wz0 + 3277, wz1 - 3277
+        );
+        if td_pan < best_t {
+            best_t = td_pan;
+            best_mat = select(m11_meta[3] != 0, 14, 15);
+            best_shade = 215;
+            bnx = 0; bny = 0; bnz = select(dz > 0, 0 - ONE, ONE); hit_kind = 0;
+        }
+        // Floor Pressure Switch A & Switch B pads
+        let tsa: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            m11_cfg[10] - 29491, m11_cfg[10] + 29491, 0, 6554, m11_cfg[11] - 29491, m11_cfg[11] + 29491
+        );
+        if tsa < best_t {
+            best_t = tsa;
+            best_mat = select(m11_meta[1] != 0, 14, 15);
+            best_shade = select(m11_meta[1] != 0, 245, 130);
+            bnx = 0; bny = ONE; bnz = 0; hit_kind = 0;
+        }
+        let tsb: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            m11_cfg[12] - 29491, m11_cfg[12] + 29491, 0, 6554, m11_cfg[13] - 29491, m11_cfg[13] + 29491
+        );
+        if tsb < best_t {
+            best_t = tsb;
+            best_mat = select(m11_meta[2] != 0, 14, 15);
+            best_shade = select(m11_meta[2] != 0, 245, 130);
+            bnx = 0; bny = ONE; bnz = 0; hit_kind = 0;
+        }
+    }
+    if m11_cfg[0] != 0 {
+        let nk: i32 = min(2, max(0, m11_cfg[2]));
+        let mut ki: i32 = 0;
+        while ki < nk {
+            let ko: i32 = ki * 6;
+            let bkx: i32 = m11_blocks[ko];
+            let bkz: i32 = m11_blocks[ko + 1];
+            let hw: i32 = max(16384, m11_blocks[ko + 4]);
+            let bh: i32 = max(16384, m11_blocks[ko + 5]);
+            let tbk: i32 = ray_aabb_t(
+                rox, roy, roz, idx, idy, idz,
+                bkx - hw, bkx + hw, 0, bh, bkz - hw, bkz + hw
+            );
+            if tbk < best_t {
+                best_t = tbk;
+                best_mat = 11; // pushable solid block
+                best_shade = 210;
+                bnx = 0; bny = ONE; bnz = 0; hit_kind = 0;
+            }
+            ki += 1;
+        }
+        let nb: i32 = min(3, max(0, m11_cfg[1]));
+        let mut bi: i32 = 0;
+        while bi < nb {
+            let o: i32 = bi << 3;
+            let eocx: i32 = rox - m11_balls[o];
+            let eocy: i32 = roy - m11_balls[o + 1];
+            let eocz: i32 = roz - m11_balls[o + 2];
+            let eb: i64 = (i64(eocx) * i64(dx) + i64(eocy) * i64(dy) + i64(eocz) * i64(dz)) >> 16;
+            let er2: i64 = (i64(BALL_R) * i64(BALL_R)) >> 16;
+            let ec: i64 = ((i64(eocx) * i64(eocx) + i64(eocy) * i64(eocy) + i64(eocz) * i64(eocz)) >> 16) - er2;
+            let edisc: i64 = ((eb * eb) >> 16) - ec;
+            if edisc >= 0 {
+                let ets: i32 = i32((0 - eb) - isqrt64_exact(edisc << 16));
+                if ets > 1024 && ets < best_t {
+                    best_t = ets;
+                    best_mat = 4;
+                    bnx = ((rox + q16_mul(dx, ets)) - m11_balls[o]) << 2;
+                    bny = ((roy + q16_mul(dy, ets)) - m11_balls[o + 1]) << 2;
+                    bnz = ((roz + q16_mul(dz, ets)) - m11_balls[o + 2]) << 2;
+                    ovx = m11_balls[o + 3]; ovy = m11_balls[o + 4]; ovz = m11_balls[o + 5];
+                    best_shade = 200;
+                    hit_kind = 5;
+                }
+            }
+            bi += 1;
         }
     }
 
@@ -2244,6 +2998,22 @@ export fn render_echo_ring() -> i32 {
                 WB_X0, WB_X1, WB_Y0, WB_Y1, WB_Z_FRONT, WB_Z_BACK
             );
             if tw < best_t { best_t = tw; }
+        }
+        // Milestone 11 doorway wall + closed sliding door in echo_ring
+        if m11_cfg[5] != 0 {
+            let wz0: i32 = m11_cfg[9];
+            let wz1: i32 = wz0 + 26214;
+            let wh: i32 = select(m11_cfg[15] > 0, m11_cfg[15], 196608);
+            if oy <= wh {
+                let tl: i32 = ray_aabb_t(ox, oy, oz, idx, 134217728, idz, 0 - ROOM_HALF_X, m11_cfg[7], 0, wh, wz0, wz1);
+                if tl < best_t { best_t = tl; }
+                let tr: i32 = ray_aabb_t(ox, oy, oz, idx, 134217728, idz, m11_cfg[8], ROOM_HALF_X, 0, wh, wz0, wz1);
+                if tr < best_t { best_t = tr; }
+                if m11_meta[4] < 49152 {
+                    let td: i32 = ray_aabb_t(ox, oy, oz, idx, 134217728, idz, m11_cfg[7], m11_cfg[8], 0, wh, wz0, wz1);
+                    if td < best_t { best_t = td; }
+                }
+            }
         }
         // Ball sphere echo
         let ocx: i32 = ox - world_state[0];

@@ -14,6 +14,7 @@ pub mod embodied_bench;
 pub mod export_wrela;
 pub mod llvm_bench;
 pub mod milestone10_bench;
+pub mod milestone11_bench;
 pub mod milestone9_bench;
 pub mod models;
 pub mod quant;
