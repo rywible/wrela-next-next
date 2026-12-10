@@ -163,6 +163,12 @@ fn expr_is_pure(e: &Expr) -> bool {
                     | "le_u"
                     | "gt_u"
                     | "ge_u"
+                    | "div_const"
+                    | "mod_const"
+                    | "div_u_const"
+                    | "mod_u_const"
+                    | "div_exact_const"
+                    | "is_div_const"
             ) && args.iter().all(expr_is_pure)
         }
         Expr::StructLit(_, fs) => fs.iter().all(|(_, x)| expr_is_pure(x)),

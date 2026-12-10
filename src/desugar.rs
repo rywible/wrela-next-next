@@ -39,6 +39,71 @@ pub struct DesugarResult {
     pub total_mem_bytes: u32,
 }
 
+/// Exact 2-adic modular inverse modulo 2^32 for any odd `c`.
+pub fn mod_inv_u32(c: u32) -> u32 {
+    debug_assert!(c & 1 == 1);
+    let mut x = c;
+    for _ in 0..5 {
+        x = x.wrapping_mul(2u32.wrapping_sub(c.wrapping_mul(x)));
+    }
+    x
+}
+
+/// Exact 2-adic modular inverse modulo 2^64 for any odd `c`.
+pub fn mod_inv_u64(c: u64) -> u64 {
+    debug_assert!(c & 1 == 1);
+    let mut x = c;
+    for _ in 0..6 {
+        x = x.wrapping_mul(2u64.wrapping_sub(c.wrapping_mul(x)));
+    }
+    x
+}
+
+/// Granlund & Montgomery (1994) / Warren (*Hacker's Delight* Fig. 10-1) magic multiplier
+/// and post-shift for signed 32-bit division by `d` (`|d| >= 3`, not a power of 2).
+pub fn magic_signed_i32(d: i32) -> (i32, u32) {
+    let ad = (d as i64).unsigned_abs() as u128;
+    let t: u128 = (1u128 << 31) + if d < 0 { 1 } else { 0 };
+    let anc: u128 = t - 1 - (t % ad);
+    for p in 32u32..=64u32 {
+        let two_p = 1u128 << p;
+        let m = (two_p + ad - 1) / ad;
+        let e = m * ad - two_p;
+        if e * anc < two_p {
+            let s = p - 32;
+            let mag = if d > 0 {
+                m as u32 as i32
+            } else {
+                (m as u32 as i32).wrapping_neg()
+            };
+            return (mag, s);
+        }
+    }
+    unreachable!("signed magic multiplier always exists for 32-bit divisor {d}")
+}
+
+/// Granlund & Montgomery (1994) / Warren (*Hacker's Delight* Fig. 10-2) magic multiplier,
+/// add-indicator flag, and shift for unsigned 32-bit division by `d >= 2`.
+pub fn magic_unsigned_u32(d: u32) -> (u32, bool, u32) {
+    let d128 = d as u128;
+    let two32 = 1u128 << 32;
+    let nc = (two32 - 1) - (two32 % d128);
+    for p in 32u32..=64u32 {
+        let two_p = 1u128 << p;
+        let m = (two_p + d128 - 1) / d128;
+        let e = m * d128 - two_p;
+        if e * nc < two_p {
+            let s = p - 32;
+            if m < two32 {
+                return (m as u32, false, s);
+            } else {
+                return ((m - two32) as u32, true, s);
+            }
+        }
+    }
+    unreachable!("unsigned magic multiplier always exists for 32-bit divisor {d}")
+}
+
 fn align_up(v: u32, align: u32) -> u32 {
     let a = align.max(1);
     (v + a - 1) & !(a - 1)
@@ -484,6 +549,292 @@ impl DesugarCtx {
         ))
     }
 
+    fn bind_i32_tmp(
+        &mut self,
+        e: Expr,
+        prefix: &str,
+        env: &mut HashMap<String, Type>,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        if matches!(e, Expr::Var(_) | Expr::Int(_)) {
+            return e;
+        }
+        let nm = self.fresh(prefix);
+        out_stmts.push(Stmt::Let {
+            name: nm.clone(),
+            ty: Some(Type::I32),
+            expr: e,
+        });
+        env.insert(nm.clone(), Type::I32);
+        Expr::Var(nm)
+    }
+
+    fn emit_signed_div_const(
+        &mut self,
+        xv: Expr,
+        d: i32,
+        env: &mut HashMap<String, Type>,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        if d == 0 {
+            return Err("div_const/mod_const: division by zero constant is forbidden".into());
+        }
+        if d == 1 {
+            return Ok(xv);
+        }
+        if d == -1 {
+            return Ok(Expr::Bin(BinOp::Sub, Box::new(Expr::Int(0)), Box::new(xv)));
+        }
+        if d == i32::MIN {
+            return Ok(Expr::Call(
+                "select".into(),
+                vec![
+                    Expr::Bin(BinOp::Eq, Box::new(xv), Box::new(Expr::Int(i32::MIN as i64))),
+                    Expr::Int(1),
+                    Expr::Int(0),
+                ],
+            ));
+        }
+        let ad = d.unsigned_abs();
+        if ad.is_power_of_two() {
+            let k = ad.trailing_zeros() as i64;
+            let bias = if k == 1 {
+                Expr::Bin(BinOp::ShrU, Box::new(xv.clone()), Box::new(Expr::Int(31)))
+            } else {
+                Expr::Bin(
+                    BinOp::ShrU,
+                    Box::new(Expr::Bin(BinOp::ShrS, Box::new(xv.clone()), Box::new(Expr::Int(k - 1)))),
+                    Box::new(Expr::Int(32 - k)),
+                )
+            };
+            let q = Expr::Bin(
+                BinOp::ShrS,
+                Box::new(Expr::Bin(BinOp::Add, Box::new(xv), Box::new(bias))),
+                Box::new(Expr::Int(k)),
+            );
+            return Ok(if d > 0 {
+                q
+            } else {
+                Expr::Bin(BinOp::Sub, Box::new(Expr::Int(0)), Box::new(q))
+            });
+        }
+
+        let (m, s) = magic_signed_i32(d);
+        let mul_hi = Expr::Call(
+            "i32".into(),
+            vec![Expr::Bin(
+                BinOp::ShrS,
+                Box::new(Expr::Bin(
+                    BinOp::Mul,
+                    Box::new(Expr::Call("i64".into(), vec![xv.clone()])),
+                    Box::new(Expr::Int(m as i64)),
+                )),
+                Box::new(Expr::Int(32)),
+            )],
+        );
+        let mut q = if d > 0 && m < 0 {
+            Expr::Bin(BinOp::Add, Box::new(mul_hi), Box::new(xv))
+        } else if d < 0 && m > 0 {
+            Expr::Bin(BinOp::Sub, Box::new(mul_hi), Box::new(xv))
+        } else {
+            mul_hi
+        };
+        if s > 0 {
+            q = Expr::Bin(BinOp::ShrS, Box::new(q), Box::new(Expr::Int(s as i64)));
+        }
+        let qv = self.bind_i32_tmp(q, "divq", env, out_stmts);
+        Ok(Expr::Bin(
+            BinOp::Add,
+            Box::new(qv.clone()),
+            Box::new(Expr::Bin(BinOp::ShrU, Box::new(qv), Box::new(Expr::Int(31)))),
+        ))
+    }
+
+    fn emit_unsigned_div_const(
+        &mut self,
+        xv: Expr,
+        d: u32,
+        env: &mut HashMap<String, Type>,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        if d == 0 {
+            return Err("div_u_const/mod_u_const: division by zero constant is forbidden".into());
+        }
+        if d == 1 {
+            return Ok(xv);
+        }
+        if d.is_power_of_two() {
+            let k = d.trailing_zeros() as i64;
+            return Ok(Expr::Bin(BinOp::ShrU, Box::new(xv), Box::new(Expr::Int(k))));
+        }
+        let (m, add_ind, s) = magic_unsigned_u32(d);
+        let prod = Expr::Bin(
+            BinOp::Mul,
+            Box::new(Expr::Call("u64".into(), vec![xv.clone()])),
+            Box::new(Expr::Int(m as i64)),
+        );
+        if !add_ind {
+            Ok(Expr::Call(
+                "i32".into(),
+                vec![Expr::Bin(
+                    BinOp::ShrU,
+                    Box::new(prod),
+                    Box::new(Expr::Int((32 + s) as i64)),
+                )],
+            ))
+        } else {
+            let q = Expr::Call(
+                "i32".into(),
+                vec![Expr::Bin(BinOp::ShrU, Box::new(prod), Box::new(Expr::Int(32)))],
+            );
+            let qv = self.bind_i32_tmp(q, "udivq", env, out_stmts);
+            let t = Expr::Bin(
+                BinOp::Add,
+                Box::new(Expr::Bin(
+                    BinOp::ShrU,
+                    Box::new(Expr::Bin(BinOp::Sub, Box::new(xv), Box::new(qv.clone()))),
+                    Box::new(Expr::Int(1)),
+                )),
+                Box::new(qv),
+            );
+            if s > 1 {
+                Ok(Expr::Bin(BinOp::ShrU, Box::new(t), Box::new(Expr::Int((s - 1) as i64))))
+            } else {
+                Ok(t)
+            }
+        }
+    }
+
+    fn desugar_const_div_intrinsic(
+        &mut self,
+        nm: &str,
+        args: &[Expr],
+        env: &mut HashMap<String, Type>,
+        lin: &mut LinState,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Result<Expr, String> {
+        if args.len() != 2 {
+            return Err(format!("{nm} expects 2 arguments (value, compile-time constant divisor)"));
+        }
+        let d_i64 = eval_const(&args[1], &self.consts)
+            .map_err(|e| format!("{nm}: second argument must be a compile-time constant ({e})"))?;
+        let dx = self.desugar_expr(&args[0], env, lin, out_stmts)?;
+        let xv = self.bind_i32_tmp(dx, "divx", env, out_stmts);
+
+        match nm {
+            "div_const" => {
+                if d_i64 < i32::MIN as i64 || d_i64 > i32::MAX as i64 {
+                    return Err(format!("div_const: divisor {d_i64} out of i32 range"));
+                }
+                self.emit_signed_div_const(xv, d_i64 as i32, env, out_stmts)
+            }
+            "mod_const" => {
+                if d_i64 < i32::MIN as i64 || d_i64 > i32::MAX as i64 {
+                    return Err(format!("mod_const: divisor {d_i64} out of i32 range"));
+                }
+                let d = d_i64 as i32;
+                if d == 0 {
+                    return Err("mod_const: division by zero constant is forbidden".into());
+                }
+                if d == 1 || d == -1 {
+                    return Ok(Expr::Int(0));
+                }
+                let q = self.emit_signed_div_const(xv.clone(), d, env, out_stmts)?;
+                let prod = if d > 0 && (d as u32).is_power_of_two() {
+                    Expr::Bin(
+                        BinOp::Shl,
+                        Box::new(q),
+                        Box::new(Expr::Int((d as u32).trailing_zeros() as i64)),
+                    )
+                } else {
+                    Expr::Bin(BinOp::Mul, Box::new(q), Box::new(Expr::Int(d as i64)))
+                };
+                Ok(Expr::Bin(BinOp::Sub, Box::new(xv), Box::new(prod)))
+            }
+            "div_u_const" => {
+                if d_i64 <= 0 || d_i64 > u32::MAX as i64 {
+                    return Err(format!("div_u_const: divisor {d_i64} must be in 1..=4294967295"));
+                }
+                self.emit_unsigned_div_const(xv, d_i64 as u32, env, out_stmts)
+            }
+            "mod_u_const" => {
+                if d_i64 <= 0 || d_i64 > u32::MAX as i64 {
+                    return Err(format!("mod_u_const: divisor {d_i64} must be in 1..=4294967295"));
+                }
+                let d = d_i64 as u32;
+                if d == 1 {
+                    return Ok(Expr::Int(0));
+                }
+                if d.is_power_of_two() {
+                    return Ok(Expr::Bin(
+                        BinOp::And,
+                        Box::new(xv),
+                        Box::new(Expr::Int((d - 1) as i64)),
+                    ));
+                }
+                let q = self.emit_unsigned_div_const(xv.clone(), d, env, out_stmts)?;
+                let prod = Expr::Bin(BinOp::Mul, Box::new(q), Box::new(Expr::Int(d as i32 as i64)));
+                Ok(Expr::Bin(BinOp::Sub, Box::new(xv), Box::new(prod)))
+            }
+            "div_exact_const" => {
+                if d_i64 <= 0 || d_i64 > u32::MAX as i64 {
+                    return Err(format!("div_exact_const: divisor {d_i64} must be in 1..=4294967295"));
+                }
+                let d = d_i64 as u32;
+                let k = d.trailing_zeros();
+                let d_odd = d >> k;
+                let shifted = if k == 0 {
+                    xv
+                } else {
+                    Expr::Bin(BinOp::ShrS, Box::new(xv), Box::new(Expr::Int(k as i64)))
+                };
+                if d_odd == 1 {
+                    Ok(shifted)
+                } else {
+                    let inv = mod_inv_u32(d_odd) as i32 as i64;
+                    Ok(Expr::Bin(BinOp::Mul, Box::new(shifted), Box::new(Expr::Int(inv))))
+                }
+            }
+            "is_div_const" => {
+                if d_i64 <= 0 || d_i64 > u32::MAX as i64 {
+                    return Err(format!("is_div_const: divisor {d_i64} must be in 1..=4294967295"));
+                }
+                let d = d_i64 as u32;
+                if d == 1 {
+                    return Ok(Expr::Int(1));
+                }
+                if d.is_power_of_two() {
+                    return Ok(Expr::Bin(
+                        BinOp::Eq,
+                        Box::new(Expr::Bin(
+                            BinOp::And,
+                            Box::new(xv),
+                            Box::new(Expr::Int((d - 1) as i64)),
+                        )),
+                        Box::new(Expr::Int(0)),
+                    ));
+                }
+                let k = d.trailing_zeros();
+                let d_odd = d >> k;
+                let inv = mod_inv_u32(d_odd) as i32 as i64;
+                let max_q = (u32::MAX / d) as i32 as i64;
+                let prod = Expr::Bin(BinOp::Mul, Box::new(xv), Box::new(Expr::Int(inv)));
+                let rotated = if k == 0 {
+                    prod
+                } else {
+                    let pv = self.bind_i32_tmp(prod, "divp", env, out_stmts);
+                    Expr::Bin(
+                        BinOp::Or,
+                        Box::new(Expr::Bin(BinOp::ShrU, Box::new(pv.clone()), Box::new(Expr::Int(k as i64)))),
+                        Box::new(Expr::Bin(BinOp::Shl, Box::new(pv), Box::new(Expr::Int((32 - k) as i64)))),
+                    )
+                };
+                Ok(Expr::Call("le_u".into(), vec![rotated, Expr::Int(max_q)]))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn build_buffer_addr(
         &mut self,
         bl: &BufferLayout,
@@ -618,6 +969,8 @@ impl DesugarCtx {
             Expr::Call(nm, _) => match nm.as_str() {
                 "i64" | "u64" | "load64" | "i64x2_extract" => Some(Type::I64),
                 "i32" | "load32" | "load16u" | "load8u" | "addr_of" | "lt_u" | "le_u" | "gt_u" | "ge_u"
+                | "div_const" | "mod_const" | "div_u_const" | "mod_u_const"
+                | "div_exact_const" | "is_div_const"
                 | "i32x4_extract" | "i32x4_bitmask" | "i8x16_bitmask" | "v128_any_true"
                 | "i8x16_extract_s" | "i8x16_extract_u" | "i16x8_extract_s" | "i16x8_extract_u" => Some(Type::I32),
                 "fix16" => Some(Type::Fix16),
@@ -1267,6 +1620,17 @@ impl DesugarCtx {
                     }
                     return self.desugar_expr(&args[0], env, lin, out_stmts);
                 }
+                if matches!(
+                    nm.as_str(),
+                    "div_const"
+                        | "mod_const"
+                        | "div_u_const"
+                        | "mod_u_const"
+                        | "div_exact_const"
+                        | "is_div_const"
+                ) {
+                    return self.desugar_const_div_intrinsic(nm, args, env, lin, out_stmts);
+                }
                 // Check inline fn with struct, &/&mut, or slice params
                 if let Some(fdef) = self.orig_fns.get(nm).cloned() {
                     let needs_inline_expand = fdef.params.iter().any(|(_, t)| {
@@ -1550,6 +1914,7 @@ impl DesugarCtx {
                             RevOpKind::XorEq => "v128_xor",
                             RevOpKind::AddEq => "i32x4_add",
                             RevOpKind::SubEq => "i32x4_sub",
+                            RevOpKind::MulEq => "i32x4_mul",
                         };
                         Expr::Call(fnm.into(), vec![cur, r])
                     } else {
@@ -1557,6 +1922,7 @@ impl DesugarCtx {
                             RevOpKind::XorEq => BinOp::Xor,
                             RevOpKind::AddEq => BinOp::Add,
                             RevOpKind::SubEq => BinOp::Sub,
+                            RevOpKind::MulEq => BinOp::Mul,
                         };
                         Expr::Bin(bop, Box::new(cur), Box::new(r))
                     }
@@ -2410,9 +2776,9 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     let mut all_fns: Vec<FnDef> = prog.fns.clone();
     for f in &prog.fns {
         if f.kind == FnKind::Reversible {
-            validate_reversible_fn(f, &rev_fn_names)
+            validate_reversible_fn(f, &rev_fn_names, &consts, &buf_map, &structs)
                 .map_err(|e| format!("{} (in fn '{}'): {e}", f.span.format_prefix(), f.name))?;
-            all_fns.push(synthesize_inverse_fn(f, &rev_fn_names));
+            all_fns.push(synthesize_inverse_fn(f, &rev_fn_names, &consts, &buf_map, &structs));
         }
     }
 
@@ -2557,7 +2923,81 @@ fn expr_mentions_place(haystack: &Expr, target: &Expr) -> bool {
     }
 }
 
-fn validate_reversible_fn(f: &FnDef, rev_fns: &HashSet<String>) -> Result<(), String> {
+fn infer_rev_place_ty(
+    target: &Expr,
+    f: &FnDef,
+    buffers: &HashMap<String, BufferLayout>,
+    structs: &HashMap<String, StructLayout>,
+) -> Type {
+    match target {
+        Expr::Var(nm) => {
+            for (pn, pt) in &f.params {
+                if pn == nm {
+                    return match pt {
+                        Type::Ref(inner) | Type::RefMut(inner) => (**inner).clone(),
+                        other => other.clone(),
+                    };
+                }
+            }
+            Type::I32
+        }
+        Expr::Field(base, fname) => {
+            let bt = infer_rev_place_ty(base, f, buffers, structs);
+            if let Type::Struct(sn) = bt {
+                if let Some(sl) = structs.get(&sn) {
+                    if let Some((_, ft, _)) = sl.fields.iter().find(|(n, _, _)| n == fname) {
+                        return ft.clone();
+                    }
+                }
+            }
+            Type::I32
+        }
+        Expr::Index(base, _) => {
+            let mut cur = base.as_ref();
+            while let Expr::Index(b, _) = cur {
+                cur = b.as_ref();
+            }
+            if let Expr::Var(nm) = cur {
+                if let Some(bl) = buffers.get(nm) {
+                    return bl.elem_ty.clone();
+                }
+                for (pn, pt) in &f.params {
+                    if pn == nm {
+                        if let Type::Slice(et) | Type::SliceMut(et) = pt {
+                            return (**et).clone();
+                        }
+                    }
+                }
+            }
+            Type::I32
+        }
+        _ => Type::I32,
+    }
+}
+
+/// Detect a bijective self-xorshift `target ^= (target >>> k)` or `target ^= (target << k)`.
+fn match_self_xorshift(
+    target: &Expr,
+    rhs: &Expr,
+    consts: &HashMap<String, (Type, i64)>,
+) -> Option<(BinOp, i64)> {
+    if let Expr::Bin(op @ (BinOp::ShrU | BinOp::Shl), lhs, shift_e) = rhs {
+        if expr_eq_syntactic(lhs, target) {
+            if let Ok(k) = eval_const(shift_e, consts) {
+                return Some((*op, k));
+            }
+        }
+    }
+    None
+}
+
+fn validate_reversible_fn(
+    f: &FnDef,
+    rev_fns: &HashSet<String>,
+    consts: &HashMap<String, (Type, i64)>,
+    buffers: &HashMap<String, BufferLayout>,
+    structs: &HashMap<String, StructLayout>,
+) -> Result<(), String> {
     if f.body.tail.is_some() {
         return Err(format!(
             "REVERSIBILITY VIOLATION in @reversible fn '{}': must be void (no tail return expression)",
@@ -2566,6 +3006,56 @@ fn validate_reversible_fn(f: &FnDef, rev_fns: &HashSet<String>) -> Result<(), St
     }
     for st in &f.body.stmts {
         match st {
+            Stmt::RevOp { op: RevOpKind::MulEq, target, rhs } => {
+                let ty = infer_rev_place_ty(target, f, buffers, structs);
+                if !matches!(ty, Type::I32 | Type::I64 | Type::V128) {
+                    return Err(format!(
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' is only supported on i32, i64, or v128 places (got {:?})",
+                        f.name, ty
+                    ));
+                }
+                let c = eval_const(rhs, consts).map_err(|_| {
+                    format!(
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' requires an odd compile-time constant",
+                        f.name
+                    )
+                })?;
+                if (c & 1) == 0 {
+                    return Err(format!(
+                        "REVERSIBILITY VIOLATION in @reversible fn '{}': '*=' multiplier {c} is even (only odd constants are bijective mod 2^w)",
+                        f.name
+                    ));
+                }
+            }
+            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs } => {
+                if expr_mentions_place(rhs, target) {
+                    if let Some((_, k)) = match_self_xorshift(target, rhs, consts) {
+                        let ty = infer_rev_place_ty(target, f, buffers, structs);
+                        let width = match ty {
+                            Type::I32 => 32,
+                            Type::I64 => 64,
+                            _ => {
+                                return Err(format!(
+                                    "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift requires i32 or i64 target (got {:?})",
+                                    f.name, ty
+                                ));
+                            }
+                        };
+                        if k <= 0 || k >= width {
+                            return Err(format!(
+                                "REVERSIBILITY VIOLATION in @reversible fn '{}': self-xorshift amount {k} must be in 1..{}",
+                                f.name,
+                                width - 1
+                            ));
+                        }
+                    } else {
+                        return Err(format!(
+                            "REVERSIBILITY VIOLATION in @reversible fn '{}': target place appears on RHS of '^=' (only bijective self-xorshift `x ^= x >>> k` or `x ^= x << k` is allowed!)",
+                            f.name
+                        ));
+                    }
+                }
+            }
             Stmt::RevOp { target, rhs, .. } => {
                 if expr_mentions_place(rhs, target) {
                     return Err(format!(
@@ -2578,7 +3068,7 @@ fn validate_reversible_fn(f: &FnDef, rev_fns: &HashSet<String>) -> Result<(), St
             Stmt::ExprStmt(Expr::Call(nm, _)) if rev_fns.contains(nm) => {}
             _ => {
                 return Err(format!(
-                    "REVERSIBILITY VIOLATION in @reversible fn '{}': only `^=`, `+=`, `-=`, `swap(...)`, and `@reversible` calls are allowed!",
+                    "REVERSIBILITY VIOLATION in @reversible fn '{}': only `^=`, `+=`, `-=`, `*=` (odd const), `swap(...)`, and `@reversible` calls are allowed!",
                     f.name
                 ));
             }
@@ -2587,15 +3077,50 @@ fn validate_reversible_fn(f: &FnDef, rev_fns: &HashSet<String>) -> Result<(), St
     Ok(())
 }
 
-fn synthesize_inverse_fn(f: &FnDef, rev_fns: &HashSet<String>) -> FnDef {
+fn synthesize_inverse_fn(
+    f: &FnDef,
+    rev_fns: &HashSet<String>,
+    consts: &HashMap<String, (Type, i64)>,
+    buffers: &HashMap<String, BufferLayout>,
+    structs: &HashMap<String, StructLayout>,
+) -> FnDef {
     let mut rev_stmts = Vec::with_capacity(f.body.stmts.len());
     for st in f.body.stmts.iter().rev() {
         match st {
+            Stmt::RevOp { op: RevOpKind::MulEq, target, rhs } => {
+                let c = eval_const(rhs, consts).expect("validated odd const");
+                let ty = infer_rev_place_ty(target, f, buffers, structs);
+                let inv_val: i64 = match ty {
+                    Type::I64 => mod_inv_u64(c as u64) as i64,
+                    _ => mod_inv_u32(c as u32) as i32 as i64,
+                };
+                rev_stmts.push(Stmt::RevOp {
+                    op: RevOpKind::MulEq,
+                    target: target.clone(),
+                    rhs: Expr::Int(inv_val),
+                });
+            }
+            Stmt::RevOp { op: RevOpKind::XorEq, target, rhs } if expr_mentions_place(rhs, target) => {
+                // Invert `x ^= x >>> k` or `x ^= x << k` via doubling chain: k, 2k, 4k, ... < width
+                let (shift_op, k) = match_self_xorshift(target, rhs, consts).expect("validated xorshift");
+                let ty = infer_rev_place_ty(target, f, buffers, structs);
+                let width = if ty == Type::I64 { 64 } else { 32 };
+                let mut step = k;
+                while step < width {
+                    rev_stmts.push(Stmt::RevOp {
+                        op: RevOpKind::XorEq,
+                        target: target.clone(),
+                        rhs: Expr::Bin(shift_op, Box::new(target.clone()), Box::new(Expr::Int(step))),
+                    });
+                    step *= 2;
+                }
+            }
             Stmt::RevOp { op, target, rhs } => {
                 let inv_op = match op {
                     RevOpKind::XorEq => RevOpKind::XorEq,
                     RevOpKind::AddEq => RevOpKind::SubEq,
                     RevOpKind::SubEq => RevOpKind::AddEq,
+                    RevOpKind::MulEq => unreachable!(),
                 };
                 rev_stmts.push(Stmt::RevOp {
                     op: inv_op,

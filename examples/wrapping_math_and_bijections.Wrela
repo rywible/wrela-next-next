@@ -1,0 +1,99 @@
+// examples/wrapping_math_and_bijections.Wrela —
+//   1. Zero-DIV constant division, modulo, exact division, and divisibility via
+//      Granlund–Montgomery / Warren magic wrapping multiplies & 2-adic inverses.
+//   2. Bijective odd-constant `*=` and self-xorshift (`^= x >>> k`, `^= x << k`)
+//      inside `@reversible` functions — auto-inverting Murmur3 fmix32 & SplitMix64!
+
+@align(64)
+buffer mix32_buf[4]: i32;
+
+@align(64)
+buffer mix64_buf[2]: i64;
+
+// --- Zero-DIV constant division & modulo exports (0 i32.div/rem opcodes!) ---
+
+export fn sdiv_3(x: i32) -> i32 { div_const(x, 3) }
+export fn smod_3(x: i32) -> i32 { mod_const(x, 3) }
+
+export fn sdiv_7(x: i32) -> i32 { div_const(x, 7) }
+export fn smod_7(x: i32) -> i32 { mod_const(x, 7) }
+
+export fn sdiv_neg7(x: i32) -> i32 { div_const(x, -7) }
+export fn smod_neg7(x: i32) -> i32 { mod_const(x, -7) }
+
+export fn sdiv_10(x: i32) -> i32 { div_const(x, 10) }
+export fn smod_10(x: i32) -> i32 { mod_const(x, 10) }
+
+export fn sdiv_4(x: i32) -> i32 { div_const(x, 4) }
+export fn smod_4(x: i32) -> i32 { mod_const(x, 4) }
+
+export fn udiv_3(x: i32) -> i32 { div_u_const(x, 3) }
+export fn umod_3(x: i32) -> i32 { mod_u_const(x, 3) }
+
+export fn udiv_7(x: i32) -> i32 { div_u_const(x, 7) }
+export fn umod_7(x: i32) -> i32 { mod_u_const(x, 7) }
+
+export fn udiv_10(x: i32) -> i32 { div_u_const(x, 10) }
+export fn umod_10(x: i32) -> i32 { mod_u_const(x, 10) }
+
+export fn exact_div_12(x: i32) -> i32 { div_exact_const(x, 12) }
+export fn is_div_6(x: i32) -> i32 { is_div_const(x, 6) }
+export fn is_div_7(x: i32) -> i32 { is_div_const(x, 7) }
+
+// --- Reversible Murmur3 fmix32 (exact auto-synthesized `inv_fmix32`) ---
+
+@reversible
+fn fmix32(s: &mut [i32], i: i32) {
+    s[i] ^= s[i] >>> 16;
+    s[i] *= 0x85ebca6b;
+    s[i] ^= s[i] >>> 13;
+    s[i] *= 0xc2b2ae35;
+    s[i] ^= s[i] >>> 16;
+}
+
+// --- Reversible left-xorshift + odd multiply (`k = 7` needs 3 doubling steps to invert) ---
+
+@reversible
+fn left_mix32(s: &mut [i32], i: i32) {
+    s[i] ^= s[i] << 7;
+    s[i] *= 0x27d4eb2d;
+    s[i] ^= s[i] >>> 5;
+}
+
+// --- Reversible 64-bit SplitMix64 mixer (`inv_splitmix64` synthesized over Z / 2^64 Z) ---
+
+@reversible
+fn splitmix64(s: &mut [i64], i: i32) {
+    s[i] ^= s[i] >>> 30;
+    s[i] *= 0xbf58476d1ce4e5b9;
+    s[i] ^= s[i] >>> 27;
+    s[i] *= 0x94d049bb133111eb;
+    s[i] ^= s[i] >>> 31;
+}
+
+export fn fmix32_fwd(x: i32) -> i32 {
+    mix32_buf[0] = x;
+    fmix32(&mut mix32_buf, 0);
+    mix32_buf[0]
+}
+
+export fn fmix32_roundtrip(x: i32) -> i32 {
+    mix32_buf[0] = x;
+    fmix32(&mut mix32_buf, 0);
+    inv_fmix32(&mut mix32_buf, 0);
+    mix32_buf[0] ^ x
+}
+
+export fn left_mix32_roundtrip(x: i32) -> i32 {
+    mix32_buf[1] = x;
+    left_mix32(&mut mix32_buf, 1);
+    inv_left_mix32(&mut mix32_buf, 1);
+    mix32_buf[1] ^ x
+}
+
+export fn splitmix64_roundtrip(x: i64) -> i64 {
+    mix64_buf[0] = x;
+    splitmix64(&mut mix64_buf, 0);
+    inv_splitmix64(&mut mix64_buf, 0);
+    mix64_buf[0] ^ x
+}

@@ -48,6 +48,7 @@ enum Tok {
     PlusEq,
     MinusEq,
     CaretEq,
+    StarEq,
     EqEq,
     BangEq,
     Lt,
@@ -225,6 +226,7 @@ fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
             ':' => (Tok::Colon, 1),
             ';' => (Tok::Semi, 1),
             '.' => (Tok::Dot, 1),
+            '*' if next == '=' => (Tok::StarEq, 2),
             '*' => (Tok::Star, 1),
             '^' if next == '=' => (Tok::CaretEq, 2),
             '^' => (Tok::Caret, 1),
@@ -725,7 +727,7 @@ impl Parser {
                     let lhs = self.parse_expr()?;
                     if matches!(
                         self.peek(),
-                        Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::CaretEq
+                        Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::CaretEq | Tok::StarEq
                     ) {
                         let op = self.bump();
                         let rhs = self.parse_expr()?;
@@ -753,6 +755,11 @@ impl Parser {
                             }),
                             Tok::CaretEq => stmts.push(Stmt::RevOp {
                                 op: RevOpKind::XorEq,
+                                target: lhs,
+                                rhs,
+                            }),
+                            Tok::StarEq => stmts.push(Stmt::RevOp {
+                                op: RevOpKind::MulEq,
                                 target: lhs,
                                 rhs,
                             }),

@@ -54,6 +54,7 @@ pub enum RevOpKind {
     XorEq,
     AddEq,
     SubEq,
+    MulEq,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

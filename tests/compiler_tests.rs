@@ -5,6 +5,7 @@ use wasm_encoder::{
     Module, TypeSection, ValType,
 };
 use wrelac::audit::audit_wasm;
+use wrelac::desugar::{magic_signed_i32, magic_unsigned_u32, mod_inv_u32, mod_inv_u64};
 use wrelac::egraph::Profile;
 use wrelac::{compile_file, compile_source, CompileOptions};
 
@@ -60,6 +61,7 @@ fn compiles_and_audits_all_example_programs() {
         "examples/lifting53_demo.Wrela",
         "examples/spectral8_demo.Wrela",
         "examples/slices_and_simd_opt.Wrela",
+        "examples/wrapping_math_and_bijections.Wrela",
     ];
     for ex in examples {
         for profile in [Profile::Cpu, Profile::NoMul, Profile::Tiny] {
@@ -444,4 +446,167 @@ fn broadened_egraph_optimizes_imperative_i32_and_v128_simd() {
     );
     assert!(out.egraph_hits >= 3, "expected >= 3 e-graph hits, got {}", out.egraph_hits);
     assert!(out.egraph_muls_saved >= 2, "expected >= 2 muls saved (i32 + v128), got {}", out.egraph_muls_saved);
+}
+
+#[test]
+fn verifies_magic_multipliers_and_2adic_inverses_exhaustively() {
+    // 2-adic modular inverses: c * inv(c) == 1 (mod 2^32 and mod 2^64)
+    for &c in &[1u32, 3, 5, 7, 11, 255, 0x85eb_ca6b, 0xc2b2_ae35, 0xFFFF_FFFF] {
+        assert_eq!(c.wrapping_mul(mod_inv_u32(c)), 1, "bad mod_inv_u32 for {c:#x}");
+    }
+    for &c in &[
+        1u64,
+        3,
+        7,
+        0xbf58_476d_1ce4_e5b9,
+        0x94d0_49bb_1331_11eb,
+        u64::MAX,
+    ] {
+        assert_eq!(c.wrapping_mul(mod_inv_u64(c)), 1, "bad mod_inv_u64 for {c:#x}");
+    }
+
+    let test_xs: Vec<i32> = {
+        let mut v = vec![
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MIN + 7,
+            -1_000_000,
+            -1000,
+            -100,
+            -15,
+            -14,
+            -8,
+            -7,
+            -6,
+            -4,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            6,
+            7,
+            8,
+            14,
+            15,
+            100,
+            1000,
+            1_000_000,
+            i32::MAX - 7,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        let mut s = 0x1234_5678u32;
+        for _ in 0..512 {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            v.push(s as i32);
+        }
+        v
+    };
+
+    // Signed magic multipliers across tricky positive & negative divisors
+    for &d in &[
+        -2_147_483_647i32,
+        -1_000_000,
+        -255,
+        -100,
+        -10,
+        -7,
+        -5,
+        -3,
+        3,
+        5,
+        6,
+        7,
+        9,
+        10,
+        11,
+        12,
+        100,
+        255,
+        65535,
+        1_000_000,
+        i32::MAX,
+    ] {
+        let (m, s) = magic_signed_i32(d);
+        for &x in &test_xs {
+            let mut q = (((x as i64) * (m as i64)) >> 32) as i32;
+            if d > 0 && m < 0 {
+                q = q.wrapping_add(x);
+            } else if d < 0 && m > 0 {
+                q = q.wrapping_sub(x);
+            }
+            if s > 0 {
+                q >>= s;
+            }
+            q = q.wrapping_add(((q as u32) >> 31) as i32);
+            assert_eq!(q, x / d, "signed magic mismatch for {x} / {d}");
+        }
+    }
+
+    // Unsigned magic multipliers across tricky divisors (including add_indicator=true like d=7)
+    for &d in &[3u32, 5, 6, 7, 9, 10, 11, 13, 100, 255, 65535, 1_000_000, 0x8000_0001, u32::MAX] {
+        let (m, add_ind, s) = magic_unsigned_u32(d);
+        for &xi in &test_xs {
+            let x = xi as u32;
+            let q = if !add_ind {
+                (((x as u64) * (m as u64)) >> (32 + s)) as u32
+            } else {
+                let q0 = (((x as u64) * (m as u64)) >> 32) as u32;
+                let t = ((x - q0) >> 1) + q0;
+                if s > 1 { t >> (s - 1) } else { t }
+            };
+            assert_eq!(q, x / d, "unsigned magic mismatch for {x} / {d}");
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_const_div_and_non_bijective_reversible_ops() {
+    let opts = CompileOptions::default();
+
+    // div_const by 0 must fail
+    let err0 = compile_source("export fn f(x: i32) -> i32 { div_const(x, 0) }", "d0.Wrela", &opts)
+        .expect_err("div_const by 0 must fail");
+    assert!(err0.contains("division by zero"), "got: {err0}");
+
+    // div_const with non-constant divisor must fail
+    let err_nc = compile_source("export fn f(x: i32, y: i32) -> i32 { div_const(x, y) }", "dnc.Wrela", &opts)
+        .expect_err("non-constant div_const must fail");
+    assert!(err_nc.contains("compile-time constant"), "got: {err_nc}");
+
+    // Even multiplier in `@reversible` `*=` must fail (not bijective mod 2^32)
+    let err_even = "
+        buffer s[2]: i32;
+        @reversible
+        fn bad() { s[0] *= 2; }
+    ";
+    let e1 = compile_source(err_even, "rev_even.Wrela", &opts)
+        .expect_err("even *= in @reversible must fail");
+    assert!(e1.contains("even"), "got: {e1}");
+
+    // Arithmetic right shift `>>` in self-xorshift is NOT bijective and must fail
+    let err_ashr = "
+        buffer s[2]: i32;
+        @reversible
+        fn bad() { s[0] ^= s[0] >> 13; }
+    ";
+    let e2 = compile_source(err_ashr, "rev_ashr.Wrela", &opts)
+        .expect_err("arithmetic self-xorshift in @reversible must fail");
+    assert!(e2.contains("REVERSIBILITY VIOLATION"), "got: {e2}");
+
+    // Out-of-range self-xorshift shift amount must fail
+    let err_rng = "
+        buffer s[2]: i32;
+        @reversible
+        fn bad() { s[0] ^= s[0] >>> 32; }
+    ";
+    let e3 = compile_source(err_rng, "rev_rng.Wrela", &opts)
+        .expect_err("out-of-range self-xorshift in @reversible must fail");
+    assert!(e3.contains("REVERSIBILITY VIOLATION"), "got: {e3}");
 }

@@ -28,8 +28,14 @@ reproducible numeric kernels.
   overhead, compile-time read-only enforcement, and non-aliasing checks.
 - **Linear & affine ownership checking** (`linear struct`, `affine struct`, `@consume`,
   shared `&T` and exclusive `&mut T` borrows with compile-time non-aliasing checks).
-- **Janus-style `@reversible` functions** (`^=`, `+=`, `-=`, `swap`), checked for
-  syntactic bijectivity with automatic `inv_<name>` inverse synthesis.
+- **Janus-style `@reversible` functions** (`^=`, `+=`, `-=`, odd-constant `*=`,
+  bijective self-xorshifts `x ^= x >>> k` / `x ^= x << k`, and `swap`), checked for
+  syntactic bijectivity with automatic `inv_<name>` synthesis (including 2-adic modular
+  inverses and xorshift doubling chains — enough to auto-invert Murmur3 `fmix32` and `SplitMix64`).
+- **Zero-DIV constant division & modulo intrinsics** (`div_const`, `mod_const`,
+  `div_u_const`, `mod_u_const`, `div_exact_const`, `is_div_const`) lowered at compile
+  time via Granlund–Montgomery / Warren magic wrapping multiplies and 2-adic inverses
+  while keeping `0 DIV/REM` in the audited WASM binary.
 - **Fixed-point, shift-width safety & `file:line:col` diagnostics** (`fix16` auto-widening
   Q16 multiply; compile-time range checks on `<<`, `>>`, `>>>`; span-annotated errors).
 - **Core IR optimizer (`src/opt.rs`)**: inlining, constant folding, algebraic/SIMD
@@ -73,4 +79,6 @@ cargo test
 - Equality saturation: Willsey et al. (`egg`, POPL 2021).
 - Integer 5/3 lifting wavelet (`std/lifting53.Wrela`): Le Gall & Tabatabai (1988);
   Sweldens (1996).
+- Constant integer division & 2-adic divisibility (`div_const`, `is_div_const`): Granlund
+  & Montgomery (PLDI 1994); Warren (*Hacker's Delight*, Ch. 10).
 - Multi-band spectral rendering (`std/spectral8.Wrela`): Wilkie et al. (EGSR 2014).
