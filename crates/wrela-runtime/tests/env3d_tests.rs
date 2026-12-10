@@ -85,6 +85,7 @@ fn outer_world3d_renders_rays_physics_and_nested_inner_sim_matches_outer_room() 
         barrier_z0: ep.barrier_z0,
         motor_yaw_bias_bam: 0,
         motor_speed_scale_q16: 65536,
+        ..InnerSimParams::default()
     };
     let mut inner = InnerWrelaComputer::from_params(&engine, inner_params, 5_000_000)
         .expect("in-process inner .Wrela compile");

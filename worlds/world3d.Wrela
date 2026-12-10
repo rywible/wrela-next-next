@@ -25,7 +25,8 @@ const AGENT_Z: i32 = 39322;      // 0.60 m from front wall
 // [16..20] physics: gravity_y, wind_x, restitution_q16, drag_q16
 // [20..24] agent_yaw, launched, tick, ball_bounces
 // [24..28] last_cmd_yaw, last_cmd_pitch, last_cmd_speed, effective_aim_yaw
-state buffer world_state[28]: i32;
+// [28..32] law_id (0=LinearDrag, 1=QuadraticDrag, 2=CentralAttractor, 3=WindShearWall), law_p0, law_p1, reserved
+state buffer world_state[32]: i32;
 
 // Host-written inputs (compile-time read-only inside .Wrela)
 // reset_cfg[0..16]:
@@ -46,6 +47,11 @@ input buffer perturb_cfg[4]: i32;
 
 // noise_cfg[0..4]: 0: ep_seed, 1: sensor_noise_q (Q12 depth & shade jitter), 2: wind_gust_q (Q16 m/s^2), 3: cam_jitter_bam
 input buffer noise_cfg[4]: i32;
+
+// law_cfg[0..4]: 0: law_id (0=LinearDrag, 1=QuadraticDrag, 2=CentralAttractor, 3=WindShearWall),
+//                1: law_param0 (Q16: k_quad / k_attr / shear_wind_x),
+//                2: law_param1 (Q16: attractor_x), 3: unused
+input buffer law_cfg[4]: i32;
 
 // First-person eye outputs (16 x 12 = 192 rays)
 output buffer eye_depth[192]: i32;
@@ -129,6 +135,10 @@ export fn reset_world() {
     world_state[25] = 0;
     world_state[26] = 0;
     world_state[27] = perturb_cfg[0];
+    world_state[28] = law_cfg[0];
+    world_state[29] = law_cfg[1];
+    world_state[30] = law_cfg[2];
+    world_state[31] = 0;
     update_eval_metrics();
 }
 
@@ -197,12 +207,41 @@ export fn step_physics() -> i32 {
     let wind_x: i32 = world_state[17] + gust_x;
     let rest: i32 = world_state[18];
     let drag: i32 = world_state[19];
+    let law_id: i32 = world_state[28];
+    let law_p0: i32 = world_state[29];
+    let law_p1: i32 = world_state[30];
     let mut bounces: i32 = world_state[23];
 
-    // Semi-implicit Euler integration with dt = 1/32 s (>> 5)
-    vx = q16_mul(vx + (wind_x >> 5), drag);
-    vy = q16_mul(vy + (grav_y >> 5), drag);
-    vz = q16_mul(vz, drag);
+    // Semi-implicit Euler integration with dt = 1/32 s (>> 5) under active structural physics law
+    if law_id == 1 {
+        // Quadratic aerodynamic drag: a_drag = -k_quad * v * |v|
+        let spd: i32 = vec3_norm_q16(vx, vy, vz);
+        let qd: i32 = q16_mul(law_p0, spd) >> 5;
+        let qf: i32 = max(32768, ONE - qd);
+        vx = q16_mul(vx + (wind_x >> 5), qf);
+        vy = q16_mul(vy + (grav_y >> 5), qf);
+        vz = q16_mul(vz, qf);
+    } else if law_id == 2 {
+        // Hidden central magnetic/spring attractor at (law_p1, 3.5m) with strength law_p0
+        let dx_a: i32 = max(-196608, min(196608, law_p1 - x));
+        let dz_a: i32 = max(-196608, min(196608, 229376 - z));
+        let ax_f: i32 = q16_mul(law_p0, dx_a);
+        let az_f: i32 = q16_mul(law_p0, dz_a);
+        vx = q16_mul(vx + ((wind_x + ax_f) >> 5), drag);
+        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vz = q16_mul(vz + (az_f >> 5), drag);
+    } else if law_id == 3 {
+        // Spatial lateral wind-shear zone: +law_p0 for z < 2.6m, -law_p0 for z >= 2.6m
+        let shear_wx: i32 = select(z < 170394, law_p0, 0 - law_p0);
+        vx = q16_mul(vx + ((wind_x + shear_wx) >> 5), drag);
+        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vz = q16_mul(vz, drag);
+    } else {
+        // Law 0: standard linear drag + uniform wind/gravity
+        vx = q16_mul(vx + (wind_x >> 5), drag);
+        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vz = q16_mul(vz, drag);
+    }
 
     x = x + (vx >> 5);
     y = y + (vy >> 5);

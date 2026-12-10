@@ -3,7 +3,10 @@ use std::time::Instant;
 
 use wrela_runtime::WrelaEngine;
 use wrela_train::benchmarks::run_full_suite;
+use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
+use wrela_train::scaling_bench::run_width_scaling_benchmark;
+use wrela_train::structural_bench::run_structural_equation_benchmark;
 
 fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
     println!("\n--- Asymmetric Risk-Averse Decision / Abstention Benchmark (+1 Hit / -2 Miss / -0.05 Sim / 0 Abstain, Continuous Sweep) ---");
@@ -30,9 +33,106 @@ fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
     }
 }
 
+fn print_structural_report(rep: &wrela_train::structural_bench::StructuralBenchReport) {
+    println!("\n--- Run 66 Item 1: Structural Inner-Sim Editing (Equation Discovery, Zero Oracle) ---");
+    println!(
+        "{:<54} | {:>7} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>8}",
+        "Regime", "LawAcc%", "Hit %", "Err m", "Lin%", "Quad%", "Attr%", "Shr%", "Comp ms"
+    );
+    println!("{}", "-".repeat(134));
+    for r in &rep.rows {
+        println!(
+            "{:<54} | {:>6.1}% | {:>5.1}% | {:>6.3} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>8.2}",
+            r.regime,
+            r.law_acc_pct,
+            r.overall_hit_pct,
+            r.mean_err_m,
+            r.per_law_hit_pct[0],
+            r.per_law_hit_pct[1],
+            r.per_law_hit_pct[2],
+            r.per_law_hit_pct[3],
+            r.avg_compile_ms
+        );
+    }
+}
+
+fn print_scaling_report(rep: &wrela_train::scaling_bench::ScalingBenchReport) {
+    println!("\n--- Run 66 Item 2: Hidden-Width Scaling Curve (H = 32 -> 64 -> 128 -> 256, rayon) ---");
+    println!(
+        "{:>4} | {:<30} | {:>7} | {:>8} | {:>9} | {:>9} | {:>7} | {:>7} | {:>8}",
+        "H", "Model", "Bits/El", "Params", "Wt Bytes", "PhysRMSE", "Hit %", "Err m", "Train ms"
+    );
+    println!("{}", "-".repeat(112));
+    for r in &rep.scaling_rows {
+        println!(
+            "{:>4} | {:<30} | {:>7.4} | {:>8} | {:>9} | {:>9.4} | {:>6.1}% | {:>7.3} | {:>8.1}",
+            r.hidden_dim,
+            r.model_name,
+            r.bits_per_elem,
+            r.params,
+            r.compressed_weight_bytes,
+            r.test_phys_rmse,
+            r.goal_hit_rate_pct,
+            r.mean_err_m,
+            r.train_ms
+        );
+    }
+    println!("\n--- Table-Driven WASM SIMD128 Frozen `.Wrela` Policy Export (0-Mul Bit-Packed) ---");
+    println!(
+        "{:>4} | {:<20} | {:>9} | {:>7} | {:>9} | {:>8} | {:>5} | {:>6} | {:>7}",
+        "H", "Quant Mode", "Code B", "Insns", "Table B", "Comp ms", "Audit", "MaxLSB", "Ticks"
+    );
+    println!("{}", "-".repeat(96));
+    for e in &rep.simd_exports {
+        println!(
+            "{:>4} | {:<20} | {:>9} | {:>7} | {:>9} | {:>8.2} | {:>5} | {:>6} | {:>3}/{:<3}",
+            e.hidden_dim,
+            e.quant_mode,
+            e.wasm_code_bytes,
+            e.wasm_insns,
+            e.table_bytes,
+            e.compile_ms,
+            e.audit_ok,
+            e.max_abs_lsb_diff,
+            e.tick_matches,
+            e.samples_checked
+        );
+    }
+}
+
+fn print_llvm_report(rep: &wrela_train::llvm_bench::LlvmBenchReport) {
+    println!(
+        "\n--- Run 66 Item 3: Head-to-Head `wrelac -O2` vs. `{}` (`-C opt-level=3 +simd128`) ---",
+        rep.rustc_version
+    );
+    println!(
+        "{:<44} | {:>5} | {:>9} | {:>9} | {:>8} | {:>8} | {:>10} | {:>10} | {:>7}",
+        "Workload", "Exact", "Wrela ms", "LLVM ms", "Wrela B", "LLVM B", "Wrela us", "LLVM us", "W/LLVM"
+    );
+    println!("{}", "-".repeat(134));
+    for r in &rep.rows {
+        println!(
+            "{:<44} | {:>5} | {:>9.2} | {:>9.2} | {:>8} | {:>8} | {:>10.2} | {:>10.2} | {:>6.2}x",
+            r.workload,
+            r.bit_exact,
+            r.wrelac_compile_ms,
+            r.llvm_compile_ms,
+            r.wrelac_bytes,
+            r.llvm_bytes,
+            r.wrelac_us_per_call,
+            r.llvm_us_per_call,
+            r.wrelac_over_llvm_ratio
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
+    let structural_only = args.iter().any(|a| a == "--structural");
+    let scaling_only = args.iter().any(|a| a == "--scaling");
+    let llvm_only = args.iter().any(|a| a == "--llvm");
+    let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
         .iter()
         .skip(1)
@@ -41,17 +141,40 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only {
+    if risk_only || structural_only || scaling_only || llvm_only || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
         });
-        let rrep = run_asymmetric_risk_benchmark(&engine, &seeds).unwrap_or_else(|e| {
-            eprintln!("[wrela-bench ERROR] {e}");
-            process::exit(1);
-        });
-        print_risk_report(&rrep);
-        println!("\nRisk benchmark wall time: {:.2} s", t0.elapsed().as_secs_f64());
+        if risk_only {
+            let rrep = run_asymmetric_risk_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_risk_report(&rrep);
+        }
+        if structural_only || run66_all {
+            let srep = run_structural_equation_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_structural_report(&srep);
+        }
+        if scaling_only || run66_all {
+            let wrep = run_width_scaling_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_scaling_report(&wrep);
+        }
+        if llvm_only || run66_all {
+            let lrep = run_llvm_head_to_head().unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_llvm_report(&lrep);
+        }
+        println!("\nSelected suite wall time: {:.2} s", t0.elapsed().as_secs_f64());
         return;
     }
     let rep = run_full_suite(&seeds).unwrap_or_else(|e| {

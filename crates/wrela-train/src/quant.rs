@@ -10,6 +10,7 @@
 
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,55 +183,66 @@ pub fn quantize_matrix(
         QuantMode::WF4 => {
             let cb = wf4_codebook();
             let blocks_per_row = (cols + 15) / 16;
-            wf4_indices.reserve(rows * blocks_per_row);
-            for r in 0..rows {
-                let row = &w[r * cols..(r + 1) * cols];
-                // Compute 11-bit W(F4) codes per 16-weight block, then fit one optimal per-row scale
-                // so exported integer dot-products need only ONE scale multiply per output neuron!
-                let mut dot_wq = 0.0f32;
-                let mut dot_qq = 0.0f32;
-                for b in 0..blocks_per_row {
-                    let c0 = b * 16;
-                    let len = (cols - c0).min(16);
-                    let mut best_k = 0usize;
-                    let mut best_score = -1.0f32;
-                    let mut best_sign = 1i8;
-                    for k in 0..cb.atoms.len() {
-                        let atom = &cb.atoms[k];
-                        let mut dot = 0.0f32;
-                        for j in 0..len {
-                            let a = atom[j];
-                            if a == 1 {
-                                dot += row[c0 + j];
-                            } else if a == -1 {
-                                dot -= row[c0 + j];
+            // Parallelize across rows deterministically using rayon (identical output to serial).
+            let row_results: Vec<(Vec<i8>, f32, Vec<u16>)> = (0..rows)
+                .into_par_iter()
+                .map(|r| {
+                    let row = &w[r * cols..(r + 1) * cols];
+                    let mut r_codes = vec![0i8; cols];
+                    let mut r_indices = Vec::with_capacity(blocks_per_row);
+                    let mut dot_wq = 0.0f32;
+                    let mut dot_qq = 0.0f32;
+                    for b in 0..blocks_per_row {
+                        let c0 = b * 16;
+                        let len = (cols - c0).min(16);
+                        let mut best_k = 0usize;
+                        let mut best_score = -1.0f32;
+                        let mut best_sign = 1i8;
+                        for k in 0..cb.atoms.len() {
+                            let atom = &cb.atoms[k];
+                            let mut dot = 0.0f32;
+                            for j in 0..len {
+                                let a = atom[j];
+                                if a == 1 {
+                                    dot += row[c0 + j];
+                                } else if a == -1 {
+                                    dot -= row[c0 + j];
+                                }
+                            }
+                            let score = (dot * dot) * cb.inv_norm2[k];
+                            if score > best_score {
+                                best_score = score;
+                                best_k = k;
+                                best_sign = if dot >= 0.0 { 1 } else { -1 };
                             }
                         }
-                        let score = (dot * dot) * cb.inv_norm2[k];
-                        if score > best_score {
-                            best_score = score;
-                            best_k = k;
-                            best_sign = if dot >= 0.0 { 1 } else { -1 };
+                        let packed_idx = (best_k as u16) | if best_sign < 0 { 1024 } else { 0 };
+                        r_indices.push(packed_idx);
+                        let atom = &cb.atoms[best_k];
+                        for j in 0..len {
+                            let q = atom[j] * best_sign;
+                            r_codes[c0 + j] = q;
+                            dot_wq += row[c0 + j] * (q as f32);
+                            dot_qq += (q as f32) * (q as f32);
                         }
                     }
-                    let packed_idx = (best_k as u16) | if best_sign < 0 { 1024 } else { 0 };
-                    wf4_indices.push(packed_idx);
-                    let atom = &cb.atoms[best_k];
-                    for j in 0..len {
-                        let q = atom[j] * best_sign;
-                        codes[r * cols + c0 + j] = q;
-                        dot_wq += row[c0 + j] * (q as f32);
-                        dot_qq += (q as f32) * (q as f32);
-                    }
-                }
-                let scale = if dot_qq > 0.0 {
-                    (dot_wq / dot_qq).max(1e-5)
-                } else {
-                    1e-5
-                };
+                    let scale = if dot_qq > 0.0 {
+                        (dot_wq / dot_qq).max(1e-5)
+                    } else {
+                        1e-5
+                    };
+                    (r_codes, scale, r_indices)
+                })
+                .collect();
+
+            wf4_indices.reserve(rows * blocks_per_row);
+            for (r, (r_codes, scale, r_indices)) in row_results.into_iter().enumerate() {
                 row_scales[r] = scale;
+                wf4_indices.extend_from_slice(&r_indices);
                 for c in 0..cols {
-                    dequant[r * cols + c] = (codes[r * cols + c] as f32) * scale;
+                    let q = r_codes[c];
+                    codes[r * cols + c] = q;
+                    dequant[r * cols + c] = (q as f32) * scale;
                 }
             }
         }

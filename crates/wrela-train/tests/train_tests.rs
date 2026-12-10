@@ -136,3 +136,128 @@ fn ray_jitter_features_separate_clean_vs_high_aleatoric_without_oracle() {
         "expected ray jitter features to separate noisy ({noisy_jit}) from clean ({clean_jit})"
     );
 }
+
+#[test]
+fn all_four_structural_physics_laws_match_bit_exact_between_outer_and_inner_wrela_sim() {
+    use wrela_runtime::env3d::{
+        AgentAction, CurtainMode, EpisodeConfig, InnerSimParams, InnerWrelaComputer,
+        PerturbationConfig, PhysicsLaw, World3DHost,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    let cases = [
+        (PhysicsLaw::LinearDrag, 0, 0),
+        (PhysicsLaw::QuadraticDrag, (0.30 * 65536.0) as i32, 0),
+        (PhysicsLaw::CentralAttractor, (6.5 * 65536.0) as i32, (0.75 * 65536.0) as i32),
+        (PhysicsLaw::WindShearWall, (6.0 * 65536.0) as i32, 0),
+    ];
+
+    for (law, p0, p1) in cases {
+        let ep = EpisodeConfig {
+            barrier_x0: 0,
+            barrier_x1: 0,
+            barrier_y1: 0,
+            barrier_z0: 0,
+            ramp_x0: 0,
+            ramp_x1: 0,
+            ramp_slope_q16: 0,
+            law,
+            law_param0: p0,
+            law_param1: p1,
+            ..EpisodeConfig::default()
+        };
+        let sp = InnerSimParams {
+            gravity_y: ep.gravity_y,
+            wind_x: ep.wind_x,
+            restitution_q16: ep.restitution_q16,
+            drag_q16: ep.drag_q16,
+            goal_x: ep.goal_x,
+            goal_z: ep.goal_z,
+            goal_radius: ep.goal_radius,
+            law,
+            law_param0: p0,
+            law_param1: p1,
+            ..InnerSimParams::default()
+        };
+
+        let mut inner = InnerWrelaComputer::from_params(&engine, sp, 5_000_000)
+            .unwrap_or_else(|e| panic!("failed to compile inner sim for {law:?}: {e}"));
+        let ir = inner.simulate_shot(1400, 3800, 393216, 40).unwrap();
+
+        host.reset(ep, PerturbationConfig::default()).unwrap();
+        host.step(AgentAction {
+            launch: true,
+            yaw_bam: 1400,
+            pitch_bam: 3800,
+            speed_q16: 393216,
+        })
+        .unwrap();
+        for _ in 1..40 {
+            host.step(AgentAction::default()).unwrap();
+        }
+        let em = host.host_eval_metrics().unwrap();
+        assert_eq!(em.ball_x, ir.end_x, "x mismatch on {law:?}");
+        assert_eq!(em.ball_y, ir.end_y, "y mismatch on {law:?}");
+        assert_eq!(em.ball_z, ir.end_z, "z mismatch on {law:?}");
+    }
+}
+
+#[test]
+fn simd128_frozen_wf4_policy_h128_matches_rust_q16_reference_bit_for_bit() {
+    use wrela_train::export_wrela::export_frozen_policy_simd128_wrela;
+
+    let cfg = ModelConfig {
+        in_dim: 32,
+        hidden_dim: 128,
+        out_dim: 5,
+        max_ticks: 6,
+        min_ticks: 2,
+        quant_mode: QuantMode::WF4,
+        use_vecsd: true,
+        adaptive_ticks: true,
+        stop_delta_thresh: 0.04,
+    };
+    let model = RecurrentModel::new(cfg, 777);
+    let frozen = model.freeze_quantized();
+    let (src, tables) = export_frozen_policy_simd128_wrela(&frozen).expect("export simd128");
+    let opts = CompileOptions {
+        opt_level: OptLevel::O2,
+        bounds_checked: false,
+        run_audit: true,
+        ..CompileOptions::default()
+    };
+    let compiled = compile_in_memory("frozen_simd_h128.Wrela", &src, &HashMap::new(), &opts)
+        .expect("compile simd128 policy");
+    let rep = compiled.audit.as_ref().expect("audit missing");
+    assert!(rep.is_compliant(), "SIMD128 policy failed 0-FP/0-DIV/0-import audit");
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut cart = engine.load_compiled(&compiled, 50_000_000).unwrap();
+    tables.load_into_cartridge(&mut cart).unwrap();
+
+    let mut rng = Rng::new(2026);
+    for i in 0..16 {
+        let obs_q16: Vec<i32> = (0..32).map(|_| f32_to_q16(rng.uniform(-1.0, 1.0))).collect();
+        let budget = 2 + (i % 5);
+        let (ref_out, ref_ticks) = eval_frozen_q16_reference(&frozen, &obs_q16, Some(budget));
+        cart.set_fuel(50_000_000).unwrap();
+        cart.write_i32_buffer("obs_in", &obs_q16).unwrap();
+        let wasm_ticks = cart.call_i32("infer_policy", &[budget as i32]).unwrap() as usize;
+        let wasm_out = cart.read_i32_buffer("act_out").unwrap();
+        assert_eq!(wasm_ticks, ref_ticks, "SIMD128 tick mismatch on sample {i}");
+        assert_eq!(wasm_out, ref_out, "SIMD128 bit-exact Q16 mismatch on sample {i}");
+    }
+}
+
+#[test]
+fn brier_and_ece_calibration_metrics_are_exact() {
+    use wrela_train::risk_bench::compute_brier_and_ece;
+    let perfect = vec![(1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 0.0)];
+    let (b, e) = compute_brier_and_ece(&perfect);
+    assert!(b.abs() < 1e-6 && e.abs() < 1e-6);
+    let constant_half = vec![(0.5, 1.0), (0.5, 0.0)];
+    let (b2, e2) = compute_brier_and_ece(&constant_half);
+    assert!((b2 - 0.25).abs() < 1e-6 && e2.abs() < 1e-6);
+}

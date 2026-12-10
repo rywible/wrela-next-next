@@ -27,6 +27,46 @@ impl WrelaEngine {
         Ok(Self { engine })
     }
 
+    /// Unmetered SIMD128 Wasmtime engine (fuel instrumentation disabled) for fair raw
+    /// head-to-head execution timing (`wrelac` vs. LLVM/`rustc` `.wasm` binaries).
+    pub fn new_unmetered() -> Result<Self, String> {
+        let mut cfg = Config::new();
+        cfg.wasm_simd(true);
+        cfg.consume_fuel(false);
+        let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+        Ok(Self { engine })
+    }
+
+    pub fn load_compiled_unmetered(&self, compiled: &CompileOutput) -> Result<Cartridge, String> {
+        let module = Module::new(&self.engine, &compiled.wasm_bytes)
+            .map_err(|e| format!("wasmtime module compile failed: {e}"))?;
+        let mut store = Store::new(&self.engine, ());
+        let instance = Instance::new(&mut store, &module, &[])
+            .map_err(|e| format!("wasmtime instantiation failed (0 imports expected): {e}"))?;
+        let memory = instance.get_memory(&mut store, "memory");
+        Ok(Cartridge {
+            store,
+            instance,
+            memory,
+            layout: compiled.layout.clone(),
+        })
+    }
+
+    pub fn load_raw_wasm_unmetered(&self, wasm_bytes: &[u8]) -> Result<Cartridge, String> {
+        let module = Module::new(&self.engine, wasm_bytes)
+            .map_err(|e| format!("wasmtime raw module compile failed: {e}"))?;
+        let mut store = Store::new(&self.engine, ());
+        let instance = Instance::new(&mut store, &module, &[])
+            .map_err(|e| format!("wasmtime raw instantiation failed: {e}"))?;
+        let memory = instance.get_memory(&mut store, "memory");
+        Ok(Cartridge {
+            store,
+            instance,
+            memory,
+            layout: MemoryLayout::default(),
+        })
+    }
+
     pub fn load_compiled(
         &self,
         compiled: &CompileOutput,
@@ -240,6 +280,78 @@ impl Cartridge {
             return Err(format!("expected void return from '{name}', got {} values", res.len()));
         }
         Ok(())
+    }
+
+    /// Zero-boxing tight-loop benchmark helper for `(i32) -> i32` WASM exports.
+    pub fn bench_i32_1(&mut self, name: &str, arg0: i32, iters: usize) -> Result<(i32, u128), String> {
+        let func = self
+            .instance
+            .get_typed_func::<i32, i32>(&mut self.store, name)
+            .map_err(|e| format!("missing (i32)->i32 export '{name}': {e}"))?;
+        let t0 = std::time::Instant::now();
+        let mut last = 0i32;
+        for _ in 0..iters {
+            last = func
+                .call(&mut self.store, arg0)
+                .map_err(|e| format!("trap in '{name}': {e}"))?;
+        }
+        Ok((last, t0.elapsed().as_nanos()))
+    }
+
+    /// Zero-boxing tight-loop benchmark helper for `(i32, i32, i32, i32) -> i32` WASM exports.
+    pub fn bench_i32_4(
+        &mut self,
+        name: &str,
+        args: (i32, i32, i32, i32),
+        iters: usize,
+    ) -> Result<(i32, u128), String> {
+        let func = self
+            .instance
+            .get_typed_func::<(i32, i32, i32, i32), i32>(&mut self.store, name)
+            .map_err(|e| format!("missing (i32*4)->i32 export '{name}': {e}"))?;
+        let t0 = std::time::Instant::now();
+        let mut last = 0i32;
+        for _ in 0..iters {
+            last = func
+                .call(&mut self.store, args)
+                .map_err(|e| format!("trap in '{name}': {e}"))?;
+        }
+        Ok((last, t0.elapsed().as_nanos()))
+    }
+
+    /// Zero-boxing tight-loop benchmark helper for `() -> i32` WASM exports.
+    pub fn bench_i32_0(&mut self, name: &str, iters: usize) -> Result<(i32, u128), String> {
+        let func = self
+            .instance
+            .get_typed_func::<(), i32>(&mut self.store, name)
+            .map_err(|e| format!("missing ()->i32 export '{name}': {e}"))?;
+        let t0 = std::time::Instant::now();
+        let mut last = 0i32;
+        for _ in 0..iters {
+            last = func
+                .call(&mut self.store, ())
+                .map_err(|e| format!("trap in '{name}': {e}"))?;
+        }
+        Ok((last, t0.elapsed().as_nanos()))
+    }
+
+    /// Write `i32` elements at a raw linear-memory byte offset (for raw LLVM/rustc WASM modules).
+    pub fn write_i32_at_offset(&mut self, offset: u32, vals: &[i32]) -> Result<(), String> {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_bytes(offset, &raw)
+    }
+
+    /// Read `count` `i32` elements from a raw linear-memory byte offset.
+    pub fn read_i32_at_offset(&self, offset: u32, count: usize) -> Result<Vec<i32>, String> {
+        let raw = self.read_bytes(offset, (count * 4) as u32)?;
+        let mut out = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
     }
 
     pub fn call_i32(&mut self, name: &str, args: &[i32]) -> Result<i32, String> {

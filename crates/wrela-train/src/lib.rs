@@ -9,6 +9,9 @@
 
 pub mod benchmarks;
 pub mod export_wrela;
+pub mod llvm_bench;
 pub mod models;
 pub mod quant;
 pub mod risk_bench;
+pub mod scaling_bench;
+pub mod structural_bench;

@@ -204,6 +204,7 @@ fn sample_continuous_episode(
         restitution_q16: (rest * 65536.0) as i32,
         drag_q16: 65208,
         noise: continuous_noise_config(ep_seed, u_noise),
+        ..EpisodeConfig::default()
     }
 }
 

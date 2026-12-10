@@ -4,6 +4,7 @@
 //!     quantization + bounded `VecSD` across ticks + adaptive compute ticks + Copy-on-Write
 //!     online fast weights (`FastWeightOverlay`).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::quant::{quantize_matrix, QuantMode, QuantizedMatrix};
@@ -367,20 +368,32 @@ impl RecurrentModel {
 
         let (wi, wr, wo) = self.effective_weights();
 
-        let mut g_wi = vec![0.0f32; h * d_in];
-        let mut g_bi = vec![0.0f32; h];
-        let mut g_wr = vec![0.0f32; h * h];
-        let mut g_wo = vec![0.0f32; d_out * h];
-        let mut g_bo = vec![0.0f32; d_out];
-        let mut g_sd = vec![0.0f32; h];
-
-        let mut total_loss = 0.0f32;
         let inv_bs = 1.0 / (bs as f32);
+        let b_in_ref = &self.b_in.data;
+        let b_out_ref = &self.b_out.data;
+        let g_sd_ref = &self.g_sd.data;
+        let use_vecsd = self.cfg.use_vecsd;
 
-        for (&x, &target) in xs.iter().zip(ys.iter()) {
+        let compute_sample_grad = |x: &[f32], target: &[f32]| -> (
+            f32,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+        ) {
+            let mut s_wi = vec![0.0f32; h * d_in];
+            let mut s_bi = vec![0.0f32; h];
+            let mut s_wr = vec![0.0f32; h * h];
+            let mut s_wo = vec![0.0f32; d_out * h];
+            let mut s_bo = vec![0.0f32; d_out];
+            let mut s_sd = vec![0.0f32; h];
+            let mut s_loss = 0.0f32;
+
             let mut in_proj = vec![0.0f32; h];
             for r in 0..h {
-                let mut sum = self.b_in.data[r];
+                let mut sum = b_in_ref[r];
                 let row = &wi[r * d_in..(r + 1) * d_in];
                 for c in 0..d_in {
                     sum += row[c] * x[c];
@@ -388,7 +401,6 @@ impl RecurrentModel {
                 in_proj[r] = sum;
             }
 
-            // Forward across weight-tied ticks storing states for exact BPTT
             let mut hs: Vec<Vec<f32>> = Vec::with_capacity(max_t + 1);
             let mut pres: Vec<Vec<f32>> = Vec::with_capacity(max_t);
             hs.push(vec![0.0f32; h]);
@@ -403,9 +415,9 @@ impl RecurrentModel {
                     for c in 0..h {
                         u += row[c] * h_cur[c];
                     }
-                    if self.cfg.use_vecsd && t > 0 {
+                    if use_vecsd && t > 0 {
                         let sd = (h_cur[r] - hs[t - 1][r]).clamp(-1.0, 1.0);
-                        u += self.g_sd.data[r].clamp(-1.0, 1.0) * sd;
+                        u += g_sd_ref[r].clamp(-1.0, 1.0) * sd;
                     }
                     pre[r] = u;
                     nxt[r] = if use_tanh { u.tanh() } else { hard_tanh(u) };
@@ -414,26 +426,24 @@ impl RecurrentModel {
                 hs.push(nxt);
             }
 
-            // Readout + MSE loss
             let h_final = &hs[max_t];
             let mut dy = vec![0.0f32; d_out];
             for r in 0..d_out {
-                let mut pred = self.b_out.data[r];
+                let mut pred = b_out_ref[r];
                 let row = &wo[r * h..(r + 1) * h];
                 for c in 0..h {
                     pred += row[c] * h_final[c];
                 }
                 let diff = pred - target[r];
-                total_loss += diff * diff / (d_out as f32);
+                s_loss += diff * diff / (d_out as f32);
                 dy[r] = (2.0 / (d_out as f32)) * diff * inv_bs;
-                g_bo[r] += dy[r];
-                let gw_row = &mut g_wo[r * h..(r + 1) * h];
+                s_bo[r] += dy[r];
+                let gw_row = &mut s_wo[r * h..(r + 1) * h];
                 for c in 0..h {
                     gw_row[c] += dy[r] * h_final[c];
                 }
             }
 
-            // Backprop through time (BPTT) across ticks
             let mut dh_cur = vec![0.0f32; h];
             for r in 0..d_out {
                 let row = &wo[r * h..(r + 1) * h];
@@ -459,7 +469,6 @@ impl RecurrentModel {
                     d_in_proj[r] += du[r];
                 }
 
-                // Accumulate W_rec gradient and compute dh for previous tick
                 let mut dh_next = dh_prev_extra;
                 dh_prev_extra = vec![0.0f32; h];
 
@@ -468,18 +477,18 @@ impl RecurrentModel {
                     if dur == 0.0 {
                         continue;
                     }
-                    let gwr_row = &mut g_wr[r * h..(r + 1) * h];
+                    let gwr_row = &mut s_wr[r * h..(r + 1) * h];
                     let wr_row = &wr[r * h..(r + 1) * h];
                     for c in 0..h {
                         gwr_row[c] += dur * h_in[c];
                         dh_next[c] += dur * wr_row[c];
                     }
-                    if self.cfg.use_vecsd && t > 0 {
+                    if use_vecsd && t > 0 {
                         let diff = h_in[r] - hs[t - 1][r];
                         let sd = diff.clamp(-1.0, 1.0);
-                        g_sd[r] += dur * sd;
+                        s_sd[r] += dur * sd;
                         if diff > -1.0 && diff < 1.0 {
-                            let gain = self.g_sd.data[r].clamp(-1.0, 1.0);
+                            let gain = g_sd_ref[r].clamp(-1.0, 1.0);
                             dh_next[r] += dur * gain;
                             dh_prev_extra[r] -= dur * gain;
                         }
@@ -488,14 +497,50 @@ impl RecurrentModel {
                 dh_cur = dh_next;
             }
 
-            // Accumulate W_in and b_in gradients
             for r in 0..h {
                 let d = d_in_proj[r];
-                g_bi[r] += d;
-                let gwi_row = &mut g_wi[r * d_in..(r + 1) * d_in];
+                s_bi[r] += d;
+                let gwi_row = &mut s_wi[r * d_in..(r + 1) * d_in];
                 for c in 0..d_in {
                     gwi_row[c] += d * x[c];
                 }
+            }
+            (s_loss, s_wi, s_bi, s_wr, s_wo, s_bo, s_sd)
+        };
+
+        let mut g_wi = vec![0.0f32; h * d_in];
+        let mut g_bi = vec![0.0f32; h];
+        let mut g_wr = vec![0.0f32; h * h];
+        let mut g_wo = vec![0.0f32; d_out * h];
+        let mut g_bo = vec![0.0f32; d_out];
+        let mut g_sd = vec![0.0f32; h];
+        let mut total_loss = 0.0f32;
+
+        // Deterministic multi-threaded mini-batch gradient accumulation for wide models (`H >= 64`)
+        if h >= 64 && bs >= 4 {
+            let per_sample: Vec<_> = (0..xs.len())
+                .into_par_iter()
+                .map(|i| compute_sample_grad(xs[i], ys[i]))
+                .collect();
+            for (sl, swi, sbi, swr, swo, sbo, ssd) in per_sample {
+                total_loss += sl;
+                for i in 0..g_wi.len() { g_wi[i] += swi[i]; }
+                for i in 0..g_bi.len() { g_bi[i] += sbi[i]; }
+                for i in 0..g_wr.len() { g_wr[i] += swr[i]; }
+                for i in 0..g_wo.len() { g_wo[i] += swo[i]; }
+                for i in 0..g_bo.len() { g_bo[i] += sbo[i]; }
+                for i in 0..g_sd.len() { g_sd[i] += ssd[i]; }
+            }
+        } else {
+            for (&x, &target) in xs.iter().zip(ys.iter()) {
+                let (sl, swi, sbi, swr, swo, sbo, ssd) = compute_sample_grad(x, target);
+                total_loss += sl;
+                for i in 0..g_wi.len() { g_wi[i] += swi[i]; }
+                for i in 0..g_bi.len() { g_bi[i] += sbi[i]; }
+                for i in 0..g_wr.len() { g_wr[i] += swr[i]; }
+                for i in 0..g_wo.len() { g_wo[i] += swo[i]; }
+                for i in 0..g_bo.len() { g_bo[i] += sbo[i]; }
+                for i in 0..g_sd.len() { g_sd[i] += ssd[i]; }
             }
         }
 

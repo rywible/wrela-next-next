@@ -44,6 +44,50 @@ pub struct NoiseConfig {
     pub cam_jitter_bam: i32,
 }
 
+/// Discrete structural physics equations supported by both `world3d.Wrela`
+/// and the composable nested inner `.Wrela` simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhysicsLaw {
+    /// Law 0: standard uniform wind + linear drag.
+    LinearDrag = 0,
+    /// Law 1: nonlinear aerodynamic velocity-squared drag (`-k_quad * v * |v|`).
+    QuadraticDrag = 1,
+    /// Law 2: localized mid-room central attractor at `(attractor_x, 3.5m)` with spring strength `k_attr`.
+    CentralAttractor = 2,
+    /// Law 3: piecewise spatial lateral wind-shear wall flipping sign at `z = 2.6m`.
+    WindShearWall = 3,
+}
+
+impl Default for PhysicsLaw {
+    fn default() -> Self {
+        PhysicsLaw::LinearDrag
+    }
+}
+
+impl PhysicsLaw {
+    pub fn id(self) -> i32 {
+        self as i32
+    }
+
+    pub fn from_id(id: usize) -> Self {
+        match id {
+            1 => PhysicsLaw::QuadraticDrag,
+            2 => PhysicsLaw::CentralAttractor,
+            3 => PhysicsLaw::WindShearWall,
+            _ => PhysicsLaw::LinearDrag,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PhysicsLaw::LinearDrag => "LinearDrag",
+            PhysicsLaw::QuadraticDrag => "QuadraticDrag",
+            PhysicsLaw::CentralAttractor => "CentralAttractor",
+            PhysicsLaw::WindShearWall => "WindShearWall",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EpisodeConfig {
     pub ball_pos: [i32; 3],
@@ -63,28 +107,34 @@ pub struct EpisodeConfig {
     pub restitution_q16: i32,
     pub drag_q16: i32,
     pub noise: NoiseConfig,
+    pub law: PhysicsLaw,
+    pub law_param0: i32,
+    pub law_param1: i32,
 }
 
 impl Default for EpisodeConfig {
     fn default() -> Self {
         Self {
-            ball_pos: [0, 147456, 196608],   // (0, 2.25m, 3.0m) for passive observation drop
-            ball_vel: [19661, 0, 13107],     // gentle sideways/forward velocity
+            ball_pos: [0, 147456, 196608],
+            ball_vel: [19661, 0, 13107],
             goal_x: 0,
-            goal_z: 360448,                  // 5.5 m downrange
-            goal_radius: 42598,              // 0.65 m target cup radius
-            barrier_x0: -131072,             // left-side barrier (can be positioned per episode)
+            goal_z: 360448,
+            goal_radius: 42598,
+            barrier_x0: -131072,
             barrier_x1: -65536,
-            barrier_y1: 98304,               // 1.5 m tall
-            barrier_z0: 229376,              // 3.5 m
-            ramp_x0: 114688,                 // right-side ramp x in [1.75m, 2.75m]
+            barrier_y1: 98304,
+            barrier_z0: 229376,
+            ramp_x0: 114688,
             ramp_x1: 180224,
-            ramp_slope_q16: 26214,           // 0.40 slope
-            gravity_y: -642908,              // -9.81 m/s^2 in Q16
+            ramp_slope_q16: 26214,
+            gravity_y: -642908,
             wind_x: 0,
-            restitution_q16: 49152,          // 0.75 bounce
-            drag_q16: 65208,                 // 0.995 air drag
+            restitution_q16: 49152,
+            drag_q16: 65208,
             noise: NoiseConfig::default(),
+            law: PhysicsLaw::LinearDrag,
+            law_param0: 0,
+            law_param1: 0,
         }
     }
 }
@@ -177,6 +227,9 @@ pub struct InnerSimParams {
     pub barrier_z0: i32,
     pub motor_yaw_bias_bam: i32,
     pub motor_speed_scale_q16: i32,
+    pub law: PhysicsLaw,
+    pub law_param0: i32,
+    pub law_param1: i32,
 }
 
 impl Default for InnerSimParams {
@@ -195,6 +248,9 @@ impl Default for InnerSimParams {
             barrier_z0: 0,
             motor_yaw_bias_bam: 0,
             motor_speed_scale_q16: 65536,
+            law: PhysicsLaw::LinearDrag,
+            law_param0: 0,
+            law_param1: 0,
         }
     }
 }
@@ -211,10 +267,50 @@ pub struct InnerRolloutResult {
 }
 
 /// Generates clean, standalone `.Wrela` source code for a nested inner physics simulator
-/// with explicit editable physics equations & parameters. Compiled in-process by `wrelac`.
+/// by **composing the actual structural `.Wrela` force equation** for `p.law` (not just tuning
+/// scalar constants inside a fixed equation). Compiled in-process by `wrelac`.
 pub fn generate_inner_sim_wrela(p: &InnerSimParams) -> String {
+    let force_equation = match p.law {
+        PhysicsLaw::LinearDrag => r#"    // Structural law: LinearDrag
+    vx = q16_mul(vx + (WIND_X >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vz = q16_mul(vz, DRAG_Q16);"#
+            .to_string(),
+        PhysicsLaw::QuadraticDrag => format!(
+            r#"    // Structural law: QuadraticDrag (a_drag = -K_QUAD * v * |v|)
+    let n2: i64 = i64(vx) * i64(vx) + i64(vy) * i64(vy) + i64(vz) * i64(vz);
+    let spd: i32 = max(64, i32(isqrt64_exact(n2)));
+    let qd: i32 = q16_mul({k_quad}, spd) >> 5;
+    let qf: i32 = max(32768, ONE - qd);
+    vx = q16_mul(vx + (WIND_X >> 5), qf);
+    vy = q16_mul(vy + (GRAV_Y >> 5), qf);
+    vz = q16_mul(vz, qf);"#,
+            k_quad = p.law_param0
+        ),
+        PhysicsLaw::CentralAttractor => format!(
+            r#"    // Structural law: CentralAttractor centered at ({ax}, 229376) with spring k={k_attr}
+    let dx_a: i32 = max(-196608, min(196608, ({ax}) - x));
+    let dz_a: i32 = max(-196608, min(196608, 229376 - z));
+    let ax_f: i32 = q16_mul({k_attr}, dx_a);
+    let az_f: i32 = q16_mul({k_attr}, dz_a);
+    vx = q16_mul(vx + ((WIND_X + ax_f) >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vz = q16_mul(vz + (az_f >> 5), DRAG_Q16);"#,
+            k_attr = p.law_param0,
+            ax = p.law_param1
+        ),
+        PhysicsLaw::WindShearWall => format!(
+            r#"    // Structural law: WindShearWall (+/- {shear} flipping at z = 2.6m)
+    let shear_wx: i32 = select(z < 170394, {shear}, 0 - ({shear}));
+    vx = q16_mul(vx + ((WIND_X + shear_wx) >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vz = q16_mul(vz, DRAG_Q16);"#,
+            shear = p.law_param0
+        ),
+    };
+
     format!(
-        r#"// Auto-generated / agent-edited nested inner `.Wrela` physics sandbox
+        r#"// Auto-generated / agent-edited nested inner `.Wrela` physics sandbox ({law_name})
 use "std/math.Wrela";
 
 const ONE: i32 = 65536;
@@ -253,9 +349,7 @@ fn step_once() {{
     let mut vz: i32 = sim_ball[5];
     let mut bounces: i32 = sim_ball[6];
 
-    vx = q16_mul(vx + (WIND_X >> 5), DRAG_Q16);
-    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
-    vz = q16_mul(vz, DRAG_Q16);
+{force_equation}
 
     x = x + (vx >> 5);
     y = y + (vy >> 5);
@@ -409,6 +503,8 @@ export fn sim_rollout_passive(x0: i32, y0: i32, z0: i32, vx0: i32, vy0: i32, vz0
         bz0 = p.barrier_z0,
         myaw = p.motor_yaw_bias_bam,
         mspd = if p.motor_speed_scale_q16 > 0 { p.motor_speed_scale_q16 } else { 65536 },
+        law_name = p.law.name(),
+        force_equation = force_equation,
     )
 }
 
@@ -612,10 +708,12 @@ impl World3DHost {
             ep.noise.wind_gust_q,
             ep.noise.cam_jitter_bam,
         ];
+        let lcfg = [ep.law.id(), ep.law_param0, ep.law_param1, 0];
         self.cart.write_i32_buffer("reset_cfg", &cfg1)?;
         self.cart.write_i32_buffer("reset_cfg2", &cfg2)?;
         self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
         self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
+        self.cart.write_i32_buffer("law_cfg", &lcfg)?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
         self.cart.call_void("reset_world")?;
         self.observe()

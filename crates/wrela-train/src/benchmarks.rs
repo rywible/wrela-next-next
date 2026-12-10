@@ -219,6 +219,7 @@ fn sample_episode(rng: &mut Rng, ep_seed: i32, include_barrier: bool, aleatoric:
         restitution_q16: (rest * 65536.0) as i32,
         drag_q16: (drag * 65536.0) as i32,
         noise,
+        ..EpisodeConfig::default()
     }
 }
 

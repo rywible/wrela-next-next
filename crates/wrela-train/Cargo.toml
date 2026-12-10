@@ -9,6 +9,7 @@ name = "wrela-bench"
 path = "src/main.rs"
 
 [dependencies]
+rayon = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 wrelac = { path = "../wrelac" }
