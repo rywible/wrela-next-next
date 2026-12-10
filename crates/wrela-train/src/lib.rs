@@ -11,3 +11,4 @@ pub mod benchmarks;
 pub mod export_wrela;
 pub mod models;
 pub mod quant;
+pub mod risk_bench;

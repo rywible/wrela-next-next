@@ -90,3 +90,49 @@ fn frozen_wf4_wrela_policy_export_matches_rust_q16_reference_bit_for_bit() {
         assert_eq!(wasm_out, ref_out, "bit-exact Q16 output mismatch on sample {i}");
     }
 }
+
+#[test]
+fn ray_jitter_features_separate_clean_vs_high_aleatoric_without_oracle() {
+    use wrela_runtime::env3d::{
+        AgentAction, CurtainMode, EpisodeConfig, NoiseConfig, PerturbationConfig, World3DHost,
+    };
+    use wrela_train::risk_bench::encode_ray_sequence_with_jitter;
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    let collect4 = |host: &mut World3DHost, ep: EpisodeConfig| {
+        let mut fs = vec![host.reset(ep, PerturbationConfig::default()).unwrap()];
+        for t in 1..=16 {
+            let o = host.step(AgentAction::default()).unwrap();
+            if t == 5 || t == 10 || t == 16 {
+                fs.push(o);
+            }
+        }
+        encode_ray_sequence_with_jitter(&fs)
+    };
+
+    let clean_f = collect4(&mut host, EpisodeConfig::default());
+    let noisy_f = collect4(
+        &mut host,
+        EpisodeConfig {
+            noise: NoiseConfig {
+                ep_seed: 777,
+                sensor_noise_q: 1600,
+                wind_gust_q: 524288,
+                cam_jitter_bam: 1100,
+            },
+            ..EpisodeConfig::default()
+        },
+    );
+
+    assert_eq!(clean_f.len(), 36);
+    assert_eq!(noisy_f.len(), 36);
+    // Jitter statistics (dims 32..36) must be strictly higher under aleatoric noise purely from ray buffers
+    let clean_jit: f32 = clean_f[32..36].iter().sum();
+    let noisy_jit: f32 = noisy_f[32..36].iter().sum();
+    assert!(
+        noisy_jit > clean_jit + 0.5,
+        "expected ray jitter features to separate noisy ({noisy_jit}) from clean ({clean_jit})"
+    );
+}

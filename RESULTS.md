@@ -81,3 +81,47 @@ weight bit-width.
 - **Parity across 30 held-out perturbed test episodes in Wasmtime:**
   - `max_abs_lsb_diff = 0` (**100% bit-exact Q16 integer parity**)
   - `tick_matches = 30 / 30`
+
+## Follow-Up Experiment — Asymmetric Risk-Averse Decision / Abstention Benchmark
+
+Strictly symmetric weight codebooks (`FP32`, `Ternary {-1,0,+1}`, `W(F4) 0.6875 b/e`); the `-2.0`
+loss aversion lives strictly in the decision/reward objective:
+- **Real-room irreversible hit:** `+1.0`
+- **Real-room irreversible miss:** `-2.0` (positive EV iff calibrated confidence $p > 2/3$)
+- **Inner `.Wrela` simulation rollout / calibration probe:** `-0.05`
+- **Abstain (`UNCERTAIN`):** `0.0`
+
+Paired A/B on identical held-out episodes & identical trained weights (`./target/release/wrela-bench 3 --risk-only`, `seeds = [101, 138, 175]`, disjoint train/test seeds, zero oracle leaks):
+
+| Model | Decision Mode | Regime | Net Utility | Selective Acc % | False Commit % | Abstain % | Inner Sim Use % |
+|---|---|---|---:|---:|---:|---:|---:|
+| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.349` | 79.2% | 20.8% | 0.0% | 52.8% |
+| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.601` | 47.2% | 52.8% | 0.0% | 34.7% |
+| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `+0.513` | 84.7% | 15.3% | 0.0% | 56.9% |
+| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`+0.087`** | 70.4% | 29.6% | 0.0% | 48.1% |
+| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.496` | 84.5% | 15.3% | 1.4% | 63.9% |
+| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.090` | 60.0% | 16.7% | 58.3% | 13.9% |
+| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `+0.513` | 84.7% | 15.3% | 0.0% | 58.3% |
+| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | **ALL REGIMES (Mean)** | **`+0.306`** | **80.3%** | **15.7%** | 19.9% | 45.4% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.599` | 87.5% | 12.5% | 0.0% | 51.4% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.482` | 51.4% | 48.6% | 0.0% | 47.2% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `+0.474` | 83.3% | 16.7% | 0.0% | 51.4% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`+0.197`** | 74.1% | 25.9% | 0.0% | 50.0% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.609` | 88.6% | 11.1% | 2.8% | 59.7% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.020` | 64.3% | 6.9% | 80.6% | 12.5% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `+0.475` | 85.7% | 12.5% | 12.5% | 50.0% |
+| **WrelaCustom Ternary (1.58 b/e + VecSD + Adapt)** | **Risk-Averse (`+1/-2/-0.05/0`)** | **ALL REGIMES (Mean)** | **`+0.355`** | **85.0%** | **10.2%** | 31.9% | 40.7% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.311` | 77.8% | 22.2% | 0.0% | 44.4% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.435` | 52.8% | 47.2% | 0.0% | 36.1% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `-0.354` | 55.6% | 44.4% | 0.0% | 41.7% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`-0.159`** | 62.0% | 38.0% | 0.0% | 40.7% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.126` | 75.0% | 13.9% | 44.4% | 26.4% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.128` | 41.7% | 9.7% | 83.3% | 6.9% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `-0.083` | 62.2% | 19.4% | 48.6% | 26.4% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | **ALL REGIMES (Mean)** | **`-0.028`** | 65.2% | **14.4%** | 58.8% | 19.9% |
+
+**Honest takeaways:**
+- Risk-averse abstention raises overall net utility across **all three architectures**: FP32 (`+0.087 → +0.306`, **3.5×**), Ternary (`+0.197 → +0.355`, highest overall), and `W(F4)` (`-0.159 → -0.028`, cutting losses by 82%).
+- Under irreducible `High Aleatoric Noise` (true $p_{\text{hit}} \approx 47\text{–}53\% < 2/3$), Risk-Neutral suffers severe negative utility (`-0.601` / `-0.482` / `-0.435`), whereas Risk-Averse detects ray-space jitter, abstains `58–83%` of the time, avoids wasted inner-sim calls (`47.2% → 12.5%` on Ternary), and cuts catastrophic false commits from `47–53%` down to `6.9–16.7%`.
+- Under recoverable `Clean Nominal` & `Epistemic Physics Shift` regimes, Risk-Averse increases inner `.Wrela` verification (`52.8% → 63.9%` on FP32 Clean; `51.4% → 59.7%` on Ternary Clean), raising selective commit accuracy to **80.3% (FP32)** and **85.0% (Ternary)**.
+

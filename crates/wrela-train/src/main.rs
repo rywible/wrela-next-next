@@ -1,17 +1,56 @@
 use std::process;
 use std::time::Instant;
 
+use wrela_runtime::WrelaEngine;
 use wrela_train::benchmarks::run_full_suite;
+use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
+
+fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
+    println!("\n--- Asymmetric Risk-Averse Decision / Abstention Benchmark (+1 Hit / -2 Miss / -0.05 Sim / 0 Abstain) ---");
+    println!(
+        "{:<46} | {:<26} | {:<23} | {:>8} | {:>7} | {:>7} | {:>7} | {:>7}",
+        "Model", "Decision Mode", "Regime", "NetUtil", "SelAcc%", "FComm%", "Abst%", "SimUse%"
+    );
+    println!("{}", "-".repeat(148));
+    for r in &rep.rows {
+        println!(
+            "{:<46} | {:<26} | {:<23} | {:>+8.3} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}%",
+            r.model_name,
+            r.policy_mode,
+            r.regime,
+            r.net_utility,
+            r.selective_acc_pct,
+            r.false_commit_rate_pct,
+            r.abstain_rate_pct,
+            r.inner_sim_use_pct
+        );
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let risk_only = args.iter().any(|a| a == "--risk-only");
     let n_seeds: usize = args
-        .get(1)
-        .and_then(|s| s.parse().ok())
+        .iter()
+        .skip(1)
+        .find_map(|s| s.parse().ok())
         .unwrap_or(3);
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
+    if risk_only {
+        let engine = WrelaEngine::new().unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        let rrep = run_asymmetric_risk_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        print_risk_report(&rrep);
+        println!("\nRisk benchmark wall time: {:.2} s", t0.elapsed().as_secs_f64());
+        return;
+    }
     let rep = run_full_suite(&seeds).unwrap_or_else(|e| {
         eprintln!("[wrela-bench ERROR] {e}");
         process::exit(1);
@@ -72,6 +111,16 @@ fn main() {
         ep.samples_checked,
         ep.compile_ms
     );
+
+    let engine = WrelaEngine::new().unwrap_or_else(|e| {
+        eprintln!("[wrela-bench ERROR] {e}");
+        process::exit(1);
+    });
+    let rrep = run_asymmetric_risk_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+        eprintln!("[wrela-bench ERROR] {e}");
+        process::exit(1);
+    });
+    print_risk_report(&rrep);
 
     println!("\nTotal suite wall time: {:.2} s", t0.elapsed().as_secs_f64());
     if args.iter().any(|a| a == "--json") {

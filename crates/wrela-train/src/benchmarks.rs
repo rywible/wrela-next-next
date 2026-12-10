@@ -190,7 +190,7 @@ fn sample_episode(rng: &mut Rng, ep_seed: i32, include_barrier: bool, aleatoric:
     }
 }
 
-fn collect_passive_4frames(
+pub(crate) fn collect_passive_4frames(
     host: &mut World3DHost,
     ep: EpisodeConfig,
     pert: PerturbationConfig,
@@ -209,7 +209,7 @@ fn collect_passive_4frames(
 }
 
 /// Evaluate a candidate shot in the outer `world3d.Wrela` room (irreversible 1-shot trial!).
-fn run_outer_irreversible_shot(
+pub(crate) fn run_outer_irreversible_shot(
     host: &mut World3DHost,
     ep: EpisodeConfig,
     pert: PerturbationConfig,
@@ -244,7 +244,7 @@ fn run_outer_irreversible_shot(
 
 /// Plan a 1-shot launch inside the agent's compiled inner `.Wrela` sandbox using 27 cheap
 /// resettable inner rollouts (coarse 3x3x3 grid + 1 local refinement pass).
-fn plan_shot_in_inner_sim(inner: &mut InnerWrelaComputer) -> Result<(i32, i32, i32, u64), String> {
+pub(crate) fn plan_shot_in_inner_sim(inner: &mut InnerWrelaComputer) -> Result<(i32, i32, i32, u64), String> {
     let mut best = (0i32, 3600i32, 360000i32);
     let mut best_d = i32::MAX;
     let mut total_fuel = 0u64;
@@ -339,7 +339,7 @@ pub struct FullSuiteReport {
     pub export_parity: ExportParityReport,
 }
 
-fn train_supervised(
+pub(crate) fn train_supervised(
     model: &mut RecurrentModel,
     xs: &[Vec<f32>],
     ys: &[Vec<f32>],
