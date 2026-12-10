@@ -11,6 +11,7 @@ use wrela_train::milestone11_bench::run_milestone11_suite;
 use wrela_train::milestone12_bench::run_milestone12_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::phase2_scale_bench::run_phase2a_suite;
+use wrela_train::phase2b_grpo_bench::run_phase2b_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -584,6 +585,64 @@ fn print_phase2a_report(rep: &wrela_train::phase2_scale_bench::Phase2AReport) {
     println!("  scaling law dashboard saved to: {}", rep.dashboard_png);
 }
 
+fn print_phase2b_report(rep: &wrela_train::phase2b_grpo_bench::Phase2BReport) {
+    println!("\n=== PHASE 2B: SCALED ZERO-LABEL ONLINE GRPO (TINY ~120K -> MEDIUM ~1.85M -> LARGE ~10.5M) ===");
+
+    println!("\n--- Task U2: Unseen 3-Switch {{A, B, C}} Boolean Logic (Zero-Label GRPO ONLY, 6-of-8 Probed, M12B H=64 Ref=18.3% TT8) ---");
+    println!(
+        "{:<8} | {:<20} | {:>10} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>8} | {:>6}",
+        "Tier", "Model Type", "Params", "Tot MB", "GrdC%", "Grd8/8", "SV64C%", "Obs6%", "Unp2%", "SV8/8%", "DoorSlv%", "Trn s"
+    );
+    println!("{}", "-".repeat(126));
+    for r in &rep.task_u2 {
+        println!(
+            "{:<8} | {:<20} | {:>10} | {:>7.2} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>7.1}% | {:>6.1}",
+            r.tier.short_name(),
+            r.model_type,
+            r.total_params,
+            r.compressed_mb,
+            r.greedy_comp_ok_pct,
+            r.greedy_tt8_pct,
+            r.sv_comp_ok_pct,
+            r.sv_obs6_pct,
+            r.sv_unprb2_pct,
+            r.sv_tt8_pct,
+            r.sv_door_solve_pct,
+            r.train_sec
+        );
+    }
+
+    println!("\n--- Task U3: Harder Zero-Shot Compositional .Wrela Physics Synthesis on 12 UNSEEN 3- & 4-Force Worlds (Zero-Label GRPO) ---");
+    let b = rep.task_u3_baseline;
+    println!(
+        "  Fixed Single-Law Template Baseline: CompOK={:.1}% | SurpMAE={:.3}m | Exact={:.1}% | Hit={:.1}% | NetUtil={:+.3}",
+        b.0, b.1, b.2, b.3, b.4
+    );
+    println!(
+        "{:<8} | {:<20} | {:>10} | {:>7} | {:>7} | {:>7} | {:>7} | {:>8} | {:>7} | {:>7} | {:>8} | {:>6}",
+        "Tier", "Model Type", "Params", "Tot MB", "GrdEx%", "GrdHit%", "CompOK%", "SurpMAE", "SV16Ex%", "SVHit%", "NetUtil", "Trn s"
+    );
+    println!("{}", "-".repeat(126));
+    for r in &rep.task_u3 {
+        println!(
+            "{:<8} | {:<20} | {:>10} | {:>7.2} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>7.3}m | {:>6.1}% | {:>6.1}% | {:>+8.3} | {:>6.1}",
+            r.tier.short_name(),
+            r.model_type,
+            r.total_params,
+            r.compressed_mb,
+            r.greedy_exact_pct,
+            r.greedy_hit_pct,
+            r.comp_ok_pct,
+            r.surprise_mae_m,
+            r.exact_pct,
+            r.goal_hit_pct,
+            r.net_utility,
+            r.train_sec
+        );
+    }
+    println!("  Phase 2B scaling & Pareto dashboard saved to: {}", rep.dashboard_png);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -599,6 +658,7 @@ fn main() {
     let milestone11_only = args.iter().any(|a| a == "--milestone11");
     let milestone12_only = args.iter().any(|a| a == "--milestone12");
     let phase2a_only = args.iter().any(|a| a == "--phase2a");
+    let phase2b_only = args.iter().any(|a| a == "--phase2b");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -609,7 +669,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || phase2b_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -701,6 +761,13 @@ fn main() {
                 process::exit(1);
             });
             print_phase2a_report(&p2a);
+        }
+        if phase2b_only {
+            let p2b = run_phase2b_suite(&engine).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_phase2b_report(&p2b);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

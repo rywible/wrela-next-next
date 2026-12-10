@@ -550,3 +550,79 @@ fn unified_wrela_net_analytical_gradients_match_finite_differences() {
         "UnifiedWrelaNet analytical gradient check failed: max_rel={max_rel:.6}"
     );
 }
+
+#[test]
+fn unified_wrela_net_policy_gradient_raises_positive_advantage_prob() {
+    use wrela_train::unified_net::{ScaleTier, UnifiedNetConfig, UnifiedWrelaNet};
+
+    for &qmode in &[QuantMode::Ternary, QuantMode::WF4] {
+        let cfg = UnifiedNetConfig {
+            tier: ScaleTier::Tiny,
+            seq_len: 4,
+            token_in_dim: 12,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            d_ff: 48,
+            out_dim: 6,
+            quant_mode: qmode,
+            use_vecsd: true,
+        };
+        let mut net = UnifiedWrelaNet::new(cfg.clone(), 1337 + qmode as u64);
+        let mut rng = Rng::new(7331);
+        let tokens: Vec<f32> = (0..cfg.seq_len * cfg.token_in_dim)
+            .map(|_| rng.uniform(-0.8, 0.8))
+            .collect();
+        let softmax_p = |logits: &[f32], a: usize| -> f32 {
+            let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = logits.iter().map(|&v| (v - m).exp()).collect();
+            ex[a] / ex.iter().sum::<f32>()
+        };
+        let p0 = softmax_p(&net.forward_batch(&tokens, 1), 4);
+        for _ in 0..30 {
+            let _ = net.train_step_policy_gradient(&tokens, &[4], &[1.5], 1, 0.01, 0.015, 1e-4);
+        }
+        let p1 = softmax_p(&net.forward_batch(&tokens, 1), 4);
+        assert!(
+            p1 > p0 + 0.35,
+            "UnifiedWrelaNet ({qmode:?}+VecSD) policy gradient failed to raise target action prob: {p0:.3} -> {p1:.3}"
+        );
+    }
+}
+
+#[test]
+fn phase2b_u3_four_force_grammar_audits_and_hits_all_12_unseen_worlds() {
+    use wrela_train::phase2b_grpo_bench::{
+        build_u3_phys_split, eval_u3_exact_throw_hit, lower_u3_phys_to_wrela, U3CompileCache,
+        U3_GRAV_HIGH, U3_GRAV_LOW, U3_WIND_NEG, U3_WIND_POS,
+    };
+
+    let engine = WrelaEngine::new().expect("engine");
+    let (train, unseen) = build_u3_phys_split();
+    assert_eq!(train.len(), 36);
+    assert_eq!(unseen.len(), 12);
+
+    // Contradictory sequences must be cleanly rejected
+    assert!(lower_u3_phys_to_wrela(&[]).is_err());
+    assert!(lower_u3_phys_to_wrela(&[U3_GRAV_LOW, U3_GRAV_HIGH]).is_err());
+    assert!(lower_u3_phys_to_wrela(&[U3_WIND_POS, U3_WIND_NEG]).is_err());
+
+    let mut cache = U3CompileCache::new();
+    let gx = (0.35 * 65536.0) as i32;
+    let gz = (4.80 * 65536.0) as i32;
+    for c in &unseen {
+        let probes = cache
+            .eval_3probes(&engine, &c.tokens, true)
+            .unwrap_or_else(|e| panic!("unseen u3 combo {} failed live audit: {e}", c.label));
+        assert!(probes.0[7][2] > 0.5 && probes.1[7][2] > 1.5);
+        let vel = cache
+            .plan_throw(&engine, &c.tokens, gx, gz)
+            .unwrap_or_else(|e| panic!("unseen u3 combo {} plan_throw failed: {e}", c.label));
+        assert!(
+            eval_u3_exact_throw_hit(&c.tokens, vel, gx, gz),
+            "unseen u3 combo {} exact .Wrela plan_throw missed goal (vel={:?})",
+            c.label,
+            vel
+        );
+    }
+}

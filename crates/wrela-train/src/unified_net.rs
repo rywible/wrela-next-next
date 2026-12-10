@@ -679,14 +679,7 @@ impl UnifiedWrelaNet {
         mask: Option<&[f32]>,
         b: usize,
     ) -> (f64, NetGrads) {
-        let s = self.cfg.seq_len;
-        let d = self.cfg.d_model;
-        let f = self.cfg.d_ff;
-        let nh = self.cfg.n_heads;
-        let hd = d / nh;
-        let n = b * s;
         let out_d = self.cfg.out_dim;
-
         let (preds, caches, h_final, inv_rmsf, pool) = self.forward_internal(tokens_in, b, true);
 
         let mut active_w = 0.0f32;
@@ -709,6 +702,29 @@ impl UnifiedWrelaNet {
                 d_preds[i] = 2.0 * mw * diff * inv_w;
             }
         }
+        let grads = self.backward_from_dpreds(tokens_in, &d_preds, b, &caches, &h_final, &inv_rmsf, &pool);
+        (loss, grads)
+    }
+
+    /// Exact analytical backward pass through the entire `L`-layer Pre-RMSNorm Attention + SwiGLU
+    /// + bounded `VecSD` Transformer given output-logit gradients `d_preds [b x out_dim]`.
+    fn backward_from_dpreds(
+        &self,
+        tokens_in: &[f32],
+        d_preds: &[f32],
+        b: usize,
+        caches: &[BlockCache],
+        h_final: &[f32],
+        inv_rmsf: &[f32],
+        pool: &[f32],
+    ) -> NetGrads {
+        let s = self.cfg.seq_len;
+        let d = self.cfg.d_model;
+        let f = self.cfg.d_ff;
+        let nh = self.cfg.n_heads;
+        let hd = d / nh;
+        let n = b * s;
+        let out_d = self.cfg.out_dim;
 
         // Head backward
         let mut d_bhead = vec![0.0f32; out_d];
@@ -961,7 +977,7 @@ impl UnifiedWrelaNet {
             &mut d_wemb,
         );
 
-        let grads = NetGrads {
+        NetGrads {
             d_wemb,
             d_bemb,
             d_pos,
@@ -969,23 +985,10 @@ impl UnifiedWrelaNet {
             d_rmsf,
             d_whead,
             d_bhead,
-        };
-        (loss, grads)
+        }
     }
 
-    /// One exact mini-batch masked-MSE AdamW + STE step with global grad-norm clipping (`1.0`).
-    /// Automatically refreshes quantized weights (`Ternary` / `W(F4)`) after the weight update!
-    pub fn train_step_masked_mse(
-        &mut self,
-        tokens_in: &[f32],
-        targets: &[f32],
-        mask: Option<&[f32]>,
-        batch_size: usize,
-        lr: f32,
-        weight_decay: f32,
-    ) -> f32 {
-        let (loss, g) = self.compute_loss_and_grads(tokens_in, targets, mask, batch_size);
-
+    fn apply_adamw_grads(&mut self, g: &NetGrads, lr: f32, weight_decay: f32) {
         // Compute global L2 grad norm for rock-solid deep Transformer stability
         let sq = |v: &[f32]| -> f64 { v.par_iter().map(|&x| (x as f64) * (x as f64)).sum() };
         let mut norm2 = sq(&g.d_wemb)
@@ -1050,8 +1053,98 @@ impl UnifiedWrelaNet {
             blk.w_up.refresh(mode);
             blk.w_down.refresh(mode);
         }
+    }
 
+    /// One exact mini-batch masked-MSE AdamW + STE step with global grad-norm clipping (`1.0`).
+    /// Automatically refreshes quantized weights (`Ternary` / `W(F4)`) after the weight update!
+    pub fn train_step_masked_mse(
+        &mut self,
+        tokens_in: &[f32],
+        targets: &[f32],
+        mask: Option<&[f32]>,
+        batch_size: usize,
+        lr: f32,
+        weight_decay: f32,
+    ) -> f32 {
+        let (loss, g) = self.compute_loss_and_grads(tokens_in, targets, mask, batch_size);
+        self.apply_adamw_grads(&g, lr, weight_decay);
         loss as f32
+    }
+
+    /// Exact analytical Softmax Policy-Gradient + Entropy Regularization step through AMX GEMM
+    /// Transformer + `VecSD` + STE (`FP32` / `Ternary 1.58 b/e` / `W(F4) 0.6875 b/e`):
+    ///   `L_i = -advantage_i * log softmax(y_i)[action_i] - ent_coef * H(softmax(y_i))`
+    /// Returns mean batch objective loss.
+    pub fn train_step_policy_gradient(
+        &mut self,
+        tokens_in: &[f32],
+        actions: &[usize],
+        advantages: &[f32],
+        batch_size: usize,
+        ent_coef: f32,
+        lr: f32,
+        weight_decay: f32,
+    ) -> f32 {
+        if batch_size == 0 {
+            return 0.0;
+        }
+        assert_eq!(actions.len(), batch_size);
+        assert_eq!(advantages.len(), batch_size);
+        let out_d = self.cfg.out_dim;
+        let (preds, caches, h_final, inv_rmsf, pool) =
+            self.forward_internal(tokens_in, batch_size, true);
+
+        let inv_b = 1.0 / (batch_size as f32);
+        let mut d_preds = vec![0.0f32; batch_size * out_d];
+        let mut total_loss = 0.0f64;
+
+        for bi in 0..batch_size {
+            let logits = &preds[bi * out_d..(bi + 1) * out_d];
+            let mut max_l = f32::NEG_INFINITY;
+            for &v in logits {
+                if v > max_l {
+                    max_l = v;
+                }
+            }
+            let mut sum_e = 0.0f32;
+            let mut probs = vec![0.0f32; out_d];
+            for k in 0..out_d {
+                let e = (logits[k] - max_l).exp();
+                probs[k] = e;
+                sum_e += e;
+            }
+            let log_z = max_l + sum_e.ln();
+            let mut ent = 0.0f32;
+            let mut log_p = vec![0.0f32; out_d];
+            for k in 0..out_d {
+                probs[k] /= sum_e;
+                log_p[k] = logits[k] - log_z;
+                ent -= probs[k] * log_p[k];
+            }
+            let act = actions[bi];
+            let adv = advantages[bi];
+            let logit_reg = 2e-3f32;
+            total_loss += (-adv * log_p[act] - ent_coef * ent) as f64;
+            for k in 0..out_d {
+                let ind = if k == act { 1.0 } else { 0.0 };
+                let g_pg = adv * (probs[k] - ind);
+                let g_ent = ent_coef * probs[k] * (log_p[k] + ent);
+                let g_reg = logit_reg * logits[k];
+                d_preds[bi * out_d + k] = (g_pg + g_ent + g_reg) * inv_b;
+            }
+        }
+
+        let grads = self.backward_from_dpreds(
+            tokens_in,
+            &d_preds,
+            batch_size,
+            &caches,
+            &h_final,
+            &inv_rmsf,
+            &pool,
+        );
+        self.apply_adamw_grads(&grads, lr, weight_decay);
+        (total_loss / (batch_size as f64)) as f32
     }
 
     /// Finite-difference gradient verification helper (for unit tests on FP32 models).
