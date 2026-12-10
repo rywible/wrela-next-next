@@ -32,6 +32,18 @@ pub enum CurtainMode {
     Scrambled,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct NoiseConfig {
+    /// Deterministic episode seed for counter-based `fmix32` jitter.
+    pub ep_seed: i32,
+    /// Zero-mean ray depth (Q12) & shade jitter amplitude (`0` = noiseless).
+    pub sensor_noise_q: i32,
+    /// Zero-mean per-tick wind gust amplitude in Q16 m/s^2 (`0` = steady wind).
+    pub wind_gust_q: i32,
+    /// Zero-mean per-tick eye camera yaw jitter in BAM (`0` = steady camera).
+    pub cam_jitter_bam: i32,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EpisodeConfig {
     pub ball_pos: [i32; 3],
@@ -50,6 +62,7 @@ pub struct EpisodeConfig {
     pub wind_x: i32,
     pub restitution_q16: i32,
     pub drag_q16: i32,
+    pub noise: NoiseConfig,
 }
 
 impl Default for EpisodeConfig {
@@ -71,6 +84,7 @@ impl Default for EpisodeConfig {
             wind_x: 0,
             restitution_q16: 49152,          // 0.75 bounce
             drag_q16: 65208,                 // 0.995 air drag
+            noise: NoiseConfig::default(),
         }
     }
 }
@@ -589,9 +603,16 @@ impl World3DHost {
             },
             0,
         ];
+        let ncfg = [
+            ep.noise.ep_seed,
+            ep.noise.sensor_noise_q,
+            ep.noise.wind_gust_q,
+            ep.noise.cam_jitter_bam,
+        ];
         self.cart.write_i32_buffer("reset_cfg", &cfg1)?;
         self.cart.write_i32_buffer("reset_cfg2", &cfg2)?;
         self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
+        self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
         self.cart.call_void("reset_world")?;
         self.observe()

@@ -1,27 +1,13 @@
-//! Pure-Rust training library (`wrela-train`) for Milestone 3+.
+//! Pure-Rust training library (`wrela-train`) for Milestones 3 & 4.
 //!
-//! Will implement both:
-//!   1. Clean FP32 recurrent baseline (identical parameter budget & seeds)
-//!   2. Quantized `W(F4)` / ternary + weight-tied recurrent thinking ticks +
-//!      bounded `VecSD` + adaptive compute ticks + Copy-on-Write fast weights.
+//! Implements:
+//!   - Clean FP32 recurrent baseline (matched capacity & seeds)
+//!   - Custom `W(F4)` (`0.6875 b/e`) / Ternary (`1.585 b/e`) + weight-tied recurrent thinking ticks
+//!     + bounded `VecSD` + adaptive compute ticks + Copy-on-Write online fast weights
+//!   - Frozen integer-only `.Wrela` policy exporter with bit-exact Q16 verification
+//!   - Full Stage 1, Stage 2-3, and Stage 4 causal ablation benchmark suite.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrainConfig {
-    pub seed: u64,
-    pub hidden_dim: usize,
-    pub max_ticks: usize,
-    pub learning_rate: f32,
-}
-
-impl Default for TrainConfig {
-    fn default() -> Self {
-        Self {
-            seed: 0,
-            hidden_dim: 128,
-            max_ticks: 8,
-            learning_rate: 1e-3,
-        }
-    }
-}
+pub mod benchmarks;
+pub mod export_wrela;
+pub mod models;
+pub mod quant;

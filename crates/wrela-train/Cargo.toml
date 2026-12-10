@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "Pure-Rust trainer for embodied 3D simulation, inner-simulator calibration, and metacognition models"
 
+[[bin]]
+name = "wrela-bench"
+path = "src/main.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

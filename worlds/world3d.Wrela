@@ -44,6 +44,9 @@ input buffer agent_cmd[4]: i32;
 // perturb_cfg[0..4]: 0: motor_yaw_bias_bam, 1: cam_yaw_offset_bam, 2: motor_speed_scale_q16, 3: unused
 input buffer perturb_cfg[4]: i32;
 
+// noise_cfg[0..4]: 0: ep_seed, 1: sensor_noise_q (Q12 depth & shade jitter), 2: wind_gust_q (Q16 m/s^2), 3: cam_jitter_bam
+input buffer noise_cfg[4]: i32;
+
 // First-person eye outputs (16 x 12 = 192 rays)
 output buffer eye_depth[192]: i32;
 output buffer eye_mat[192]: i32;
@@ -69,6 +72,26 @@ inline fn q16_mul(a: i32, b: i32) -> i32 {
 
 inline fn q14_to_q16(v: i32) -> i32 {
     v << 2
+}
+
+// Deterministic counter-based Murmur3 fmix32 hash keyed on (seed, tick, channel_id).
+// 100% bit-exact, replayable across snapshots, 0 FP, 0 DIV.
+fn hash3(seed: i32, tick: i32, chan: i32) -> i32 {
+    let mut h: i32 = seed ^ (tick * -1640531527) ^ (chan * 16777619);
+    h = h ^ (h >>> 16);
+    h = h * -2048144789; // 0x85ebca6b
+    h = h ^ (h >>> 13);
+    h = h * -1028477387; // 0xc2b2ae35
+    h ^ (h >>> 16)
+}
+
+// Zero-mean deterministic integer jitter in [-amp, +amp].
+fn zero_mean_jitter(seed: i32, tick: i32, chan: i32, amp: i32) -> i32 {
+    if amp <= 0 {
+        return 0;
+    }
+    let u: i32 = (hash3(seed, tick, chan) >>> 16) - 32768;
+    i32((i64(u) * i64(amp)) >> 15)
 }
 
 fn vec3_norm_q16(x: i32, y: i32, z: i32) -> i32 {
@@ -105,7 +128,7 @@ export fn reset_world() {
     world_state[24] = 0;
     world_state[25] = 0;
     world_state[26] = 0;
-    world_state[27] = 0;
+    world_state[27] = perturb_cfg[0];
     update_eval_metrics();
 }
 
@@ -170,7 +193,8 @@ export fn step_physics() -> i32 {
     let mut vz: i32 = world_state[5];
 
     let grav_y: i32 = world_state[16];
-    let wind_x: i32 = world_state[17];
+    let gust_x: i32 = zero_mean_jitter(noise_cfg[0], world_state[22], 0x77696E64, noise_cfg[2]);
+    let wind_x: i32 = world_state[17] + gust_x;
     let rest: i32 = world_state[18];
     let drag: i32 = world_state[19];
     let mut bounces: i32 = world_state[23];
@@ -542,7 +566,10 @@ fn trace_ray(
 
 // Render 16x12 first-person raycast eye view + honest proprioception.
 export fn render_eyes() -> i32 {
-    let cam_yaw: i32 = world_state[20] + perturb_cfg[1]; // hidden cam offset applied to eye rays
+    let ep_seed: i32 = noise_cfg[0];
+    let sensor_amp: i32 = noise_cfg[1];
+    let cam_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], 0x63616D, noise_cfg[3]);
+    let cam_yaw: i32 = world_state[20] + perturb_cfg[1] + cam_jit; // hidden cam offset + aleatoric jitter
     let sy: i32 = q14_to_q16(sin_c1_q14(cam_yaw));
     let cy: i32 = q14_to_q16(cos_c1_q14(cam_yaw));
 
@@ -575,6 +602,12 @@ export fn render_eyes() -> i32 {
                 0,
                 &mut eye_depth, &mut eye_mat, &mut eye_shade, pix
             );
+            if sensor_amp > 0 {
+                let d_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], pix, sensor_amp);
+                let s_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], pix + 256, sensor_amp >> 4);
+                eye_depth[pix] = max(64, eye_depth[pix] + d_jit);
+                eye_shade[pix] = max(0, min(255, eye_shade[pix] + s_jit));
+            }
             if mat == 4 {
                 ball_rays += 1;
                 if eye_depth[pix] < min_ball_d {

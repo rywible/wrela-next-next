@@ -1,8 +1,52 @@
 use wrela_runtime::env3d::{
     extract_ray_centroids, AgentAction, CurtainMode, EpisodeConfig, InnerSimParams,
-    InnerWrelaComputer, PerturbationConfig, World3DHost,
+    InnerWrelaComputer, NoiseConfig, PerturbationConfig, World3DHost,
 };
 use wrela_runtime::WrelaEngine;
+
+#[test]
+fn counter_based_aleatoric_noise_is_bit_exact_replayable_and_seed_sensitive() {
+    let engine = WrelaEngine::new().expect("engine init");
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).expect("host init");
+
+    let ep_a = EpisodeConfig {
+        noise: NoiseConfig {
+            ep_seed: 12345,
+            sensor_noise_q: 350,
+            wind_gust_q: 49152,
+            cam_jitter_bam: 180,
+        },
+        ..EpisodeConfig::default()
+    };
+    let obs_a0 = host.reset(ep_a, PerturbationConfig::default()).unwrap();
+    let snap = host.snapshot_state().unwrap();
+    let mut obs_a1 = obs_a0.clone();
+    for _ in 0..12 {
+        obs_a1 = host.step(AgentAction::default()).unwrap();
+    }
+    let h_a = host.state_hash().unwrap();
+
+    // Restore snapshot -> counter-based fmix32 noise replays BIT-IDENTICALLY!
+    host.restore_state(&snap).unwrap();
+    let mut obs_replay = obs_a0.clone();
+    for _ in 0..12 {
+        obs_replay = host.step(AgentAction::default()).unwrap();
+    }
+    assert_eq!(host.state_hash().unwrap(), h_a);
+    assert_eq!(obs_replay.eye_depth, obs_a1.eye_depth);
+    assert_eq!(obs_replay.eye_shade, obs_a1.eye_shade);
+
+    // Different seed -> genuinely different aleatoric jitter trajectory
+    let mut ep_b = ep_a;
+    ep_b.noise.ep_seed = 99999;
+    host.reset(ep_b, PerturbationConfig::default()).unwrap();
+    let mut obs_b1 = obs_a0;
+    for _ in 0..12 {
+        obs_b1 = host.step(AgentAction::default()).unwrap();
+    }
+    assert_ne!(host.state_hash().unwrap(), h_a);
+    assert_ne!(obs_b1.eye_depth, obs_a1.eye_depth);
+}
 
 #[test]
 fn outer_world3d_renders_rays_physics_and_nested_inner_sim_matches_outer_room() {
