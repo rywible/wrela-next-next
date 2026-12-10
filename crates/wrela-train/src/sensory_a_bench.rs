@@ -332,6 +332,7 @@ pub fn run_milestone6_benchmark(
             (ep.wind_x as f32 / 65536.0) / 3.0,
             (ep.goal_x as f32 / 65536.0) / 2.0,
             (ep.goal_z as f32 / 65536.0 - 5.0) / 2.0,
+            (ep.gravity_y as f32 / 65536.0 + 9.6) / 1.5, // [M6-1] predict gravity_y strictly from eyes (zero oracle!)
         ]);
     }
 
@@ -372,7 +373,7 @@ pub fn run_milestone6_benchmark(
             let cfg = ModelConfig {
                 in_dim: 16,
                 hidden_dim: 64,
-                out_dim: 5,
+                out_dim: 6,
                 max_ticks: 4,
                 min_ticks: 4,
                 quant_mode: qmode,
@@ -409,12 +410,13 @@ pub fn run_milestone6_benchmark(
                             haz_rej[si] += 1;
                         }
                     } else {
-                        // Commit to throwing using calibrated inner `.Wrela` sim with inferred ball mass!
+                        // Commit to throwing using calibrated inner `.Wrela` sim with inferred ball mass & gravity!
+                        let est_grav = (o.y[5] * 1.5 - 9.6).clamp(-12.0, -7.5);
                         let sp = InnerSimParams {
-                            gravity_y: ep.gravity_y,
+                            gravity_y: (est_grav * 65536.0) as i32,
                             wind_x: ((o.y[2] * 3.0).clamp(-3.5, 3.5) * 65536.0) as i32,
-                            restitution_q16: ep.restitution_q16,
-                            drag_q16: ep.drag_q16,
+                            restitution_q16: 49152,
+                            drag_q16: 65208,
                             goal_x: ((o.y[3] * 2.0).clamp(-2.0, 2.0) * 65536.0) as i32,
                             goal_z: ((o.y[4] * 2.0 + 5.0).clamp(3.2, 6.8) * 65536.0) as i32,
                             goal_radius: ep.goal_radius,
@@ -538,7 +540,7 @@ pub fn run_milestone6_benchmark(
                         let dp = host.drone_proprio()?;
                         let ax = (((safe_side_x - dp.pos[0] as f32 / 65536.0) * 30.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
                             .clamp(-30.0, 30.0) * 65536.0) as i32;
-                        let ay = (((1.10 - dp.pos[1] as f32 / 65536.0) * 30.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+                        let ay = (((1.48 - dp.pos[1] as f32 / 65536.0) * 30.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
                             .clamp(-30.0, 30.0) * 65536.0) as i32;
                         let az = (((2.95 - dp.pos[2] as f32 / 65536.0) * 28.0
                             - dp.vel[2] as f32 / 65536.0 * 7.5)

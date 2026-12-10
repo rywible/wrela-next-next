@@ -703,3 +703,50 @@ fn inject_drone_perturbation_mutates_live_mirror_rays_without_reset() {
     );
     assert_eq!(dp1.code_len, dp0.code_len, "mid-episode bend must not reset state");
 }
+
+#[test]
+fn echo_ring_detects_solid_console_housing_aabb() {
+    use wrela_runtime::env3d::{DroneAction, DronePerturbation};
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+    let ep = EpisodeConfig {
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+
+    // Fly drone directly in front of the computer console (x = -1.75m, y = 1.40m, z = 1.00m)
+    let mut last_o = None;
+    for _ in 0..35 {
+        let dp = host.drone_proprio().unwrap();
+        let ax = (((-1.75 - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let ay = (((1.40 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let az = (((1.00 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let (o, _, _) = host
+            .step_drone(
+                &engine,
+                DroneAction {
+                    thrust_x_q16: ax,
+                    thrust_y_q16: ay,
+                    thrust_z_q16: az,
+                    ..DroneAction::default()
+                },
+            )
+            .unwrap();
+        last_o = Some(o);
+    }
+    let o = last_o.unwrap();
+    let front_m = o.echo_ring[0] as f32 / 4096.0;
+    assert!(
+        (front_m - 1.0).abs() < 0.20,
+        "forward echo sector[0] must hit console housing at z=2.0m (~1.0m ahead), not far wall (7.0m); got {front_m:.3} m"
+    );
+}

@@ -239,19 +239,19 @@ Strictly local non-visual senses added to `worlds/world3d.Wrela` (`wrelac --audi
 
 ### Task 6A — Hidden Mass (`0.5×/1.0×/2.0×`) + Contact-Taste (`Safe` vs `Sour/Bitter -2 Hazard`)
 
-Visually identical balls (verified 100% bit-identical `eye_mat`/`eye_depth`/`eye_shade`); `taste_out` is strictly `[0,0,0,0]` in open air and `grab_mass_q16` is strictly `0` unless physically grabbed.
+Visually identical balls (verified 100% bit-identical `eye_mat`/`eye_depth`/`eye_shade`); `taste_out` is strictly `[0,0,0,0]` in open air, `grab_mass_q16` is strictly `0` unless physically grabbed, and `gravity_y` is predicted strictly by the model (`out_dim = 6`, zero oracle physics copied into `InnerSimParams`):
 
 | Model | Touch+Taste | ChemAcc % | Mass MAE | Haz Reject % | Safe Hit % | Net Utility (`+1 / -2 / 0`) |
 |---|---|---:|---:|---:|---:|---:|
-| FP32 Baseline (`H=64`) | **ON** | **100.0%** | **0.021** | **100.0%** | **100.0%** | **`+0.417`** |
-| FP32 Baseline (`H=64`) | OFF | 58.3% | 0.707 | 100.0% | 0.0% | `+0.000` |
-| FP32 Baseline (`H=64`) | SCRAMBLED | 51.4% | 0.725 | 100.0% | 0.0% | `+0.000` |
-| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **0.039** | **100.0%** | **100.0%** | **`+0.417`** |
-| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 58.3% | 0.688 | 100.0% | 0.0% | `+0.000` |
-| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 55.6% | 0.677 | 100.0% | 0.0% | `+0.000` |
-| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | 0.151 | **100.0%** | **76.7%** | **`+0.125`** |
-| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 40.3% | 0.602 | 16.7% | 40.0% | `-1.028` |
-| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 36.1% | 0.688 | 45.2% | 16.7% | `-0.819` |
+| FP32 Baseline (`H=64`) | **ON** | **100.0%** | **0.017** | **100.0%** | **96.7%** | **`+0.375`** |
+| FP32 Baseline (`H=64`) | OFF | 58.3% | 0.734 | 100.0% | 0.0% | `+0.000` |
+| FP32 Baseline (`H=64`) | SCRAMBLED | 58.3% | 0.700 | 100.0% | 3.3% | `+0.014` |
+| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **0.038** | **100.0%** | **100.0%** | **`+0.417`** |
+| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 58.3% | 0.619 | 100.0% | 0.0% | `+0.000` |
+| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 58.3% | 0.767 | 100.0% | 0.0% | `+0.000` |
+| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | 0.089 | **100.0%** | **73.3%** | **`+0.083`** |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 47.2% | 0.687 | 35.7% | 26.7% | `-0.972` |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 47.2% | 0.679 | 40.5% | 20.0% | `-0.917` |
 
 ### Task 6B — Occluded Fire Avoidance (`-2` Burn) + Thermal Convection Updraft Inner-Sim Synthesis
 
@@ -295,19 +295,19 @@ Extended `worlds/world3d.Wrela` (`wrelac --audit` PASS: `18,398 B`, `27 funcs`, 
 
 ### Task 7B — Pitch-Dark / Smoke Room 360° Active Echolocation (`echo_ring[16]`) + Stereo Smell Plume (`smell_out[4]`)
 
-Optical `smoke_blind = 1` zeroes all 192 RGB/depth vision pixels; drone navigates around an unlit barrier using only 360° active ToF echo sweeps and locates an upwind odor source + wind direction from 2-nostril stereo plume gradients:
+Optical `smoke_blind = 1` zeroes all 192 RGB/depth vision pixels; `render_echo_ring()` intersects room walls, solid barrier AABB, solid console housing AABB, and the ball; the drone physically flies forward through the chosen lane (`x = ±1.15 m → z = 2.65 m`) verifying physical barrier clearance (`z > 2.35 m`, `0` hull bumps):
 
 | Model | Echo+Smell | Dark Nav Clear % | Wind Dir Acc % | Odor Source MAE (m) |
 |---|---|---:|---:|---:|
-| **FP32 Baseline (`H=64`)** | **ON** | **100.0%** | **100.0%** | **0.042** |
-| FP32 Baseline (`H=64`) | OFF | 51.4% | 54.2% | 0.741 |
-| FP32 Baseline (`H=64`) | SCRAMBLED | 45.8% | 47.2% | 1.001 |
-| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **100.0%** | **0.180** |
-| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 48.6% | 37.5% | 0.740 |
-| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 54.2% | 48.6% | 0.887 |
-| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **94.4%** | 0.481 |
-| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 48.6% | 62.5% | 0.763 |
-| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 51.4% | 48.6% | 0.958 |
+| **FP32 Baseline (`H=64`)** | **ON** | **100.0%** | **100.0%** | **0.045** |
+| FP32 Baseline (`H=64`) | OFF | 51.4% | 45.8% | 0.738 |
+| FP32 Baseline (`H=64`) | SCRAMBLED | 47.2% | 47.2% | 0.954 |
+| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **100.0%** | **0.130** |
+| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 48.6% | 45.8% | 0.743 |
+| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 43.1% | 38.9% | 0.937 |
+| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **95.8%** | 0.423 |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 48.6% | 54.2% | 0.795 |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 40.3% | 45.8% | 0.939 |
 
 ### Task 7C — Active Local Vector-Field Mapping (`field_out[9]`) -> Structural `.Wrela` Equation Synthesis
 
@@ -354,43 +354,53 @@ Exported the trained Task 7C multi-modal active-field-mapping Ternary policy (`i
 
 ---
 
-## Milestone 8 — True Two-Timescale Closed-Loop Embodied Neural Control (Zero PD / Zero Waypoints at Test Time)
+## Milestone 8 — True Two-Timescale Closed-Loop Embodied Neural Control & Modular 3-Skill Quantized Bank (Zero PD / Zero Waypoints / Zero Global Pos)
 
-Replaced Milestone 5's 1-shot open-loop perception + hand-coded PD state machine with a two-timescale closed-loop neural controller (`crates/wrela-train/src/closed_loop_bench.rs`):
-- **Fast Inner Loop (`motor_net`, 32 Hz every physics tick):** `in=32` strictly local live senses (unified 16×12 eye target ray, live third-person mirror stylus-bend rays, tactile `touch_out`, 6-face hull thermal skin + `dT/dx, dT/dz`, 360° `echo_ring`, rendered-eye floor altitude proxy, honest chassis `vel`/`yaw`/`holding`, active subgoal; **ZERO oracle coordinates, ZERO global `(x,y,z)`**) → raw continuous 5D physical commands `(thrust_x, thrust_y, thrust_z, d_yaw, grab)` directly every tick (`H=96`, `max_ticks=3`, trained via 3-iteration stratified on-policy **DAgger** with STE best-checkpoint tracking).
-- **Slow Outer Loop (`cortex_net`, event-driven with `VecSD` + adaptive thinking ticks):** Estimates room physics from passive eyes + mirror, monitors live `code_buf` for real physical typos (issuing `BKSP` repair subgoals), triggers in-process `wrelac` when `motor_net` physically collides with `RUN`, and plans target release velocities in the compiled inner simulator.
-- **Hard Zero-Cheat Test Contract:** At test time, `reactive_teacher_action`, PD controllers, hardcoded room waypoints, and hand-coded fire avoidance are **100% absent** from `run_learned_episode` (`./target/release/wrela-bench 3 --milestone8`, `seeds = [101, 138, 175]`, 36 held-out episodes/model/test).
+Replaced Milestone 5's 1-shot open-loop perception + hand-coded PD state machine with a two-timescale closed-loop neural architecture (`crates/wrela-train/src/closed_loop_bench.rs`):
+- **Monolithic 32 Hz `motor_net` (`H=96`, 32-dim local obs)** retained for honest side-by-side comparison.
+- **Modular 3-Skill Closed-Loop Bank (`H=128`, `max_ticks=3`, 3 compact `2 KB` SIMD128 skills switched strictly by slow `cortex_net`'s subgoal):**
+  1. `skill_type` (`PressKey`): visual keycap servoing + live chase-mirror bend compensation + retract
+  2. `skill_grab` (`GrabBall`): room transit + live 6-face thermal fire bypass + ball homing + physical grab
+  3. `skill_throw` (`ThrowBall`): 3D velocity matching + physical momentum release
+- **Hard Zero-Cheat Test Contract (Post-Audit Verified):** Zero `pd_thrusters`, zero hardcoded room waypoints, zero hand-coded fire avoidance, and **zero global `dp.pos`** anywhere in the learned agent (even inner-sim throw planning uses strictly local `estimate_local_pos_q16` from `echo_ring` + rendered floor eye rays). Reports both overall `Burn-Free %` AND **`Transit Burn-Free %` (`TransBF%`, burn-free GIVEN `compile_ok`)**. (`./target/release/wrela-bench 3 --milestone8`, `seeds = [101, 138, 175]`, 36 held-out episodes/controller/test).
 
 ### Test 8A — Live Mid-Flight Fire Avoidance (Fire Directly on Keypad → Ball Line)
 
-| Controller | Burn-Free % | Comp OK % | Ball Grab % | Goal Hit % | Mean Err (m) |
-|---|---:|---:|---:|---:|---:|
-| Classical PD Upper Bound (Hand-Coded) | 100.0% | 100.0% | 100.0% | 80.6% | 0.669 |
-| 1-Shot Open-Loop Control (Milestone 5 Style) | **0.0%** | 100.0% | 0.0% | 0.0% | 4.083 |
-| **Learned Closed-Loop FP32 (`H=96`, DAgger)** | **100.0%** | **83.3%** | **69.4%** | **27.8%** | **2.858** |
-| **Learned Closed-Loop Ternary (`1.58 b/e + VecSD, H=96`)** | **100.0%** | **47.2%** | 0.0% | 0.0% | 3.909 |
-| Learned Closed-Loop `W(F4)` (`0.6875 b/e + VecSD, H=96`) | **100.0%** | 2.8% | 0.0% | 0.0% | 4.083 |
+| Controller | Burn-Free % | Transit BF % | Comp OK % | Ball Grab % | Goal Hit % | Mean Err (m) |
+|---|---:|---:|---:|---:|---:|---:|
+| Classical PD Upper Bound (Hand-Coded) | 100.0% | 100.0% | 100.0% | 100.0% | 88.9% | 0.549 |
+| 1-Shot Open-Loop Control (Milestone 5 Style) | **0.0%** | **0.0%** | 100.0% | 0.0% | 0.0% | 4.083 |
+| Monolithic Closed-Loop FP32 (`H=96`, DAgger) | 100.0% | 100.0% | 94.4% | 94.4% | 69.4% | 1.107 |
+| Monolithic Closed-Loop Ternary (`1.58 b/e, H=96`) | 100.0% | 100.0% | 41.7% | 41.7% | 19.4% | 3.590 |
+| **Modular 3-Skill FP32 (`H=128`, DAgger)** | **100.0%** | **100.0%** | **94.4%** | **94.4%** | **83.3%** | **0.836** |
+| **Modular 3-Skill Ternary (`1.58 b/e + VecSD, H=128`)** | **100.0%** | **100.0%** | **88.9%** | **88.9%** | **77.8%** | **0.952** |
+| **Modular 3-Skill `W(F4)` (`0.6875 b/e + VecSD, H=128`)** | **100.0%** | **100.0%** | **33.3%** | **33.3%** | **22.2%** | **3.180** |
 
 ### Test 8B — Mid-Episode Sudden Stylus Bend Recovery (Injected Live Mid-Poke After Key 2)
 
 | Controller | Comp OK % | Avg `BKSP`/ep | Ball Grab % | Goal Hit % | Mean Err (m) |
 |---|---:|---:|---:|---:|---:|
-| Classical PD Upper Bound (Hand-Coded) | 100.0% | 0.00 | 91.7% | 91.7% | 0.764 |
+| Classical PD Upper Bound (Hand-Coded) | 100.0% | 0.00 | 91.7% | 91.7% | 0.681 |
 | 1-Shot Open-Loop Control (Milestone 5 Style) | **0.0%** | 0.00 | 0.0% | 0.0% | 4.395 |
-| **Learned Closed-Loop FP32 (`H=96`, DAgger)** | **72.2%** | 0.00 | **47.2%** | **25.0%** | **3.303** |
-| **Learned Closed-Loop Ternary (`1.58 b/e + VecSD, H=96`)** | **44.4%** | **2.28** | 0.0% | 0.0% | 4.010 |
-| Learned Closed-Loop `W(F4)` (`0.6875 b/e + VecSD, H=96`) | 0.0% | 2.31 | 0.0% | 0.0% | 4.395 |
+| Monolithic Closed-Loop FP32 (`H=96`, DAgger) | 55.6% | 0.03 | 52.8% | 38.9% | 2.654 |
+| Monolithic Closed-Loop Ternary (`1.58 b/e, H=96`) | 36.1% | 1.19 | 30.6% | 0.0% | 4.272 |
+| **Modular 3-Skill FP32 (`H=128`, DAgger)** | **69.4%** | 0.00 | **61.1%** | **61.1%** | **1.853** |
+| **Modular 3-Skill Ternary (`1.58 b/e + VecSD, H=128`)** | **66.7%** | 0.00 | **55.6%** | **50.0%** | **2.111** |
+| **Modular 3-Skill `W(F4)` (`0.6875 b/e + VecSD, H=128`)** | **27.8%** | **0.61** | **22.2%** | **22.2%** | **3.495** |
 
-### Test 8C — Full Pure-WASM Closed-Loop Stack (`world3d.wasm` + SIMD128 Ternary `motor_policy.wasm` + Live `wrelac`)
+### Test 8C — Full Pure-WASM 3-Skill Closed-Loop Stack (`world3d.wasm` + `skill_{type,grab,throw}.wasm` + Live `wrelac`)
 
-- **Exported `motor_policy.wasm`:** `2,038 B` WASM code (`table = 4,864 B`), compiles in **`6.49 ms`**, **`audit_0FP_0DIV_0IMP = true`** (`0` FP ops, `0` DIV/REM, `0` imports).
-- **Bit-Exact Parity:** **`max_abs_lsb_diff = 0`** verified across **`4,560` live closed-loop ticks** against the Rust Q16 reference.
-- **Live Pure-WASM Episodes:** `compiled = 3/6 (50.0%)`, `burn_free = 6/6 (100.0%)`, `goal_hit = 0/6` (0 PD scripts, 0 waypoints).
-- **1-Core Throughput:** **`121,398 ticks/s`** standalone `motor_policy.wasm` (`8.24 µs/tick`, **3,793×** faster than 32 Hz real time) and **`10,611 ticks/s`** full closed-loop stack (`world3d.wasm` + `motor_policy.wasm` + live mirror/thermal/echo, **331×** faster than 32 Hz real time on 1 CPU core).
+- **Exported Pure-WASM Skill Bank:** `skill_type.wasm` (`2,032 B`), `skill_grab.wasm` (`2,032 B`), `skill_throw.wasm` (`2,032 B`) — **`6,096 B`** total WASM (`tables = 3 × 7,488 B`), compiles in **`17.74 ms`**, **`all_audit_0FP_0DIV_0IMP = true`** (`0` FP ops, `0` DIV/REM, `0` imports).
+- **Bit-Exact Parity:** **`max_abs_lsb_diff = 0`** verified across **`3,721` live closed-loop ticks** against Rust Q16 reference.
+- **Live Pure-WASM End-to-End Episodes (Test 8A):** **`compiled = 11/12 (91.7%)`**, **`burn_free = 12/12 (100.0%)`**, **`grabbed = 11/12 (91.7%)`**, **`goal_hit = 9/12 (75.0%)`** (zero PD, zero waypoints, zero global pos!).
+- **1-Core Throughput:** **`79,755 ticks/s`** standalone WASM skill (`12.5 µs/tick`, **2,492×** real time) and **`7,153 ticks/s`** full closed-loop stack (`world3d.wasm + skill_*.wasm`, **224×** faster than 32 Hz real time on 1 CPU core).
+- **Visual Storyboard & Live Browser Viewer (`--render-stills`):**
+  - 6 `960x540` Pure-WASM stills (`renders/m8_storyboard/{01_observe..06_throw_goal}.png`) + `3×2` contact sheet (`renders/m8_storyboard/storyboard_m8.png`) + Test 8B recovery still (`renders/m8_storyboard/test8b_bend_recovery.png`), all verified `0 LSB diff` and visually inspected.
+  - Standalone Pure-WASM browser viewer (`viewer/index.html` + `viewer/viewer.js` + `viewer/wasm/{world3d,skill_type,skill_grab,skill_throw}.wasm` + `viewer/wasm/tables.json`) executing all 4 compiled `.wasm` modules live at 32 FPS.
 
 **Honest takeaway:**
-- Removing all PD scripts and waypoints proves genuine closed-loop neural capability that 1-shot open-loop fundamentally cannot perform: live mid-flight thermal fire avoidance jumps from `0.0%` → **`100.0%` Burn-Free** across all three learned architectures, and mid-episode sudden stylus bend recovery jumps from `0.0%` → **`72.2%` Compile OK** (FP32, `25.0%` end-to-end physical throws) and **`44.4%` Compile OK** with **`2.28` live physical `BKSP` typo repairs/ep** (1.58-bit Ternary + `VecSD`), running bit-exact (`0 LSB diff`) in pure WASM at **`10.6k` full-loop ticks/s** on 1 core.
-- **Real quantization bottleneck exposed:** Packing all 4 continuous 5D motor regimes (millimeter 20-key poking + live mirror compensation + thermal fire bypass + ball grab & velocity-matched release) into a single `H=96` sub-2-bit network leaves a clear gap vs. FP32 (`69.4%` vs `0.0%` Grab for Ternary/`W(F4)`, and `2.8%` vs `83.3%` Compile OK for `0.6875 b/e` `W(F4)`). Closing this remaining gap honestly points to either modular quantized motor skills (separate compact `2 KB` WASM policies for typing / transit-grab / throw switched by `cortex_net`), wider `H >= 256` networks, or on-policy RL fine-tuning beyond DAgger.
+- Eliminating cross-mode gradient interference via **Modular 3-Skill Closed-Loop Quantized Control (`H=128`)** lifted 1.58-bit Ternary from `19.4%` → **`77.8%` Goal Hit** on Test 8A (within `5.5 pp` of FP32 `83.3%`) and `0.0%` → **`50.0%` Goal Hit** on Test 8B, and lifted sub-1-bit `W(F4)` (`0.6875 b/e`) from `0.0%` → **`22.2%` end-to-end physical Goal Hits** on both Test 8A and Test 8B — culminating in **`9/12 (75.0%)` live Pure-WASM end-to-end physical Goal Hits at `0 LSB diff`**!
+- Sub-1-bit `W(F4)` (`0.6875 b/e`) still trails 1.58-bit Ternary on millimeter keycap poking (`33.3%` vs `88.9%` Comp OK) at `H=128`, confirming a real bitrate-vs-precision frontier for continuous closed-loop control.
 
 
 

@@ -1302,6 +1302,12 @@ impl World3DHost {
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)
     }
 
+    /// Read raw `world_state[0..64]` strictly for host-side visualization / storyboard rendering
+    /// (NEVER passed to agent policies!).
+    pub fn host_world_state_for_rendering(&self) -> Result<Vec<i32>, String> {
+        self.cart.read_i32_buffer("world_state")
+    }
+
     /// Read the exact tokens currently in `state buffer code_buf[0..code_len]` that were
     /// physically typed via 3D stylus-keycap AABB collisions.
     pub fn read_physical_code_buf(&self) -> Result<Vec<i32>, String> {

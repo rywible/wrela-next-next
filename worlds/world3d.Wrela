@@ -620,6 +620,25 @@ export fn step_physics() -> i32 {
                 if dvz < 0 { bump_z = 0 - dvz; dvz = 0 - (dvz >> 1); }
             }
         }
+        // Solid barrier AABB collision for drone body (world_state[9..13]: bx0, bx1, by1, bz0)
+        let d_by1: i32 = world_state[11];
+        if d_by1 > 0 && world_state[10] > world_state[9] {
+            let dbx0: i32 = world_state[9] - DRONE_R;
+            let dbx1: i32 = world_state[10] + DRONE_R;
+            let dby1: i32 = d_by1 + DRONE_R;
+            let dbz0: i32 = world_state[12] - DRONE_R;
+            let dbz1: i32 = world_state[12] + 26214 + DRONE_R;
+            if dx_p > dbx0 && dx_p < dbx1 && dy_p < dby1 && dz_p > dbz0 && dz_p < dbz1 {
+                let dbz_mid: i32 = world_state[12] + 13107;
+                if dz_p < dbz_mid {
+                    dz_p = dbz0;
+                    if dvz > 0 { bump_z = 0 - dvz; dvz = 0 - (dvz >> 1); }
+                } else {
+                    dz_p = dbz1;
+                    if dvz < 0 { bump_z = 0 - dvz; dvz = 0 - (dvz >> 1); }
+                }
+            }
+        }
 
         // Rigid front stylus tip derived strictly from body pose + NUB_LEN + hidden nub_offset
         let sy_d: i32 = q14_to_q16(sin_c1_q14(dyaw));
@@ -1549,6 +1568,14 @@ export fn render_echo_ring() -> i32 {
                 world_state[9], world_state[10], 0, by1, world_state[12], world_state[12] + 26214
             );
             if tb < best_t { best_t = tb; }
+        }
+        // Solid computer console housing AABB ([-2.85, -0.65] x [0.55, 3.15] x [2.00, 2.25])
+        if is_d != 0 && oy >= 36045 && oy <= 206438 {
+            let tc: i32 = ray_aabb_t(
+                ox, oy, oz, idx, 134217728, idz,
+                -186778, -42598, 36045, 206438, KP_Z_BACK, 147456
+            );
+            if tc < best_t { best_t = tc; }
         }
         // Ball sphere echo
         let ocx: i32 = ox - world_state[0];

@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wrela Pure-WASM Closed-Loop Embodied Viewer (Milestone 8)</title>
+  <style>
+    :root {
+      --bg: #0c1018;
+      --panel: #141b27;
+      --border: #253147;
+      --text: #e4ecf7;
+      --muted: #8ea0bc;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    header {
+      width: 980px;
+      max-width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 15px;
+      color: var(--accent);
+    }
+    .badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--ok);
+      color: var(--ok);
+      background: rgba(34, 197, 94, 0.12);
+    }
+    .controls {
+      width: 980px;
+      max-width: 100%;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+    }
+    button {
+      background: #1e293b;
+      color: var(--text);
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #29384f; border-color: var(--accent); }
+    button.active { background: #0369a1; border-color: var(--accent); }
+    button.danger { border-color: #ef4444; color: #fca5a5; }
+    .status-line {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .stage {
+      width: 980px;
+      max-width: 100%;
+      display: grid;
+      grid-template-columns: 640px 328px;
+      gap: 12px;
+    }
+    canvas {
+      display: block;
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .side {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    .card-title {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .codebuf {
+      font-size: 12px;
+      color: #a5f3fc;
+      background: #090d14;
+      border: 1px solid #1e293b;
+      border-radius: 4px;
+      padding: 6px;
+      min-height: 28px;
+      word-break: break-all;
+    }
+    .hud-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      font-size: 11px;
+      margin-top: 6px;
+    }
+    .kv { background: #0d131f; padding: 4px 6px; border-radius: 4px; border: 1px solid #1e293b; }
+    .kv span { color: var(--muted); }
+    .kv b { color: var(--text); float: right; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Wrela Pure-WASM Closed-Loop 3-Skill Viewer (world3d.wasm + skill_{type,grab,throw}.wasm)</h1>
+    <div id="auditBadge" class="badge">0 FP · 0 DIV · 0 IMPORTS · 32 Hz</div>
+  </header>
+
+  <div class="controls">
+    <button id="btnPlay" class="active">Pause</button>
+    <button id="btnStep">Step 1 Tick</button>
+    <button id="btnReset">Reset Seed</button>
+    <button id="btnBend" class="danger">Inject Mid-Episode Bend</button>
+    <button id="btnFire">Toggle Fire</button>
+    <div id="statusLine" class="status-line">Loading pure-WASM modules...</div>
+  </div>
+
+  <div class="stage">
+    <canvas id="roomCanvas" width="640" height="540"></canvas>
+    <div class="side">
+      <div class="card">
+        <div class="card-title"><span>16×12 First-Person Eye View</span><span id="eyeLabel">live eye_mat</span></div>
+        <canvas id="eyeCanvas" width="310" height="118"></canvas>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>16×12 Chase Mirror View</span><span id="mirrorLabel">live mirror_mat</span></div>
+        <canvas id="mirrorCanvas" width="310" height="118"></canvas>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>6-Face Thermal Skin + 360° Echo Radar</span><span id="skillLabel">skill_type.wasm</span></div>
+        <canvas id="hudCanvas" width="310" height="110"></canvas>
+        <div class="card-title" style="margin-top:6px;"><span>Physical Keypad code_buf</span><span id="compileLabel">IDLE</span></div>
+        <div id="codeBuf" class="codebuf">(empty)</div>
+        <div class="hud-grid">
+          <div class="kv"><span>Tick</span><b id="hudTick">0</b></div>
+          <div class="kv"><span>Burn Ticks</span><b id="hudBurn">0</b></div>
+          <div class="kv"><span>Subgoal</span><b id="hudPhase">TYPING</b></div>
+          <div class="kv"><span>Goal Status</span><b id="hudGoal">OPEN</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="viewer.js"></script>
+</body>
+</html>

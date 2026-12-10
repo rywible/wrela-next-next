@@ -195,12 +195,15 @@ fn observe_task7b(
 ) -> Result<Vec<f32>, String> {
     host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())?;
     let mut feat = Vec::with_capacity(40);
-    // Sample 360-deg echo ring & stereo smell at 2 short lateral hover probes (x=-1.1m, x=+1.1m, z=1.1m)
+    // Sample 360-deg echo ring & stereo smell at 2 short lateral hover probes (x=-1.1m, x=+1.1m, y=0.28m, z=1.1m)
+    // Low altitude y=0.28m keeps echo & flight clear of the wall-mounted console (y>=0.55m) while facing the floor-to-2.5m barrier!
     for &wx in &[-1.10f32, 1.10f32] {
         let mut last_o = None;
-        for _ in 0..20 {
+        for _ in 0..24 {
             let dp = host.drone_proprio()?;
             let ax = (((wx - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+                .clamp(-30.0, 30.0) * 65536.0) as i32;
+            let ay = (((0.28 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
                 .clamp(-30.0, 30.0) * 65536.0) as i32;
             let az = (((1.10 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
                 .clamp(-30.0, 30.0) * 65536.0) as i32;
@@ -208,6 +211,7 @@ fn observe_task7b(
                 engine,
                 DroneAction {
                     thrust_x_q16: ax,
+                    thrust_y_q16: ay,
                     thrust_z_q16: az,
                     ..DroneAction::default()
                 },
@@ -561,11 +565,58 @@ pub fn run_milestone7_benchmark(
             let mut m = RecurrentModel::new(cfg, seed + 1801);
             train_supervised(&mut m, &x7b_tr, &y7b_tr, 70, 16, 0.006, seed + 1801);
             for si in 0..3 {
-                for (ei, &(ep, block_left)) in test7b.iter().enumerate() {
+                for (ei, &(ep, _block_left)) in test7b.iter().enumerate() {
                     let o = m.forward_with_budget(&x7b_te[si][ei], None, None);
-                    // Physically check whether chosen corridor side clears the barrier in darkness!
+                    // [M7-2] Physically fly the drone forward through the chosen side (x = +/-1.15m -> z = 2.65m)
+                    // inside world3d.wasm with smoke_blind=true and verify physical clearance (z > 2.35m, 0 bumps)!
                     let chose_right = o.y[0] >= 0.0;
-                    if chose_right == block_left {
+                    let lane_x = if chose_right { 1.15f32 } else { -1.15f32 };
+                    host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())?;
+                    // Stage 1: align laterally & low (y=0.28m, z=1.15m) before advancing through barrier plane
+                    for _ in 0..22 {
+                        let dp = host.drone_proprio()?;
+                        let ax = (((lane_x - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let ay = (((0.28 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let az = (((1.15 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let _ = host.step_drone(
+                            engine,
+                            DroneAction {
+                                thrust_x_q16: ax,
+                                thrust_y_q16: ay,
+                                thrust_z_q16: az,
+                                ..DroneAction::default()
+                            },
+                        )?;
+                    }
+                    // Stage 2: fly physically forward past barrier at z=2.0m toward z=2.65m!
+                    let mut bumped = false;
+                    let mut max_z = 0.0f32;
+                    for _ in 0..28 {
+                        let dp = host.drone_proprio()?;
+                        let ax = (((lane_x - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let ay = (((0.28 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let az = (((2.65 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
+                            .clamp(-30.0, 30.0) * 65536.0) as i32;
+                        let (ob, dp2, _) = host.step_drone(
+                            engine,
+                            DroneAction {
+                                thrust_x_q16: ax,
+                                thrust_y_q16: ay,
+                                thrust_z_q16: az,
+                                ..DroneAction::default()
+                            },
+                        )?;
+                        if ob.touch[4] != 0 || ob.touch[5] != 0 || ob.touch[6] != 0 {
+                            bumped = true;
+                        }
+                        max_z = max_z.max(dp2.pos[2] as f32 / 65536.0);
+                    }
+                    if !bumped && max_z > 2.35 {
                         nav_ok[si] += 1;
                     }
                     if (o.y[1] >= 0.0) == (ep.wind_x >= 0) {
