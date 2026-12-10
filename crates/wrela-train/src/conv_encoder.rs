@@ -35,8 +35,12 @@ pub fn material_rgb_albedo(mat: i32) -> [f32; 3] {
         10 => [0.99, 0.84, 0.10], // yellow stylus nub tip
         11 => [0.76, 0.34, 0.96], // cam beacon
         12 => [0.68, 0.72, 0.78], // silver mirror bezel / matte panel
-        14 => [0.15, 0.92, 0.42], // monitor OK
-        15 => [0.95, 0.25, 0.25], // monitor ERR
+        14 => [0.15, 0.94, 0.42], // monitor bright green pixel / OK
+        15 => [0.98, 0.45, 0.16], // monitor bright amber/red pixel / ERR
+        16 => [0.94, 0.95, 0.97], // whiteboard clean white surface
+        17 => [0.16, 0.48, 0.98], // whiteboard blue ink (safe/path)
+        18 => [0.96, 0.20, 0.22], // whiteboard red ink (hazard)
+        19 => [0.12, 0.84, 0.36], // whiteboard green ink (target)
         m if (20..40).contains(&m) => [0.40, 0.72, 0.86],
         _ => [0.45, 0.45, 0.45],
     }

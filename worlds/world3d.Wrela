@@ -29,6 +29,14 @@ const KP_Z_FRONT: i32 = 121897;  // 1.86 m front face of keycaps
 const KP_PRESS_Z: i32 = 125174;  // 1.91 m physical trigger depth (+5 cm depression)
 const KP_Z_BACK: i32 = 131072;   // 2.00 m solid console backplate
 
+// Separate physical 16x16 Wall Whiteboard (Milestone 10: [1.00, 2.00] x [1.00, 2.00] x [3.00, 3.16] m)
+const WB_X0: i32 = 65536;        // +1.00 m (width = 1.00 m = 65536 -> exact >> 12 cell map!)
+const WB_X1: i32 = 131072;       // +2.00 m
+const WB_Y0: i32 = 65536;        // +1.00 m (height = 1.00 m = 65536 -> exact >> 12 cell map!)
+const WB_Y1: i32 = 131072;       // +2.00 m
+const WB_Z_FRONT: i32 = 196608;  // +3.00 m front writable surface
+const WB_Z_BACK: i32 = 207094;   // +3.16 m solid whiteboard backing
+
 // Persistent world state (contiguous segment: auto-exports state_ptr, state_len, state_hash)
 // [0..3]   ball x, y, z
 // [3..6]   ball vx, vy, vz
@@ -50,6 +58,9 @@ state buffer world_state[64]: i32;
 
 // Physically typed token buffer (writable ONLY via real 3D nub-keycap AABB collisions!)
 state buffer code_buf[64]: i32;
+
+// Milestone 10: 16x16 Wall Whiteboard (0=white, 1=blue, 2=red, 3=green; writable via stylus contact!)
+state buffer whiteboard[256]: i32;
 
 // Previous first-person eye frame for event-change stream (`eye_event[192]`)
 state buffer prev_eye_depth[192]: i32;
@@ -113,6 +124,16 @@ input buffer sense_cfg2[8]: i32;
 //   9: shadows_enabled (0=off, 1=real hard shadow rays toward unified fire emitter)
 //  10: fovea_yaw_off_bam, 11: fovea_pitch_off_bam
 input buffer optics_cfg[12]: i32;
+
+// Milestone 10 Dual External Working Memory inputs (default all 0 -> 100% M1-M9 backwards-compatible!):
+// monitor_fb[0..32]: 48x16 1-bit pixel display (2 i32 words per row; bit 31-(u&31) of word (v*2 + (u>>5)))
+input buffer monitor_fb[32]: i32;
+// stylus_ink[0..4]:
+//   0: ink_color (0=none, 1=blue, 2=red, 3=green, 4=erase)
+//   1: monitor_bitmap_en (0=legacy M1-M9 solid monitor, 1=readable 48x16 bitmap monitor)
+//   2: whiteboard_en (0=off for M1-M9, 1=separate physical 16x16 Wall Whiteboard)
+//   3: monitor_fg_mat (0 -> mat=14 bright green, 1 -> mat=15 bright amber/red)
+input buffer stylus_ink[4]: i32;
 
 // Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
 // [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
@@ -237,10 +258,12 @@ export fn reset_world() {
     world_state[29] = law_cfg[1];
     world_state[30] = law_cfg[2];
     world_state[31] = 0;
-    // Embodied drone initial pose at (0, 1.50m, drone_start_z or 0.60m), facing +Z, empty physical keypad buffer
+    // Embodied drone initial pose at (start_dx, start_dy, start_dz) (default (0, 1.50m, 0.60m)), facing +Z
+    let start_dx: i32 = sense_cfg2[6];
+    let start_dy: i32 = select(sense_cfg2[7] > 0, sense_cfg2[7], AGENT_Y);
     let start_dz: i32 = select(sense_cfg2[5] > 0, sense_cfg2[5], AGENT_Z);
-    world_state[32] = 0;
-    world_state[33] = AGENT_Y;
+    world_state[32] = start_dx;
+    world_state[33] = start_dy;
     world_state[34] = start_dz;
     world_state[35] = 0;
     world_state[36] = 0;
@@ -252,8 +275,8 @@ export fn reset_world() {
     world_state[42] = 0;  // code_len
     world_state[43] = -1; // last_typed_kid
     world_state[44] = 0;  // run_trigger_count
-    world_state[45] = drone_perturb[0];
-    world_state[46] = AGENT_Y + drone_perturb[1];
+    world_state[45] = start_dx + drone_perturb[0];
+    world_state[46] = start_dy + drone_perturb[1];
     world_state[47] = start_dz + NUB_LEN;
     // Hidden physical/chemical object properties & fire source (Milestone 6 Phase A)
     world_state[48] = select(obj_props[0] > 0, obj_props[0], ONE); // ball_mass_q16
@@ -276,6 +299,11 @@ export fn reset_world() {
     while ci < 64 {
         code_buf[ci] = -1;
         ci += 1;
+    }
+    let mut wi: i32 = 0;
+    while wi < 256 {
+        whiteboard[wi] = 0;
+        wi += 1;
     }
     let mut pi: i32 = 0;
     while pi < 192 {
@@ -313,6 +341,15 @@ export fn reset_world() {
     update_phase_b_senses();
     update_drone_proprio();
     update_eval_metrics();
+}
+
+// Host-only wipe helper for Milestone 10 Phase 2 `Whiteboard WIPED` causal ablation.
+export fn clear_whiteboard() {
+    let mut wi: i32 = 0;
+    while wi < 256 {
+        whiteboard[wi] = 0;
+        wi += 1;
+    }
 }
 
 // Record a physical acoustic collision event in world_state[56..62].
@@ -728,6 +765,28 @@ export fn step_physics() -> i32 {
             nub_z = KP_Z_BACK;
             if dvz > 0 { dvz = 0 - (dvz >> 1); }
         }
+        // Milestone 10: 100% PHYSICAL STYLUS-CONTACT WALL WHITEBOARD DRAWING (ZERO TELEPORT!)
+        let mut wb_touch: i32 = 0;
+        if stylus_ink[2] != 0 {
+            if nub_x >= WB_X0 && nub_x < WB_X1 && nub_y >= WB_Y0 && nub_y < WB_Y1
+                && nub_z >= (WB_Z_FRONT - 6554) && nub_z <= WB_Z_BACK
+            {
+                wb_touch = 1;
+                let ink: i32 = stylus_ink[0];
+                if ink > 0 {
+                    let wu: i32 = min(15, max(0, (nub_x - WB_X0) >> 12));
+                    let wv: i32 = 15 - min(15, max(0, (nub_y - WB_Y0) >> 12));
+                    let wval: i32 = select(ink == 4, 0, min(3, ink));
+                    whiteboard[(wv << 4) + wu] = wval;
+                }
+                if nub_z > WB_Z_FRONT {
+                    let pen_w: i32 = nub_z - WB_Z_FRONT;
+                    dz_p = dz_p - pen_w;
+                    nub_z = WB_Z_FRONT;
+                    if dvz > 0 { dvz = 0 - (dvz >> 1); }
+                }
+            }
+        }
         // Debounced rising-edge keycap click -> writes directly to state code_buf!
         let mut click_pulse: i32 = 0;
         if hit_kid >= 0 {
@@ -818,7 +877,7 @@ export fn step_physics() -> i32 {
         // Populate Strictly-Local Touch/Mass & Contact-Taste buffers (ZERO leaks in open air!)
         let ball_touch: i32 = select(holding != 0 || bdist <= (BALL_R + 22938), 1, 0);
         let key_touch: i32 = select(hit_kid >= 0, 1, 0);
-        let any_contact: i32 = select(ball_touch != 0 || key_touch != 0, 1, 0);
+        let any_contact: i32 = select(ball_touch != 0 || key_touch != 0 || wb_touch != 0, 1, 0);
         let nq: i32 = obj_props[7];
         let seed_s: i32 = noise_cfg[0];
         let tk_s: i32 = world_state[22];
@@ -1465,17 +1524,63 @@ fn trace_ray_single(
             hit_kind = 3;
         }
         // Status monitor above keypad ([-2.75, -0.75] x [2.35, 3.15] x [2.00, 2.25])
+        // When stylus_ink[1] != 0, renders crisp 48x16 1-bit pixel bitmap from `monitor_fb[32]` (0 DIV!)
         let tm_box: i32 = ray_aabb_t(
             rox, roy, roz, idx, idy, idz,
             -180224, -49152, 154010, 206438, KP_Z_BACK, 147456
         );
         if tm_box < best_t {
             best_t = tm_box;
-            let mstat: i32 = drone_perturb[3];
-            best_mat = select(mstat == 1, 14, select(mstat == 2, 15, 8));
-            best_shade = select(mstat == 1, 245, select(mstat == 2, 175, 210));
+            if stylus_ink[1] != 0 {
+                let mhx: i32 = rox + q16_mul(dx, tm_box);
+                let mhy: i32 = roy + q16_mul(dy, tm_box);
+                if mhx >= -147456 && mhx < -81920 && mhy >= 163840 && mhy < 196608 {
+                    let mu: i32 = min(47, max(0, ((mhx - (-147456)) * 48) >> 16));
+                    let mv: i32 = 15 - min(15, max(0, ((mhy - 163840) * 16) >> 15));
+                    let mword: i32 = monitor_fb[(mv << 1) + (mu >> 5)];
+                    let mbit: i32 = (mword >>> (31 - (mu & 31))) & 1;
+                    if mbit != 0 {
+                        best_mat = select(stylus_ink[3] != 0, 15, 14);
+                        best_shade = 252;
+                    } else {
+                        best_mat = 8;
+                        best_shade = 26;
+                    }
+                } else {
+                    best_mat = 8;
+                    best_shade = 72;
+                }
+            } else {
+                let mstat: i32 = drone_perturb[3];
+                best_mat = select(mstat == 1, 14, select(mstat == 2, 15, 8));
+                best_shade = select(mstat == 1, 245, select(mstat == 2, 175, 210));
+            }
             bnx = 0; bny = 0; bnz = 0 - ONE;
             hit_kind = 0;
+        }
+        // Milestone 10: Separate 16x16 Physical Wall Whiteboard ([+1.00, +2.00] x [1.00, 2.00] x [3.00, 3.16])
+        if stylus_ink[2] != 0 {
+            let twb: i32 = ray_aabb_t(
+                rox, roy, roz, idx, idy, idz,
+                WB_X0 - 2621, WB_X1 + 2621, WB_Y0 - 2621, WB_Y1 + 2621, WB_Z_FRONT, WB_Z_BACK
+            );
+            if twb < best_t {
+                best_t = twb;
+                let whx: i32 = rox + q16_mul(dx, twb);
+                let why: i32 = roy + q16_mul(dy, twb);
+                if whx >= WB_X0 && whx < WB_X1 && why >= WB_Y0 && why < WB_Y1 {
+                    let wu: i32 = min(15, max(0, (whx - WB_X0) >> 12));
+                    let wv: i32 = 15 - min(15, max(0, (why - WB_Y0) >> 12));
+                    let cell: i32 = whiteboard[(wv << 4) + wu];
+                    best_mat = select(cell == 1, 17, select(cell == 2, 18, select(cell == 3, 19, 16)));
+                    best_shade = select(cell == 0, 238, 248);
+                } else {
+                    best_mat = 12; // thin metallic whiteboard frame
+                    best_shade = 175;
+                }
+                bnx = 0; bny = 0; bnz = 0 - ONE;
+                hit_kind = 0;
+            }
         }
         // Physical 5x4 = 20 chunky 3D keycaps (fast outer-bbox early-out!)
         let tk_env: i32 = ray_aabb_t(
@@ -2131,6 +2236,14 @@ export fn render_echo_ring() -> i32 {
                 -186778, -42598, 36045, 206438, KP_Z_BACK, 147456
             );
             if tc < best_t { best_t = tc; }
+        }
+        // Solid Wall Whiteboard backing AABB when enabled
+        if is_d != 0 && stylus_ink[2] != 0 && oy >= WB_Y0 && oy <= WB_Y1 {
+            let tw: i32 = ray_aabb_t(
+                ox, oy, oz, idx, 134217728, idz,
+                WB_X0, WB_X1, WB_Y0, WB_Y1, WB_Z_FRONT, WB_Z_BACK
+            );
+            if tw < best_t { best_t = tw; }
         }
         // Ball sphere echo
         let ocx: i32 = ox - world_state[0];

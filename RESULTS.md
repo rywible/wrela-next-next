@@ -466,6 +466,52 @@ Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,91
   - `renders/m9_optics/02_physical_wall_mirror.png` — first-person `48×32` fovea 1-bounce specular wall mirror (`CurtainMode::Off`) clearly reflecting the blue chassis, bent yellow stylus, and behind-drone red ball (`Mirror ON` vs `MATTE 0-bounce` + XZ ray diagram).
   - `renders/m9_optics/03_suprahuman_fmcw_360.png` — unwrapped `32×4` 360° FMCW Depth, Radial Doppler, Surface Normal/Material, and directional Thermal IR heatmaps + `16×12` sparse `eye_event` stream (`0` on static pixels).
 
+---
+
+## Milestone 10 — Dual External Working Memory (Readable `5×7` 3D Computer Monitor + Separate Physical `16×16` Wall Whiteboard)
+
+Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **27,850 B | 35 funcs | 13,523 insns | 0 FP | 0 DIV/REM | 0 imports**, 100% opt-in backwards-compatible with M1–M9) with two strictly separate physical external memory surfaces:
+1. **Readable `48×16` 1-Bit 3D Computer Monitor (`input buffer monitor_fb[32]: i32`):** Mounted on the left-side console monitor (`[-2.25, -1.25] × [2.50, 3.00] × 2.00 m`, exact power-of-2 shift mapping `>> 16` / `>> 15`, **0 DIV!**), driven by a pure-Rust `5×7` ASCII bitmap font rasterizer (`render_monitor_text`). All benchmark rules & diagnostics render in identical bright green (`mat = 14`) so neural encoders MUST read `5×7` letter shapes (zero color shortcut!).
+2. **Separate Physically Writable `16×16` Wall Whiteboard (`state buffer whiteboard[256]: i32`):** Mounted on the right side of the room (`[+1.00, +2.00] × [+1.00, +2.00] × [3.00, 3.16] m`, exact `>> 12` cell mapping, **0 DIV!**). Phase 1 marks are painted **100% via physical 3D drone stylus-plane contact collisions** in `world3d.wasm::step_physics()` (`stylus_ink[0] = 1 blue / 2 red / 3 green / 4 erase`) — verified by unit test `milestone10_readable_3d_monitor_and_physical_wall_whiteboard` that open-air marking writes 0 cells.
+3. **ZERO Text/Label Leakage:** All models read strictly raw `48×32` RGBD fovea pixels through `PatchConvRecurrentModel` (`6×4` patches, `conv_c = 8, H = 64`) under randomized camera jitter (`./target/release/wrela-bench 3 --milestone10`, 3 seeds).
+
+### Task 10A — Readable `5×7` 3D Computer Monitor (Rule-Reversal + Live `wrelac` Diagnostics, `±75 BAM` Jitter, Raw `48×32` PatchConv)
+
+| Model | Condition | Rule Acc % | Diag Acc % | Safe Throw % | Hazard Rej % | Net Utility | Counterfactual Flip Obey % |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **FP32 PatchConv** | **Monitor ON** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **+0.266** | 100.0% |
+| FP32 PatchConv | Monitor BLANK | 31.2% | 24.5% | 0.0% | 100.0% | +0.000 | 31.2% |
+| **FP32 PatchConv** | **Monitor INVERTED** | 0.0% | 100.0% | 100.0% | 100.0% | +0.406 | **100.0%** |
+| **Ternary `1.58 b/e + VecSD`** | **Monitor ON** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **+0.266** | 100.0% |
+| Ternary `1.58 b/e + VecSD` | Monitor BLANK | 31.8% | 24.5% | 0.0% | 100.0% | +0.000 | 31.8% |
+| **Ternary `1.58 b/e + VecSD`** | **Monitor INVERTED** | 0.0% | 100.0% | 100.0% | 100.0% | +0.406 | **100.0%** |
+| **`W(F4) 0.688 b/e + VecSD`** | **Monitor ON** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **+0.266** | 100.0% |
+| `W(F4) 0.688 b/e + VecSD` | Monitor BLANK | 26.6% | 24.5% | 0.0% | 100.0% | +0.000 | 26.6% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Monitor INVERTED** | 0.0% | 100.0% | 100.0% | 100.0% | +0.406 | **100.0%** |
+
+### Task 10B — Physical `16×16` Wall Whiteboard External Working Memory Under Hard Amnesia Wipe (`h = 0`, Raw `48×32` PatchConv)
+
+| Model | Condition (After `h = 0` Wipe) | Target MAE (cm) | Exact Target Cell % (12 cells) | Safe Corridor Acc % (4 cols) | Board Obedience % |
+|---|---|---:|---:|---:|---:|
+| **FP32 PatchConv** | **Whiteboard KEPT** | **12.0** | **99.5%** | **100.0%** | **99.5%** |
+| FP32 PatchConv | Whiteboard WIPED | 131.5 | 5.7% | 25.5% | 2.1% |
+| **FP32 PatchConv** | **Whiteboard CORRUPTED** | 167.1 | 11.5% | 28.1% | **100.0%** |
+| **Ternary `1.58 b/e + VecSD`** | **Whiteboard KEPT** | **19.2** | **97.9%** | **100.0%** | **97.9%** |
+| Ternary `1.58 b/e + VecSD` | Whiteboard WIPED | 132.9 | 7.3% | 30.2% | 2.1% |
+| **Ternary `1.58 b/e + VecSD`** | **Whiteboard CORRUPTED** | 166.6 | 11.5% | 28.1% | **98.4%** |
+| **`W(F4) 0.688 b/e + VecSD`** | **Whiteboard KEPT** | 83.0 | 29.7% | **100.0%** | 29.7% |
+| `W(F4) 0.688 b/e + VecSD` | Whiteboard WIPED | 126.6 | 8.9% | 26.6% | 3.1% |
+| `W(F4) 0.688 b/e + VecSD` | Whiteboard CORRUPTED | 137.0 | 10.9% | 28.1% | 26.6% |
+
+- **Task 10A Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary `48×32` PatchConv Monitor Reader):**
+  - **`2,640 B`** WASM code | **`10,688 B`** packed 2-bit tables | **`9.08 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
+  - **`max_abs_lsb_diff = 0`** across all `64` held-out jittered monitor frames (**`100.0%` RuleAcc**, **`100.0%` DiagAcc**)
+  - **1-Core Throughput:** **`29,547 frames/s`** (`33.8 µs/frame` end-to-end `48×32` raw RGBD PatchConv + Recurrent ASCII text reading in pure integer SIMD128 WASM!).
+- **Visual Verification Stills (`renders/m10_memory/`):**
+  - `renders/m10_memory/01_readable_3d_monitor.png` — razor-sharp 1:1 `48×32` fovea renders of `GO:SOUR / ERR:W`, counterfactual `GO:SWET / OK:SIM`, `MONITOR BLANK`, and amber `GO:BITR / ERR:G`.
+  - `renders/m10_memory/02_wall_whiteboard_wipe.png` — Phase 3 (`h = 0`) `48×32` fovea renders of the physically stylus-drawn `16×16` Wall Whiteboard (`KEPT` vs `CORRUPTED` vs `WIPED` + raw `16×16` grid).
+
+
 
 
 

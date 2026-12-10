@@ -177,6 +177,16 @@ pub struct ObjectPropsConfig {
     pub compute_rollout_budget: i32,
     /// Optional initial drone Z coordinate in Q16 (`0` = default `0.60 m`).
     pub drone_start_z_q16: i32,
+    /// Optional initial drone X coordinate in Q16 (`0` = default `0.00 m`).
+    pub drone_start_x_q16: i32,
+    /// Optional initial drone Y coordinate in Q16 (`0` = default `1.50 m`).
+    pub drone_start_y_q16: i32,
+    /// Milestone 10: Enable crisp 48x16 readable 3D computer monitor bitmap (`monitor_fb[32]`).
+    pub monitor_bitmap_en: bool,
+    /// Milestone 10: Enable separate physical 16x16 Wall Whiteboard (`[1.0,2.0]x[1.0,2.0]x[3.0,3.16]`).
+    pub whiteboard_en: bool,
+    /// Milestone 10: Monitor foreground material (`0` = bright green `mat=14`, `1` = amber/red `mat=15`).
+    pub monitor_fg_err: bool,
 }
 
 impl Default for ObjectPropsConfig {
@@ -197,7 +207,99 @@ impl Default for ObjectPropsConfig {
             smoke_blind: false,
             compute_rollout_budget: 72,
             drone_start_z_q16: 0,
+            drone_start_x_q16: 0,
+            drone_start_y_q16: 0,
+            monitor_bitmap_en: false,
+            whiteboard_en: false,
+            monitor_fg_err: false,
         }
+    }
+}
+
+/// Pure-Rust 5x7 ASCII bitmap font rasterizer for the 48x16 1-bit 3D computer monitor (`monitor_fb[32]`).
+/// Renders up to 2 lines of 8 characters (`8 x 6 = 48` px wide, rows `0..7` and `9..16`) cleanly
+/// with 1px inter-character spacing and 2px line gap.
+pub fn render_monitor_text(line0: &str, line1: &str) -> [i32; 32] {
+    let mut fb = [0u32; 32];
+    let draw_line = |fb: &mut [u32; 32], text: &str, y_off: usize| {
+        let trimmed: Vec<char> = text.chars().take(8).collect();
+        let total_w = trimmed.len().saturating_mul(6).saturating_sub(1);
+        let x_start = (48usize.saturating_sub(total_w)) / 2;
+        for (ci, &ch) in trimmed.iter().enumerate() {
+            let g = monitor_glyph_5x7(ch.to_ascii_uppercase());
+            let gx0 = x_start + ci * 6;
+            for (ry, &bits) in g.iter().enumerate() {
+                let y = y_off + ry;
+                if y >= 16 {
+                    continue;
+                }
+                for rx in 0..5 {
+                    if (bits & (1 << (4 - rx))) != 0 {
+                        let x = gx0 + rx;
+                        if x < 48 {
+                            let widx = y * 2 + (x >> 5);
+                            let bit = 31 - (x & 31);
+                            fb[widx] |= 1u32 << bit;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    draw_line(&mut fb, line0, 0);
+    draw_line(&mut fb, line1, 9);
+    let mut out = [0i32; 32];
+    for i in 0..32 {
+        out[i] = fb[i] as i32;
+    }
+    out
+}
+
+fn monitor_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x1C],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        _ => [0x00; 7],
     }
 }
 
@@ -1258,10 +1360,20 @@ impl World3DHost {
                 op.odor_kind,
                 if op.smoke_blind { 1 } else { 0 },
                 op.drone_start_z_q16,
-                0,
-                0,
+                op.drone_start_x_q16,
+                op.drone_start_y_q16,
             ],
         )?;
+        self.cart.write_i32_buffer(
+            "stylus_ink",
+            &[
+                0,
+                if op.monitor_bitmap_en { 1 } else { 0 },
+                if op.whiteboard_en { 1 } else { 0 },
+                if op.monitor_fg_err { 1 } else { 0 },
+            ],
+        )?;
+        self.cart.write_i32_buffer("monitor_fb", &[0i32; 32])?;
         self.cart
             .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
         self.prev_state_bytes.clear();
@@ -1360,10 +1472,20 @@ impl World3DHost {
                 op.odor_kind,
                 if op.smoke_blind { 1 } else { 0 },
                 op.drone_start_z_q16,
-                0,
-                0,
+                op.drone_start_x_q16,
+                op.drone_start_y_q16,
             ],
         )?;
+        self.cart.write_i32_buffer(
+            "stylus_ink",
+            &[
+                0,
+                if op.monitor_bitmap_en { 1 } else { 0 },
+                if op.whiteboard_en { 1 } else { 0 },
+                if op.monitor_fg_err { 1 } else { 0 },
+            ],
+        )?;
+        self.cart.write_i32_buffer("monitor_fb", &[0i32; 32])?;
         self.cart
             .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
         self.prev_state_bytes.clear();
@@ -1405,6 +1527,66 @@ impl World3DHost {
             self.monitor_status,
         ];
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)
+    }
+
+    /// Milestone 10: Write crisp 5x7 ASCII bitmap text onto the 3D computer monitor (`monitor_fb[32]`).
+    pub fn set_monitor_text(
+        &mut self,
+        line0: &str,
+        line1: &str,
+        err_color: bool,
+    ) -> Result<(), String> {
+        let fb = render_monitor_text(line0, line1);
+        self.episode.obj_props.monitor_bitmap_en = true;
+        self.episode.obj_props.monitor_fg_err = err_color;
+        self.cart.write_i32_buffer("monitor_fb", &fb)?;
+        let cur_ink = self.cart.read_i32_buffer("stylus_ink")?;
+        self.cart.write_i32_buffer(
+            "stylus_ink",
+            &[
+                cur_ink[0],
+                1,
+                if self.episode.obj_props.whiteboard_en { 1 } else { 0 },
+                if err_color { 1 } else { 0 },
+            ],
+        )
+    }
+
+    /// Milestone 10: Blank the 3D computer monitor screen (`monitor_fb = 0`).
+    pub fn clear_monitor_text(&mut self) -> Result<(), String> {
+        self.cart.write_i32_buffer("monitor_fb", &[0i32; 32])
+    }
+
+    /// Milestone 10: Set active physical stylus ink color (`0=none, 1=blue, 2=red, 3=green, 4=erase`).
+    /// Only marks the Wall Whiteboard when the stylus tip physically touches the whiteboard plane!
+    pub fn set_stylus_ink(&mut self, ink_color: i32) -> Result<(), String> {
+        self.cart.write_i32_buffer(
+            "stylus_ink",
+            &[
+                ink_color.clamp(0, 4),
+                if self.episode.obj_props.monitor_bitmap_en { 1 } else { 0 },
+                if self.episode.obj_props.whiteboard_en { 1 } else { 0 },
+                if self.episode.obj_props.monitor_fg_err { 1 } else { 0 },
+            ],
+        )
+    }
+
+    /// Milestone 10: Read raw 16x16 Wall Whiteboard state (for host verification/ablation ONLY).
+    pub fn read_whiteboard(&self) -> Result<Vec<i32>, String> {
+        self.cart.read_i32_buffer("whiteboard")
+    }
+
+    /// Milestone 10: Wipe the 16x16 Wall Whiteboard cleanly (used ONLY for Phase 2 `WIPED` ablation).
+    pub fn clear_whiteboard(&mut self) -> Result<(), String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        self.cart.call_void("clear_whiteboard")
+    }
+
+    /// Milestone 10: Replace the 16x16 Wall Whiteboard with another physically-drawn board
+    /// strictly during Phase 2 `CORRUPTED` counterfactual ablation (NEVER during Phase 1 drawing!).
+    pub fn overwrite_whiteboard_for_ablation(&mut self, board: &[i32]) -> Result<(), String> {
+        assert_eq!(board.len(), 256);
+        self.cart.write_i32_buffer("whiteboard", board)
     }
 
     /// Update Milestone 9 `optics_cfg` live (e.g., to steer the `48x32` fovea or toggle mirror/shadows).

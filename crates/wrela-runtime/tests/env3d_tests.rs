@@ -976,3 +976,149 @@ fn milestone9_unified_fire_shadows_wall_mirror_fmcw_and_events() {
         "moving ball across eye FOV must trigger non-zero eye_event spikes (got {active_events})"
     );
 }
+
+#[test]
+fn milestone10_readable_3d_monitor_and_physical_wall_whiteboard() {
+    use wrela_runtime::env3d::{
+        DroneAction, DronePerturbation, ObjectPropsConfig,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    // 1. Readable 3D Computer Monitor (5x7 bitmap pixels rendered into 48x32 fovea)
+    let ep_mon = EpisodeConfig {
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        obj_props: ObjectPropsConfig {
+            drone_start_x_q16: (-1.75 * 65536.0) as i32,
+            drone_start_y_q16: (2.75 * 65536.0) as i32,
+            drone_start_z_q16: (0.45 * 65536.0) as i32,
+            monitor_bitmap_en: true,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep_mon, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+
+    // Blank monitor initially -> 0 lit glyph pixels (mat=14 or 15)
+    let fov_blank = host.render_fovea().unwrap();
+    assert_eq!(
+        fov_blank.mat.iter().filter(|&&m| m == 14 || m == 15).count(),
+        0,
+        "blank monitor_fb=0 must emit 0 lit glyph pixels"
+    );
+
+    // Render 2-line 5x7 ASCII text onto the 3D monitor -> crisp green glyph pixels appear!
+    host.set_monitor_text("GO:SOUR", "ERR:W", false).unwrap();
+    let fov_txt = host.render_fovea().unwrap();
+    let lit_green = fov_txt.mat.iter().filter(|&&m| m == 14).count();
+    assert!(
+        lit_green >= 80,
+        "readable 3D monitor text must light >=80 fovea glyph pixels (got {lit_green})"
+    );
+    // Different text produces visibly distinct fovea pixel pattern
+    host.set_monitor_text("GO:SWET", "OK:SIM", false).unwrap();
+    let fov_txt2 = host.render_fovea().unwrap();
+    assert_ne!(fov_txt.mat, fov_txt2.mat, "different 5x7 monitor text must change rendered fovea pixels");
+
+    // 2. Separate Physical 16x16 Wall Whiteboard (ZERO open-air marking; ONLY stylus plane contact!)
+    let ep_wb = EpisodeConfig {
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        obj_props: ObjectPropsConfig {
+            drone_start_x_q16: (1.50 * 65536.0) as i32,
+            drone_start_y_q16: (1.50 * 65536.0) as i32,
+            drone_start_z_q16: (0.60 * 65536.0) as i32,
+            whiteboard_en: true,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    host.reset_drone(ep_wb, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Enable red ink while sitting in open air (z=0.60m, far from whiteboard at z=3.00m) -> ZERO marks!
+    host.set_stylus_ink(2).unwrap();
+    for _ in 0..5 {
+        let _ = host.step_drone(&engine, DroneAction::default()).unwrap();
+    }
+    let wb_air = host.read_whiteboard().unwrap();
+    assert!(
+        wb_air.iter().all(|&c| c == 0),
+        "whiteboard MUST NOT be marked from open air without physical stylus contact!"
+    );
+
+    // Physically fly the drone forward into the Wall Whiteboard at (1.50m, 1.50m, 3.00m) with red ink!
+    for _ in 0..55 {
+        let dp = host.drone_proprio().unwrap();
+        let ax = (((1.50 - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let ay = (((1.50 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let az = (((2.58 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let _ = host
+            .step_drone(
+                &engine,
+                DroneAction {
+                    thrust_x_q16: ax,
+                    thrust_y_q16: ay,
+                    thrust_z_q16: az,
+                    ..DroneAction::default()
+                },
+            )
+            .unwrap();
+    }
+    let wb_marked = host.read_whiteboard().unwrap();
+    let red_cells = wb_marked.iter().filter(|&&c| c == 2).count();
+    assert!(
+        red_cells >= 1,
+        "physical stylus contact with whiteboard must write red ink (2) into state whiteboard[256]"
+    );
+
+    // Back off to z=0.60m and inspect via 48x32 fovea -> both white board (mat=16) and red ink (mat=18) visible!
+    host.set_stylus_ink(0).unwrap();
+    for _ in 0..45 {
+        let dp = host.drone_proprio().unwrap();
+        let ax = (((1.50 - dp.pos[0] as f32 / 65536.0) * 32.0 - dp.vel[0] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let ay = (((1.50 - dp.pos[1] as f32 / 65536.0) * 32.0 - dp.vel[1] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let az = (((0.60 - dp.pos[2] as f32 / 65536.0) * 32.0 - dp.vel[2] as f32 / 65536.0 * 7.5)
+            .clamp(-30.0, 30.0) * 65536.0) as i32;
+        let _ = host
+            .step_drone(
+                &engine,
+                DroneAction {
+                    thrust_x_q16: ax,
+                    thrust_y_q16: ay,
+                    thrust_z_q16: az,
+                    ..DroneAction::default()
+                },
+            )
+            .unwrap();
+    }
+    let fov_wb = host.render_fovea().unwrap();
+    let white_px = fov_wb.mat.iter().filter(|&&m| m == 16).count();
+    let red_px = fov_wb.mat.iter().filter(|&&m| m == 18).count();
+    assert!(
+        white_px > 200 && red_px >= 2,
+        "48x32 fovea must clearly see whiteboard (white_px={white_px}, red_px={red_px})"
+    );
+
+    // Wipe whiteboard -> 0 red pixels!
+    host.clear_whiteboard().unwrap();
+    let fov_wiped = host.render_fovea().unwrap();
+    assert_eq!(fov_wiped.mat.iter().filter(|&&m| m == 18).count(), 0);
+}

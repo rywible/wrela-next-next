@@ -6,6 +6,7 @@ use wrela_train::benchmarks::run_full_suite;
 use wrela_train::closed_loop_bench::run_milestone8_benchmark;
 use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
+use wrela_train::milestone10_bench::run_milestone10_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
@@ -368,6 +369,48 @@ fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report
     println!("  visual verification stills saved to: renders/m9_optics/01_fire_hard_shadow.png, 02_physical_wall_mirror.png, 03_suprahuman_fmcw_360.png");
 }
 
+fn print_milestone10_report(rep: &wrela_train::milestone10_bench::Milestone10Report) {
+    println!("\n=== MILESTONE 10: DUAL EXTERNAL WORKING MEMORY (READABLE 3D MONITOR + WALL WHITEBOARD, {} SEEDS) ===", rep.seeds);
+
+    println!("\n--- Task 10A: Readable 5x7 3D Computer Monitor (Rule-Reversal + wrelac Diag, Raw 48x32 PatchConv, Jittered) ---");
+    println!(
+        "{:<22} | {:<18} | {:>8} | {:>8} | {:>9} | {:>9} | {:>8} | {:>10}",
+        "Model", "Condition", "RuleAcc%", "DiagAcc%", "SafeThr%", "HazRej%", "NetUtil", "FlipObey%"
+    );
+    println!("{}", "-".repeat(110));
+    for r in &rep.task10a {
+        println!(
+            "{:<22} | {:<18} | {:>7.1}% | {:>7.1}% | {:>8.1}% | {:>8.1}% | {:>+8.3} | {:>9.1}%",
+            r.model_name, r.condition, r.rule_acc_pct, r.diag_acc_pct, r.safe_throw_pct, r.haz_reject_pct, r.net_utility, r.flip_follow_pct
+        );
+    }
+
+    println!("\n--- Task 10B: Physical 16x16 Wall Whiteboard External Memory Under Hard Amnesia Wipe (h = 0, Raw 48x32 PatchConv) ---");
+    println!(
+        "{:<22} | {:<18} | {:>10} | {:>9} | {:>9} | {:>10}",
+        "Model", "Condition", "TgtMAE cm", "TgtCell%", "CorrAcc%", "BoardObey%"
+    );
+    println!("{}", "-".repeat(92));
+    for r in &rep.task10b {
+        println!(
+            "{:<22} | {:<18} | {:>10.1} | {:>8.1}% | {:>8.1}% | {:>9.1}%",
+            r.model_name, r.condition, r.tgt_mae_cm, r.tgt_cell_pct, r.corr_acc_pct, r.board_obey_pct
+        );
+    }
+
+    let w = &rep.task10_wasm;
+    println!("\n--- Task 10A Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary 48x32 PatchConv Monitor Reader) ---");
+    println!(
+        "  wasm={} B | tables={} B | compile={:.2} ms | audit_0FP_0DIV_0IMP={} | frames={} | max_abs_lsb_diff={}",
+        w.wasm_bytes, w.table_bytes, w.compile_ms, w.audit_0fp_0div_0imp, w.verified_frames, w.max_abs_lsb_diff
+    );
+    println!(
+        "  live WASM parity: RuleAcc={:.1}% | DiagAcc={:.1}% | 1-core={:.0} frames/s",
+        w.rule_acc_pct, w.diag_acc_pct, w.infer_frames_per_sec
+    );
+    println!("  visual verification stills saved to: renders/m10_memory/01_readable_3d_monitor.png, 02_wall_whiteboard_wipe.png");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -379,6 +422,7 @@ fn main() {
     let milestone7_only = args.iter().any(|a| a == "--milestone7");
     let milestone8_only = args.iter().any(|a| a == "--milestone8");
     let milestone9_only = args.iter().any(|a| a == "--milestone9");
+    let milestone10_only = args.iter().any(|a| a == "--milestone10");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -389,7 +433,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -456,6 +500,13 @@ fn main() {
                 process::exit(1);
             });
             print_milestone9_report(&m9);
+        }
+        if milestone10_only {
+            let m10 = run_milestone10_suite(n_seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_milestone10_report(&m10);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {
