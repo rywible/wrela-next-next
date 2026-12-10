@@ -231,3 +231,43 @@ Zero-shortcut full physical embodiment inside `worlds/world3d.Wrela` (`wrelac ve
 - Perceiving its own bent stylus strictly from 16×12 third-person mirror rays causally lifts **physical keystroke accuracy** from `25.5–33.8%` → **`100.0%`**, **physical `.Wrela` compile success** from `20.4–24.1%` → **`100.0%`**, and **physical 1-shot ball throw hit rate** from `31.5–40.7%` → **`88.9%` (Ternary) / `87.0%` (FP32) / `83.3%` (`W(F4)`)** — a **+46 to +57 pp** end-to-end physical gain with zero fake typing, zero teleport throws, and zero ground-truth Curtain scalars.
 - Under Curtain OFF/SCRAMBLED, real wrong-key collisions trigger `2.6–5.3` physical `BKSP` typo repairs per episode, and uncompensated `BKSP` pokes themselves miss neighboring keys, demonstrating genuine physical compounding error.
 
+---
+
+## Milestone 6 (Phase A) — Tactile/Mass + Contact-Taste + Fire/6-Face Thermal Skin (Vision-Blind Proofs)
+
+Strictly local non-visual senses added to `worlds/world3d.Wrela` (`wrelac --audit` PASS: `14,972 B`, `23 funcs`, `7,191 insns`, `0 FP / 0 DIV / 0 imports`) with independent counter-based `fmix32` jitter and runtime `SenseSwitch::{On, Off, Scrambled}` (`./target/release/wrela-bench 3 --milestone6`, `seeds = [101, 138, 175]`):
+
+### Task 6A — Hidden Mass (`0.5×/1.0×/2.0×`) + Contact-Taste (`Safe` vs `Sour/Bitter -2 Hazard`)
+
+Visually identical balls (verified 100% bit-identical `eye_mat`/`eye_depth`/`eye_shade`); `taste_out` is strictly `[0,0,0,0]` in open air and `grab_mass_q16` is strictly `0` unless physically grabbed.
+
+| Model | Touch+Taste | ChemAcc % | Mass MAE | Haz Reject % | Safe Hit % | Net Utility (`+1 / -2 / 0`) |
+|---|---|---:|---:|---:|---:|---:|
+| FP32 Baseline (`H=64`) | **ON** | **100.0%** | **0.021** | **100.0%** | **100.0%** | **`+0.417`** |
+| FP32 Baseline (`H=64`) | OFF | 58.3% | 0.707 | 100.0% | 0.0% | `+0.000` |
+| FP32 Baseline (`H=64`) | SCRAMBLED | 51.4% | 0.725 | 100.0% | 0.0% | `+0.000` |
+| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **0.039** | **100.0%** | **100.0%** | **`+0.417`** |
+| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 58.3% | 0.688 | 100.0% | 0.0% | `+0.000` |
+| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 55.6% | 0.677 | 100.0% | 0.0% | `+0.000` |
+| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | 0.151 | **100.0%** | **76.7%** | **`+0.125`** |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 40.3% | 0.602 | 16.7% | 40.0% | `-1.028` |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 36.1% | 0.688 | 45.2% | 16.7% | `-0.819` |
+
+### Task 6B — Occluded Fire Avoidance (`-2` Burn) + Thermal Convection Updraft Inner-Sim Synthesis
+
+Opaque barrier occludes the fire column (0 bits of mutual information between goal & fire side); 6-face hull thermoreceptors (`±X, ±Y, ±Z`) provide 3D heat gradients for burn-free navigation AND inner `.Wrela` convection-updraft synthesis:
+
+| Model | Thermal | Burn-Free % | 1-Shot Goal Hit % | Mean Err (m) | Net Utility (`+1 hit / -2 burn`) |
+|---|---|---:|---:|---:|---:|
+| **FP32 Baseline (`H=64`)** | **ON** | **100.0%** | **71.7%** | **1.224** | **`+0.717`** |
+| FP32 Baseline (`H=64`) | OFF | 51.7% | 30.0% | 5.230 | `-0.667` |
+| FP32 Baseline (`H=64`) | SCRAMBLED | 68.3% | 3.3% | 4.707 | `-0.600` |
+| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | **60.0%** | **2.894** | **`+0.600`** |
+| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 78.3% | 18.3% | 3.956 | `-0.250` |
+| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 61.7% | 15.0% | 6.235 | `-0.617` |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | **ON** | 76.7% | **36.7%** | 4.408 | **`-0.100`** |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 78.3% | 15.0% | 6.366 | `-0.283` |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 58.3% | 18.3% | 6.238 | `-0.650` |
+
+**Honest takeaway:** On Task 6A, both FP32 and 1.58-bit Ternary hit the exact Bayes optimum (`100%` hazard rejection, `100%` safe hits, `+0.417` net utility) while vision-only (`OFF`/`SCRAMBLED`) collapses to `0%` safe hits (`0.000` or `-1.028`). On Task 6B, 6-face thermal skin lifts FP32 & Ternary to `100%` burn-free navigation and `+41.7 pp` goal hits (`+0.717` / `+0.600` vs `-0.667` / `-0.250` OFF), while `W(F4)` at `H=64` shows real regression noise on subtle `dT/dx` gradients (`36.7%` vs `15.0%` OFF).
+

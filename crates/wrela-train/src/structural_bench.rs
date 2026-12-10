@@ -105,6 +105,7 @@ fn sample_structural_episode(rng: &mut Rng, ep_seed: i32, law: PhysicsLaw) -> Ep
         law,
         law_param0: p0,
         law_param1: p1,
+        ..EpisodeConfig::default()
     }
 }
 

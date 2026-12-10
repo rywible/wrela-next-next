@@ -361,3 +361,170 @@ fn embodied_drone_physical_keypad_collisions_and_ball_throw_enforce_zero_shortcu
         em_after.ball_z
     );
 }
+
+#[test]
+fn phase_a_touch_taste_and_thermal_senses_enforce_strict_locality_and_vision_blindness() {
+    use wrela_runtime::env3d::{
+        ChemClass, DroneAction, DronePerturbation, ObjectPropsConfig, SenseSwitch,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    // 1. Two visually IDENTICAL balls (same pos, color, radius) with hidden mass & chemical class
+    let ep_safe = EpisodeConfig {
+        ball_pos: [0, 98304, 131072], // (0, 1.5m, 2.0m)
+        ball_vel: [0, 0, 0],
+        gravity_y: 0,
+        wind_x: 0,
+        obj_props: ObjectPropsConfig {
+            ball_mass_q16: 32768, // 0.5x light
+            ball_chem: ChemClass::SweetSafe,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let ep_haz = EpisodeConfig {
+        obj_props: ObjectPropsConfig {
+            ball_mass_q16: 131072, // 2.0x heavy
+            ball_chem: ChemClass::SourHazard,
+            ..ObjectPropsConfig::default()
+        },
+        ..ep_safe
+    };
+
+    let (o_safe_air, _) = host
+        .reset_drone(ep_safe, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    let (o_haz_air, _) = host
+        .reset_drone(ep_haz, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+
+    // Vision MUST be 100% bit-identical (impossible to distinguish with vision alone!)
+    assert_eq!(o_safe_air.eye_mat, o_haz_air.eye_mat);
+    assert_eq!(o_safe_air.eye_depth, o_haz_air.eye_depth);
+    assert_eq!(o_safe_air.eye_shade, o_haz_air.eye_shade);
+    // Contact-taste and grab-mass MUST be strictly zero in open air!
+    assert_eq!(o_safe_air.taste, [0, 0, 0, 0]);
+    assert_eq!(o_haz_air.taste, [0, 0, 0, 0]);
+    assert_eq!(o_safe_air.touch[3], 0);
+
+    // 2. Fly stylus physically into contact with ball & grab -> taste & felt mass turn nonzero!
+    let probe_ball = |host: &mut World3DHost, ep: EpisodeConfig| {
+        host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+            .unwrap();
+        let mut last_obs = None;
+        for _ in 0..30 {
+            let dp = host.drone_proprio().unwrap();
+            let az = (((1.55 - dp.pos[2] as f32 / 65536.0) * 32.0 - (dp.vel[2] as f32 / 65536.0) * 7.5)
+                .clamp(-30.0, 30.0) * 65536.0) as i32;
+            let (obs, _, _) = host
+                .step_drone(
+                    &engine,
+                    DroneAction {
+                        thrust_z_q16: az,
+                        grab: true,
+                        ..DroneAction::default()
+                    },
+                )
+                .unwrap();
+            last_obs = Some(obs);
+        }
+        last_obs.unwrap()
+    };
+
+    let o_safe_touch = probe_ball(&mut host, ep_safe);
+    let o_haz_touch = probe_ball(&mut host, ep_haz);
+    assert_eq!(o_safe_touch.touch[0], 1, "must detect physical nub contact");
+    assert!(o_safe_touch.taste[1] > 2000 && o_safe_touch.taste[0] < 500, "safe ball must taste Sweet");
+    assert!(o_haz_touch.taste[0] > 2000 && o_haz_touch.taste[1] < 500, "hazard ball must taste Sour");
+    assert!(
+        o_haz_touch.touch[3] > o_safe_touch.touch[3] * 2,
+        "heavy ball felt mass ({}) must exceed 2x light ball felt mass ({})",
+        o_haz_touch.touch[3],
+        o_safe_touch.touch[3]
+    );
+
+    // 3. Mute switch OFF zeroes taste & touch cleanly
+    host.sensory_cfg.taste = SenseSwitch::Off;
+    host.sensory_cfg.touch = SenseSwitch::Off;
+    let o_muted = probe_ball(&mut host, ep_haz);
+    assert_eq!(o_muted.taste, [0, 0, 0, 0]);
+    assert_eq!(o_muted.touch, [0; 8]);
+    host.sensory_cfg.taste = SenseSwitch::On;
+    host.sensory_cfg.touch = SenseSwitch::On;
+
+    // 4. 6-face hull thermal skin senses fire gradient on +X and fire updraft lifts balls bit-exact with InnerSim!
+    let ep_fire = EpisodeConfig {
+        ball_pos: [65536, 98304, 196608], // (1.0m, 1.5m, 3.0m) right over fire
+        ball_vel: [0, 0, 0],
+        gravity_y: -642908,
+        wind_x: 0,
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 98304,      // +1.5 m (+X side of drone at x=0)
+            fire_z_q16: 196608,     // +3.0 m (+Z ahead of drone at z=0.6m)
+            fire_power_q16: 1310720, // 20.0 Q16 radiant power
+            fire_radius_q16: 55706, // 0.85 m burn radius
+            fire_updraft_q16: 917504, // +14.0 m/s^2 vertical convection updraft!
+            sense_noise_q: 0,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let (o_fire, _) = host
+        .reset_drone(ep_fire, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(
+        o_fire.thermal[0] > o_fire.thermal[1],
+        "6-face thermal skin +X ({}) must be warmer than -X ({}) when fire is on +X",
+        o_fire.thermal[0],
+        o_fire.thermal[1]
+    );
+    assert!(
+        o_fire.thermal[4] > o_fire.thermal[5],
+        "6-face thermal skin +Z ({}) must be warmer than -Z ({}) when fire is ahead",
+        o_fire.thermal[4],
+        o_fire.thermal[5]
+    );
+
+    // Verify inner `.Wrela` simulator models the fire convection updraft BIT-EXACTLY!
+    let sp = InnerSimParams {
+        gravity_y: ep_fire.gravity_y,
+        wind_x: 0,
+        restitution_q16: ep_fire.restitution_q16,
+        drag_q16: ep_fire.drag_q16,
+        goal_x: 98304,
+        goal_z: 360448,
+        goal_radius: ep_fire.goal_radius,
+        fire_x_q16: ep_fire.obj_props.fire_x_q16,
+        fire_z_q16: ep_fire.obj_props.fire_z_q16,
+        fire_radius_q16: ep_fire.obj_props.fire_radius_q16,
+        fire_updraft_q16: ep_fire.obj_props.fire_updraft_q16,
+        ..InnerSimParams::default()
+    };
+    let mut inner = InnerWrelaComputer::from_params(&engine, sp, 5_000_000).unwrap();
+    let ir = inner
+        .simulate_passive_throw([98304, 65536, 131072], [0, 65536, 196608], 30)
+        .unwrap();
+
+    let ep_fire_throw = EpisodeConfig {
+        ball_pos: [98304, 65536, 131072],
+        ball_vel: [0, 65536, 196608],
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        ..ep_fire
+    };
+    host.reset(ep_fire_throw, PerturbationConfig::default()).unwrap();
+    for _ in 0..30 {
+        host.step(AgentAction::default()).unwrap();
+    }
+    let em = host.host_eval_metrics().unwrap();
+    assert_eq!(em.ball_x, ir.end_x);
+    assert_eq!(em.ball_y, ir.end_y, "fire convection updraft Y must match bit-exact between outer & inner sim!");
+    assert_eq!(em.ball_z, ir.end_z);
+}

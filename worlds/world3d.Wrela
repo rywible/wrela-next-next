@@ -43,7 +43,8 @@ const KP_Z_BACK: i32 = 131072;   // 2.00 m solid console backplate
 // [38..42] drone yaw_bam, pitch_bam, holding_ball (0/1), kp_pressed_kid (-1 or 0..19)
 // [42..45] code_len (0..64), last_typed_kid (-1 or 0..19), run_trigger_count
 // [45..48] cached physical stylus tip nub_x, nub_y, nub_z
-state buffer world_state[48]: i32;
+// [48..56] ball_mass_q16, ball_chem_class, fire_x, fire_z, fire_power, fire_radius, fire_updraft, drone_burn_ticks
+state buffer world_state[56]: i32;
 
 // Physically typed token buffer (writable ONLY via real 3D nub-keycap AABB collisions!)
 state buffer code_buf[64]: i32;
@@ -84,10 +85,26 @@ input buffer drone_cmd[4]: i32;
 //   3: monitor_status (0=idle, 1=compile OK, 2=compile ERR; host display feedback only)
 input buffer drone_perturb[4]: i32;
 
+// obj_props[0..8]: hidden physical/chemical object properties & fire source (Milestone 6 Phase A)
+//   0: ball_mass_q16 (<=0 -> 65536 = 1.0x), 1: ball_chem_class (0=Sweet/Safe, 1=Sour/Hazard, 2=Bitter/Hazard, 3=Slick/Oil)
+//   2: fire_x_q16, 3: fire_z_q16, 4: fire_power_q16 (0=off), 5: fire_radius_q16, 6: fire_updraft_q16, 7: sense_noise_q
+input buffer obj_props[8]: i32;
+
 // Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
 // [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
 // [6..8]: yaw, pitch, [8]: holding_ball, [9]: code_len, [10]: last_typed_kid, [11]: run_trigger_count
 output buffer drone_proprio[12]: i32;
+
+// Milestone 6 Phase A Strictly-Local Sensory Bus (0 FP, 0 DIV, 0 oracle leaks):
+// touch_out[0..8]: [0] nub_contact, [1] nub_normal_force_q16, [2] nub_tangent_slip_q16,
+//                  [3] grab_mass_q16 (nonzero ONLY while holding ball!),
+//                  [4..7] hull_bump_x/y/z, [7] key_click_pulse (1 on rising-edge detent)
+output buffer touch_out[8]: i32;
+// taste_out[0..4]: [sour_acid_q12, sweet_safe_q12, bitter_hazard_q12, slick_oil_q12]
+//                  Strictly [0,0,0,0] in open air; active ONLY on physical nub contact!
+output buffer taste_out[4]: i32;
+// therm_out[0..8]: 6-face hull thermoreceptors [+X, -X, +Y, -Y, +Z, -Z], [6] center T, [7] burn_warning
+output buffer therm_out[8]: i32;
 
 // First-person eye outputs (16 x 12 = 192 rays)
 output buffer eye_depth[192]: i32;
@@ -105,8 +122,9 @@ output buffer mirror_shade[192]: i32;
 output buffer proprio[8]: i32;
 
 // Host-side evaluation metrics ONLY (never fed to agent policies)
-// [0..3]: ball x, y, z, [3]: dist_to_goal_q16, [4]: hit_goal (0/1), [5]: ball_bounces
-output buffer eval_metrics[6]: i32;
+// [0..3]: ball x, y, z, [3]: dist_to_goal_q16, [4]: hit_goal (0/1), [5]: ball_bounces,
+// [6]: drone_burn_ticks, [7]: hazard_launched (1 if Sour/Bitter ball was thrown)
+output buffer eval_metrics[8]: i32;
 
 inline fn q16_mul(a: i32, b: i32) -> i32 {
     i32((i64(a) * i64(b)) >> 16)
@@ -192,13 +210,103 @@ export fn reset_world() {
     world_state[45] = drone_perturb[0];
     world_state[46] = AGENT_Y + drone_perturb[1];
     world_state[47] = AGENT_Z + NUB_LEN;
+    // Hidden physical/chemical object properties & fire source (Milestone 6 Phase A)
+    world_state[48] = select(obj_props[0] > 0, obj_props[0], ONE); // ball_mass_q16
+    world_state[49] = obj_props[1];                                // ball_chem_class
+    world_state[50] = obj_props[2];                                // fire_x_q16
+    world_state[51] = obj_props[3];                                // fire_z_q16
+    world_state[52] = obj_props[4];                                // fire_power_q16
+    world_state[53] = select(obj_props[5] > 0, obj_props[5], 55706); // fire_radius (~0.85m)
+    world_state[54] = obj_props[6];                                // fire_updraft_q16
+    world_state[55] = 0;                                           // drone_burn_ticks
     let mut ci: i32 = 0;
     while ci < 64 {
         code_buf[ci] = -1;
         ci += 1;
     }
+    let mut si: i32 = 0;
+    while si < 8 {
+        touch_out[si] = 0;
+        therm_out[si] = 0;
+        si += 1;
+    }
+    taste_out[0] = 0;
+    taste_out[1] = 0;
+    taste_out[2] = 0;
+    taste_out[3] = 0;
+    update_thermal_skin();
     update_drone_proprio();
     update_eval_metrics();
+}
+
+// Sample local thermal radiance T(px, py, pz) = Q * wall_atten / (d^2 + eps) in Q12 (0 DIV!).
+fn sample_temp_at(px: i32, py: i32, pz: i32) -> i32 {
+    let fpow: i32 = world_state[52];
+    if fpow <= 0 {
+        return 0;
+    }
+    let fx: i32 = world_state[50];
+    let fy: i32 = 32768; // 0.50m fire plume core height
+    let fz: i32 = world_state[51];
+    let ddx: i64 = i64(px - fx);
+    let ddy: i64 = i64(py - fy);
+    let ddz: i64 = i64(pz - fz);
+    // d^2 in Q16 meters^2 (clamped to avoid overflow)
+    let d2_raw: i64 = (ddx * ddx + ddy * ddy + ddz * ddz) >> 16;
+    let d2_q16: i32 = if d2_raw > 67108864 { 67108864 } else { i32(d2_raw) };
+    // Wall/barrier occlusion attenuation (~0.60x if solid barrier sits between p and fire)
+    let mut atten: i32 = ONE;
+    let by1: i32 = world_state[11];
+    if by1 > 0 && world_state[10] > world_state[9] {
+        let bz: i32 = world_state[12];
+        let between_z: i32 = select((pz < bz && fz > bz) || (pz > bz && fz < bz), 1, 0);
+        if between_z != 0 && py < by1 {
+            let mid_x: i32 = (px + fx) >> 1;
+            if mid_x >= (world_state[9] - 16384) && mid_x <= (world_state[10] + 16384) {
+                atten = 39322; // 0.60x attenuated radiant/warm-air spill around barrier
+            }
+        }
+    }
+    let inv_d2: i32 = inv_q16(d2_q16 + 16384); // 1 / (d^2 + 0.25) in Q16
+    let raw_t: i32 = q16_mul(q16_mul(fpow, inv_d2), atten) >> 4; // Q12 temperature
+    max(0, min(65535, raw_t))
+}
+
+// Update 6-face hull thermoreceptor skin (+X,-X,+Y,-Y,+Z,-Z) + center + burn warning.
+fn update_thermal_skin() {
+    let fpow: i32 = world_state[52];
+    if fpow <= 0 {
+        let mut i: i32 = 0;
+        while i < 8 {
+            therm_out[i] = 0;
+            i += 1;
+        }
+        return;
+    }
+    let is_d: i32 = drone_cmd[0];
+    let ox: i32 = select(is_d != 0, world_state[32], 0);
+    let oy: i32 = select(is_d != 0, world_state[33], AGENT_Y);
+    let oz: i32 = select(is_d != 0, world_state[34], AGENT_Z);
+    let seed: i32 = noise_cfg[0];
+    let tk: i32 = world_state[22];
+    let nq: i32 = obj_props[7];
+
+    therm_out[0] = max(0, sample_temp_at(ox + DRONE_R, oy, oz) + zero_mean_jitter(seed, tk, 0x746800, nq));
+    therm_out[1] = max(0, sample_temp_at(ox - DRONE_R, oy, oz) + zero_mean_jitter(seed, tk, 0x746801, nq));
+    therm_out[2] = max(0, sample_temp_at(ox, oy + DRONE_R, oz) + zero_mean_jitter(seed, tk, 0x746802, nq));
+    therm_out[3] = max(0, sample_temp_at(ox, oy - DRONE_R, oz) + zero_mean_jitter(seed, tk, 0x746803, nq));
+    therm_out[4] = max(0, sample_temp_at(ox, oy, oz + DRONE_R) + zero_mean_jitter(seed, tk, 0x746804, nq));
+    therm_out[5] = max(0, sample_temp_at(ox, oy, oz - DRONE_R) + zero_mean_jitter(seed, tk, 0x746805, nq));
+    therm_out[6] = max(0, sample_temp_at(ox, oy, oz) + zero_mean_jitter(seed, tk, 0x746806, nq));
+
+    let fdx: i64 = i64(ox - world_state[50]);
+    let fdz: i64 = i64(oz - world_state[51]);
+    let fdist: i32 = i32(isqrt64_exact(fdx * fdx + fdz * fdz));
+    let burning: i32 = select(fdist <= world_state[53] && oy <= 147456, 1, 0);
+    therm_out[7] = burning;
+    if burning != 0 && is_d != 0 {
+        world_state[55] = world_state[55] + 1;
+    }
 }
 
 fn update_drone_proprio() {
@@ -232,6 +340,8 @@ fn update_eval_metrics() {
     eval_metrics[3] = dist;
     eval_metrics[4] = select(dist <= gr && by <= (BALL_R + 16384), 1, 0);
     eval_metrics[5] = world_state[23];
+    eval_metrics[6] = world_state[55]; // drone_burn_ticks
+    eval_metrics[7] = select(world_state[21] != 0 && (world_state[49] == 1 || world_state[49] == 2), 1, 0);
 }
 
 // Advance deterministic 3D rigid-ball physics by one 1/32 s tick.
@@ -280,9 +390,18 @@ export fn step_physics() -> i32 {
         let dpitch: i32 = max(-10000, min(10000, world_state[39] + max(-1024, min(1024, drone_cmd[2]))));
 
         // Fast bounded 3D thrusters (+/- 36 m/s^2 burst) + light air damping (0.94) + optional hidden thruster bias
-        let tx: i32 = max(-2359296, min(2359296, agent_cmd[1])) + drone_perturb[2];
-        let ty: i32 = max(-2359296, min(2359296, agent_cmd[2]));
-        let tz: i32 = max(-2359296, min(2359296, agent_cmd[3]));
+        // When physically holding a ball, hidden ball mass couples into real inertia!
+        let mut tx: i32 = max(-2359296, min(2359296, agent_cmd[1])) + drone_perturb[2];
+        let mut ty: i32 = max(-2359296, min(2359296, agent_cmd[2]));
+        let mut tz: i32 = max(-2359296, min(2359296, agent_cmd[3]));
+        let bmass: i32 = world_state[48];
+        if world_state[40] != 0 && bmass != ONE {
+            let eff_m: i32 = max(32768, (ONE + bmass) >> 1);
+            let inv_m: i32 = inv_q16(eff_m);
+            tx = q16_mul(tx, inv_m);
+            ty = q16_mul(ty, inv_m);
+            tz = q16_mul(tz, inv_m);
+        }
         dvx = q16_mul(dvx + (tx >> 5), 61604); // ~0.94 damping
         dvy = q16_mul(dvy + (ty >> 5), 61604);
         dvz = q16_mul(dvz + (tz >> 5), 61604);
@@ -291,16 +410,19 @@ export fn step_physics() -> i32 {
         dy_p = dy_p + (dvy >> 5);
         dz_p = dz_p + (dvz >> 5);
 
-        // Room boundary collisions for drone body
+        // Room boundary collisions for drone body (track 3D hull bump impulses for Touch sense!)
+        let mut bump_x: i32 = 0;
+        let mut bump_y: i32 = 0;
+        let mut bump_z: i32 = 0;
         let dmax_x: i32 = ROOM_HALF_X - DRONE_R;
         let dmax_y: i32 = ROOM_MAX_Y - DRONE_R;
         let dmax_z: i32 = ROOM_MAX_Z - DRONE_R;
-        if dx_p < (0 - dmax_x) { dx_p = 0 - dmax_x; if dvx < 0 { dvx = 0; } }
-        if dx_p > dmax_x { dx_p = dmax_x; if dvx > 0 { dvx = 0; } }
-        if dy_p < DRONE_R { dy_p = DRONE_R; if dvy < 0 { dvy = 0; } }
-        if dy_p > dmax_y { dy_p = dmax_y; if dvy > 0 { dvy = 0; } }
-        if dz_p < DRONE_R { dz_p = DRONE_R; if dvz < 0 { dvz = 0; } }
-        if dz_p > dmax_z { dz_p = dmax_z; if dvz > 0 { dvz = 0; } }
+        if dx_p < (0 - dmax_x) { dx_p = 0 - dmax_x; if dvx < 0 { bump_x = 0 - dvx; dvx = 0; } }
+        if dx_p > dmax_x { dx_p = dmax_x; if dvx > 0 { bump_x = 0 - dvx; dvx = 0; } }
+        if dy_p < DRONE_R { dy_p = DRONE_R; if dvy < 0 { bump_y = 0 - dvy; dvy = 0; } }
+        if dy_p > dmax_y { dy_p = dmax_y; if dvy > 0 { bump_y = 0 - dvy; dvy = 0; } }
+        if dz_p < DRONE_R { dz_p = DRONE_R; if dvz < 0 { bump_z = 0 - dvz; dvz = 0; } }
+        if dz_p > dmax_z { dz_p = dmax_z; if dvz > 0 { bump_z = 0 - dvz; dvz = 0; } }
 
         // Solid console housing collision ([-2.85, -0.65] x [0.55, 3.15] x [2.00, 2.25])
         let cx0: i32 = -186778 - DRONE_R;
@@ -312,10 +434,10 @@ export fn step_physics() -> i32 {
         if dx_p > cx0 && dx_p < cx1 && dy_p > cy0 && dy_p < cy1 && dz_p > cz0 && dz_p < cz1 {
             if dz_p < 139264 {
                 dz_p = cz0;
-                if dvz > 0 { dvz = 0 - (dvz >> 1); }
+                if dvz > 0 { bump_z = 0 - dvz; dvz = 0 - (dvz >> 1); }
             } else {
                 dz_p = cz1;
-                if dvz < 0 { dvz = 0 - (dvz >> 1); }
+                if dvz < 0 { bump_z = 0 - dvz; dvz = 0 - (dvz >> 1); }
             }
         }
 
@@ -358,8 +480,10 @@ export fn step_physics() -> i32 {
             if dvz > 0 { dvz = 0 - (dvz >> 1); }
         }
         // Debounced rising-edge keycap click -> writes directly to state code_buf!
+        let mut click_pulse: i32 = 0;
         if hit_kid >= 0 {
             if world_state[41] == -1 {
+                click_pulse = 1;
                 world_state[41] = hit_kid;
                 world_state[43] = hit_kid;
                 let clen: i32 = world_state[42];
@@ -440,11 +564,60 @@ export fn step_physics() -> i32 {
         world_state[46] = nub_y;
         world_state[47] = nub_z;
         world_state[20] = dyaw;
+
+        // Populate Strictly-Local Touch/Mass & Contact-Taste buffers (ZERO leaks in open air!)
+        let ball_touch: i32 = select(holding != 0 || bdist <= (BALL_R + 22938), 1, 0);
+        let key_touch: i32 = select(hit_kid >= 0, 1, 0);
+        let any_contact: i32 = select(ball_touch != 0 || key_touch != 0, 1, 0);
+        let nq: i32 = obj_props[7];
+        let seed_s: i32 = noise_cfg[0];
+        let tk_s: i32 = world_state[22];
+
+        let mut norm_f: i32 = 0;
+        if key_touch != 0 {
+            norm_f = max(0, (nub_z - KP_Z_FRONT) << 3);
+        } else if ball_touch != 0 {
+            norm_f = max(8192, ((BALL_R + 22938) - bdist) << 2);
+        }
+        let chem: i32 = world_state[49];
+        let slip_f: i32 = select(ball_touch != 0 && chem == 3, 49152, select(any_contact != 0, 8192, 0));
+        let mass_felt: i32 = if holding != 0 {
+            max(8192, bmass + zero_mean_jitter(seed_s, tk_s, 0x6D617373, nq << 4))
+        } else {
+            0
+        };
+        touch_out[0] = any_contact;
+        touch_out[1] = max(0, norm_f + zero_mean_jitter(seed_s, tk_s, 0x666F7263, nq << 2));
+        touch_out[2] = slip_f;
+        touch_out[3] = mass_felt;
+        touch_out[4] = bump_x;
+        touch_out[5] = bump_y;
+        touch_out[6] = bump_z;
+        touch_out[7] = click_pulse;
+
+        // Contact Chemistry / Taste: strictly [0,0,0,0] unless nub is physically touching the ball!
+        if ball_touch != 0 {
+            let base_c: i32 = 3200;
+            let s0: i32 = select(chem == 1, base_c, 160);
+            let s1: i32 = select(chem == 0, base_c, 160);
+            let s2: i32 = select(chem == 2, base_c, 160);
+            let s3: i32 = select(chem == 3, base_c, 160);
+            taste_out[0] = max(0, s0 + zero_mean_jitter(seed_s, tk_s, 0x74617300, nq));
+            taste_out[1] = max(0, s1 + zero_mean_jitter(seed_s, tk_s, 0x74617301, nq));
+            taste_out[2] = max(0, s2 + zero_mean_jitter(seed_s, tk_s, 0x74617302, nq));
+            taste_out[3] = max(0, s3 + zero_mean_jitter(seed_s, tk_s, 0x74617303, nq));
+        } else {
+            taste_out[0] = 0;
+            taste_out[1] = 0;
+            taste_out[2] = 0;
+            taste_out[3] = 0;
+        }
     }
 
     // Skip free-ball integration while physically clamped to the drone stylus!
     if drone_mode != 0 && world_state[40] != 0 {
         world_state[22] = world_state[22] + 1;
+        update_thermal_skin();
         update_drone_proprio();
         update_eval_metrics();
         return world_state[22];
@@ -459,7 +632,24 @@ export fn step_physics() -> i32 {
 
     let grav_y: i32 = world_state[16];
     let gust_x: i32 = zero_mean_jitter(noise_cfg[0], world_state[22], 0x77696E64, noise_cfg[2]);
-    let wind_x: i32 = world_state[17] + gust_x;
+    // Hidden ball mass also modulates wind drag acceleration (F = m*a -> lighter ball blows harder!)
+    let wind_raw: i32 = world_state[17] + gust_x;
+    let wind_x: i32 = if world_state[48] != ONE {
+        q16_mul(wind_raw, inv_q16(world_state[48]))
+    } else {
+        wind_raw
+    };
+    // Real thermal convection updraft lifting balls flying over/near the fire column!
+    let mut updraft_y: i32 = 0;
+    if world_state[52] > 0 && world_state[54] > 0 {
+        let udx: i64 = i64(x - world_state[50]);
+        let udz: i64 = i64(z - world_state[51]);
+        let ud_r: i64 = i64(world_state[53] + 39322); // updraft plume radius = fire_r + 0.60m
+        if (udx * udx + udz * udz) <= (ud_r * ud_r) {
+            updraft_y = world_state[54];
+        }
+    }
+    let eff_gy: i32 = grav_y + updraft_y;
     let rest: i32 = world_state[18];
     let drag: i32 = world_state[19];
     let law_id: i32 = world_state[28];
@@ -474,7 +664,7 @@ export fn step_physics() -> i32 {
         let qd: i32 = q16_mul(law_p0, spd) >> 5;
         let qf: i32 = max(32768, ONE - qd);
         vx = q16_mul(vx + (wind_x >> 5), qf);
-        vy = q16_mul(vy + (grav_y >> 5), qf);
+        vy = q16_mul(vy + (eff_gy >> 5), qf);
         vz = q16_mul(vz, qf);
     } else if law_id == 2 {
         // Hidden central magnetic/spring attractor at (law_p1, 3.5m) with strength law_p0
@@ -483,18 +673,18 @@ export fn step_physics() -> i32 {
         let ax_f: i32 = q16_mul(law_p0, dx_a);
         let az_f: i32 = q16_mul(law_p0, dz_a);
         vx = q16_mul(vx + ((wind_x + ax_f) >> 5), drag);
-        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vy = q16_mul(vy + (eff_gy >> 5), drag);
         vz = q16_mul(vz + (az_f >> 5), drag);
     } else if law_id == 3 {
         // Spatial lateral wind-shear zone: +law_p0 for z < 2.6m, -law_p0 for z >= 2.6m
         let shear_wx: i32 = select(z < 170394, law_p0, 0 - law_p0);
         vx = q16_mul(vx + ((wind_x + shear_wx) >> 5), drag);
-        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vy = q16_mul(vy + (eff_gy >> 5), drag);
         vz = q16_mul(vz, drag);
     } else {
-        // Law 0: standard linear drag + uniform wind/gravity
+        // Law 0: standard linear drag + uniform wind/gravity (+ thermal updraft if fire active)
         vx = q16_mul(vx + (wind_x >> 5), drag);
-        vy = q16_mul(vy + (grav_y >> 5), drag);
+        vy = q16_mul(vy + (eff_gy >> 5), drag);
         vz = q16_mul(vz, drag);
     }
 
@@ -632,6 +822,7 @@ export fn step_physics() -> i32 {
     world_state[22] = world_state[22] + 1;
     world_state[23] = bounces;
 
+    update_thermal_skin();
     update_drone_proprio();
     update_eval_metrics();
     world_state[22]

@@ -7,6 +7,7 @@ use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
+use wrela_train::sensory_a_bench::run_milestone6_benchmark;
 use wrela_train::structural_bench::run_structural_equation_benchmark;
 
 fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
@@ -150,6 +151,45 @@ fn print_embodied_report(rep: &wrela_train::embodied_bench::EmbodiedBenchReport)
     }
 }
 
+fn print_milestone6_report(rep: &wrela_train::sensory_a_bench::Milestone6Report) {
+    println!("\n--- Milestone 6A: Hidden Mass + Contact-Taste Identification under -2 Risk (Vision-Blind) ---");
+    println!(
+        "{:<46} | {:<9} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8}",
+        "Model", "Touch+Tst", "ChemAcc%", "MassMAE", "HazRej%", "SafeHit%", "NetUtil"
+    );
+    println!("{}", "-".repeat(110));
+    for r in &rep.task6a {
+        println!(
+            "{:<46} | {:<9} | {:>7.1}% | {:>8.3} | {:>7.1}% | {:>7.1}% | {:>+8.3}",
+            r.model_name,
+            r.sense_mode,
+            r.chem_acc_pct,
+            r.mass_mae,
+            r.haz_reject_pct,
+            r.safe_hit_pct,
+            r.net_utility
+        );
+    }
+
+    println!("\n--- Milestone 6B: Occluded Fire Avoidance + Thermal Updraft Inner-Sim Modeling ---");
+    println!(
+        "{:<46} | {:<9} | {:>9} | {:>8} | {:>8} | {:>8}",
+        "Model", "Thermal", "BurnFree%", "GoalHit%", "Err (m)", "NetUtil"
+    );
+    println!("{}", "-".repeat(102));
+    for r in &rep.task6b {
+        println!(
+            "{:<46} | {:<9} | {:>8.1}% | {:>7.1}% | {:>8.3} | {:>+8.3}",
+            r.model_name,
+            r.sense_mode,
+            r.burn_free_pct,
+            r.goal_hit_pct,
+            r.mean_err_m,
+            r.net_utility
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -157,6 +197,7 @@ fn main() {
     let scaling_only = args.iter().any(|a| a == "--scaling");
     let llvm_only = args.iter().any(|a| a == "--llvm");
     let embodied_only = args.iter().any(|a| a == "--embodied");
+    let milestone6_only = args.iter().any(|a| a == "--milestone6");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
         .iter()
@@ -166,7 +207,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -205,6 +246,13 @@ fn main() {
                 process::exit(1);
             });
             print_embodied_report(&erep);
+        }
+        if milestone6_only {
+            let m6 = run_milestone6_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_milestone6_report(&m6);
         }
         println!("\nSelected suite wall time: {:.2} s", t0.elapsed().as_secs_f64());
         return;

@@ -88,6 +88,86 @@ impl PhysicsLaw {
     }
 }
 
+/// Independent per-sense runtime mute/scramble switch (Milestone 6 & 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SenseSwitch {
+    On,
+    Off,
+    Scrambled,
+}
+
+impl Default for SenseSwitch {
+    fn default() -> Self {
+        SenseSwitch::On
+    }
+}
+
+/// Independent sensory-bus switches for causal ablation (`On` vs `Off` vs `Scrambled`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SensoryBusConfig {
+    pub touch: SenseSwitch,
+    pub taste: SenseSwitch,
+    pub thermal: SenseSwitch,
+}
+
+/// Hidden chemical class of visually identical balls (strictly detectable ONLY via physical nub contact!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChemClass {
+    SweetSafe = 0,
+    SourHazard = 1,
+    BitterHazard = 2,
+    SlickOil = 3,
+}
+
+impl Default for ChemClass {
+    fn default() -> Self {
+        ChemClass::SweetSafe
+    }
+}
+
+impl ChemClass {
+    pub fn id(self) -> i32 {
+        self as i32
+    }
+
+    pub fn is_hazard(self) -> bool {
+        matches!(self, ChemClass::SourHazard | ChemClass::BitterHazard)
+    }
+}
+
+/// Hidden physical/chemical object properties & physical fire source (Milestone 6 Phase A).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ObjectPropsConfig {
+    /// Ball mass in Q16 (`65536 = 1.0x`; e.g., `32768 = 0.5x`, `131072 = 2.0x`).
+    pub ball_mass_q16: i32,
+    pub ball_chem: ChemClass,
+    pub fire_x_q16: i32,
+    pub fire_z_q16: i32,
+    /// Thermal power `Q` in Q16 (`0` = no fire).
+    pub fire_power_q16: i32,
+    /// Burn hazard radius around fire center in Q16 (`55706 = 0.85m`).
+    pub fire_radius_q16: i32,
+    /// Vertical convection updraft acceleration inside plume in Q16 m/s^2 (e.g. `917504 = +14 m/s^2`).
+    pub fire_updraft_q16: i32,
+    /// Counter-based `fmix32` jitter amplitude on non-visual senses (Q12).
+    pub sense_noise_q: i32,
+}
+
+impl Default for ObjectPropsConfig {
+    fn default() -> Self {
+        Self {
+            ball_mass_q16: 65536,
+            ball_chem: ChemClass::SweetSafe,
+            fire_x_q16: 0,
+            fire_z_q16: 0,
+            fire_power_q16: 0,
+            fire_radius_q16: 55706,
+            fire_updraft_q16: 0,
+            sense_noise_q: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct EpisodeConfig {
     pub ball_pos: [i32; 3],
@@ -110,6 +190,7 @@ pub struct EpisodeConfig {
     pub law: PhysicsLaw,
     pub law_param0: i32,
     pub law_param1: i32,
+    pub obj_props: ObjectPropsConfig,
 }
 
 impl Default for EpisodeConfig {
@@ -135,6 +216,7 @@ impl Default for EpisodeConfig {
             law: PhysicsLaw::LinearDrag,
             law_param0: 0,
             law_param1: 0,
+            obj_props: ObjectPropsConfig::default(),
         }
     }
 }
@@ -387,6 +469,10 @@ pub struct AgentObservation {
     pub eye_shade: Vec<i32>,
     pub proprio: [i32; 8],
     pub curtain: Option<CurtainTelemetry>,
+    /// Milestone 6 Phase A strictly-local sensory bus channels (gated by `SensoryBusConfig`):
+    pub touch: [i32; 8],
+    pub taste: [i32; 4],
+    pub thermal: [i32; 8],
 }
 
 /// Host-only scoring readout (NEVER passed as input to any agent policy!).
@@ -398,6 +484,8 @@ pub struct HostEvalMetrics {
     pub dist_to_goal_q16: i32,
     pub hit_goal: bool,
     pub bounces: i32,
+    pub drone_burn_ticks: i32,
+    pub hazard_launched: bool,
 }
 
 #[allow(dead_code)]
@@ -410,6 +498,8 @@ impl Default for HostEvalMetrics {
             dist_to_goal_q16: 0,
             hit_goal: false,
             bounces: 0,
+            drone_burn_ticks: 0,
+            hazard_launched: false,
         }
     }
 }
@@ -433,6 +523,11 @@ pub struct InnerSimParams {
     pub law: PhysicsLaw,
     pub law_param0: i32,
     pub law_param1: i32,
+    pub ball_mass_q16: i32,
+    pub fire_x_q16: i32,
+    pub fire_z_q16: i32,
+    pub fire_radius_q16: i32,
+    pub fire_updraft_q16: i32,
 }
 
 impl Default for InnerSimParams {
@@ -454,6 +549,11 @@ impl Default for InnerSimParams {
             law: PhysicsLaw::LinearDrag,
             law_param0: 0,
             law_param1: 0,
+            ball_mass_q16: 65536,
+            fire_x_q16: 0,
+            fire_z_q16: 0,
+            fire_radius_q16: 55706,
+            fire_updraft_q16: 0,
         }
     }
 }
@@ -473,40 +573,71 @@ pub struct InnerRolloutResult {
 /// by **composing the actual structural `.Wrela` force equation** for `p.law` (not just tuning
 /// scalar constants inside a fixed equation). Compiled in-process by `wrelac`.
 pub fn generate_inner_sim_wrela(p: &InnerSimParams) -> String {
+    let eff_wind_code = if p.ball_mass_q16 > 0 && p.ball_mass_q16 != 65536 {
+        format!("    let eff_wind_x: i32 = q16_mul(WIND_X, inv_q16({}));", p.ball_mass_q16)
+    } else {
+        "    let eff_wind_x: i32 = WIND_X;".to_string()
+    };
+    let updraft_code = if p.fire_updraft_q16 != 0 {
+        let ud_r = p.fire_radius_q16.max(32768) + 39322;
+        format!(
+            r#"    let mut eff_gy: i32 = GRAV_Y;
+    let udx: i64 = i64(x - ({fx}));
+    let udz: i64 = i64(z - ({fz}));
+    if (udx * udx + udz * udz) <= (i64({ud_r}) * i64({ud_r})) {{
+        eff_gy = eff_gy + ({up});
+    }}"#,
+            fx = p.fire_x_q16,
+            fz = p.fire_z_q16,
+            ud_r = ud_r,
+            up = p.fire_updraft_q16
+        )
+    } else {
+        "    let eff_gy: i32 = GRAV_Y;".to_string()
+    };
     let force_equation = match p.law {
-        PhysicsLaw::LinearDrag => r#"    // Structural law: LinearDrag
-    vx = q16_mul(vx + (WIND_X >> 5), DRAG_Q16);
-    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+        PhysicsLaw::LinearDrag => format!(
+            r#"{eff_wind_code}
+{updraft_code}
+    // Structural law: LinearDrag
+    vx = q16_mul(vx + (eff_wind_x >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (eff_gy >> 5), DRAG_Q16);
     vz = q16_mul(vz, DRAG_Q16);"#
-            .to_string(),
+        ),
         PhysicsLaw::QuadraticDrag => format!(
-            r#"    // Structural law: QuadraticDrag (a_drag = -K_QUAD * v * |v|)
+            r#"{eff_wind_code}
+{updraft_code}
+    // Structural law: QuadraticDrag (a_drag = -K_QUAD * v * |v|)
     let n2: i64 = i64(vx) * i64(vx) + i64(vy) * i64(vy) + i64(vz) * i64(vz);
     let spd: i32 = max(64, i32(isqrt64_exact(n2)));
     let qd: i32 = q16_mul({k_quad}, spd) >> 5;
     let qf: i32 = max(32768, ONE - qd);
-    vx = q16_mul(vx + (WIND_X >> 5), qf);
-    vy = q16_mul(vy + (GRAV_Y >> 5), qf);
+    vx = q16_mul(vx + (eff_wind_x >> 5), qf);
+    vy = q16_mul(vy + (eff_gy >> 5), qf);
     vz = q16_mul(vz, qf);"#,
             k_quad = p.law_param0
         ),
         PhysicsLaw::CentralAttractor => format!(
-            r#"    // Structural law: CentralAttractor centered at ({ax}, 229376) with spring k={k_attr}
+            r#"{eff_wind_code}
+{updraft_code}
+    // Structural law: CentralAttractor centered at ({ax}, 229376) with spring k={k_attr}
     let dx_a: i32 = max(-196608, min(196608, ({ax}) - x));
     let dz_a: i32 = max(-196608, min(196608, 229376 - z));
     let ax_f: i32 = q16_mul({k_attr}, dx_a);
     let az_f: i32 = q16_mul({k_attr}, dz_a);
-    vx = q16_mul(vx + ((WIND_X + ax_f) >> 5), DRAG_Q16);
-    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vx = q16_mul(vx + ((eff_wind_x + ax_f) >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (eff_gy >> 5), DRAG_Q16);
     vz = q16_mul(vz + (az_f >> 5), DRAG_Q16);"#,
             k_attr = p.law_param0,
             ax = p.law_param1
         ),
         PhysicsLaw::WindShearWall => format!(
-            r#"    // Structural law: WindShearWall (+/- {shear} flipping at z = 2.6m)
+            r#"{eff_wind_code}
+{updraft_code}
+    // Structural law: WindShearWall (+/- {shear} flipping at z = 2.6m)
     let shear_wx: i32 = select(z < 170394, {shear}, 0 - ({shear}));
-    vx = q16_mul(vx + ((WIND_X + shear_wx) >> 5), DRAG_Q16);
-    vy = q16_mul(vy + (GRAV_Y >> 5), DRAG_Q16);
+    vx = q16_mul(vx + ((eff_wind_x + shear_wx) >> 5), DRAG_Q16);
+    vy = q16_mul(vy + (eff_gy >> 5), DRAG_Q16);
     vz = q16_mul(vz, DRAG_Q16);"#,
             shear = p.law_param0
         ),
@@ -832,6 +963,7 @@ impl InnerWrelaComputer {
 pub struct World3DHost {
     cart: Cartridge,
     pub curtain_mode: CurtainMode,
+    pub sensory_cfg: SensoryBusConfig,
     pub episode: EpisodeConfig,
     pub perturb: PerturbationConfig,
     pub drone_perturb: DronePerturbation,
@@ -865,6 +997,7 @@ impl World3DHost {
         let mut host = Self {
             cart,
             curtain_mode,
+            sensory_cfg: SensoryBusConfig::default(),
             episode: EpisodeConfig::default(),
             perturb: PerturbationConfig::default(),
             drone_perturb: DronePerturbation::default(),
@@ -891,6 +1024,7 @@ impl World3DHost {
         let mut host = Self {
             cart,
             curtain_mode,
+            sensory_cfg: SensoryBusConfig::default(),
             episode: EpisodeConfig::default(),
             perturb: PerturbationConfig::default(),
             drone_perturb: DronePerturbation::default(),
@@ -960,6 +1094,20 @@ impl World3DHost {
         self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
         self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
         self.cart.write_i32_buffer("law_cfg", &lcfg)?;
+        let op = ep.obj_props;
+        self.cart.write_i32_buffer(
+            "obj_props",
+            &[
+                op.ball_mass_q16,
+                op.ball_chem.id(),
+                op.fire_x_q16,
+                op.fire_z_q16,
+                op.fire_power_q16,
+                op.fire_radius_q16,
+                op.fire_updraft_q16,
+                op.sense_noise_q,
+            ],
+        )?;
         self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
@@ -1032,6 +1180,20 @@ impl World3DHost {
         self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
         self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
         self.cart.write_i32_buffer("law_cfg", &lcfg)?;
+        let op = ep.obj_props;
+        self.cart.write_i32_buffer(
+            "obj_props",
+            &[
+                op.ball_mass_q16,
+                op.ball_chem.id(),
+                op.fire_x_q16,
+                op.fire_z_q16,
+                op.fire_power_q16,
+                op.fire_radius_q16,
+                op.fire_updraft_q16,
+                op.sense_noise_q,
+            ],
+        )?;
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
         self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[2, 0, 0, 0])?;
@@ -1173,7 +1335,18 @@ impl World3DHost {
             dist_to_goal_q16: em[3],
             hit_goal: em[4] != 0,
             bounces: em[5],
+            drone_burn_ticks: em[6],
+            hazard_launched: em[7] != 0,
         })
+    }
+
+    fn next_scramble_u64(&mut self, salt: u64) -> u64 {
+        let mut s = self.scramble_seed ^ salt.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        self.scramble_seed = s;
+        s
     }
 
     pub fn observe(&mut self) -> Result<AgentObservation, String> {
@@ -1185,6 +1358,55 @@ impl World3DHost {
         let prop_vec = self.cart.read_i32_buffer("proprio")?;
         let mut proprio = [0i32; 8];
         proprio.copy_from_slice(&prop_vec[..8]);
+        let tk_salt = (proprio[0] as u64).wrapping_add(1);
+
+        let touch_raw = self.cart.read_i32_buffer("touch_out")?;
+        let mut touch = [0i32; 8];
+        match self.sensory_cfg.touch {
+            SenseSwitch::On => touch.copy_from_slice(&touch_raw[..8]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x746F7563);
+                touch[0] = (r & 1) as i32;
+                touch[1] = ((r >> 4) & 0x7FFF) as i32;
+                touch[2] = ((r >> 20) & 0xFFFF) as i32;
+                touch[3] = 32768 + (((r >> 36) % 98305) as i32);
+                touch[7] = ((r >> 60) & 1) as i32;
+            }
+        }
+
+        let taste_raw = self.cart.read_i32_buffer("taste_out")?;
+        let mut taste = [0i32; 4];
+        match self.sensory_cfg.taste {
+            SenseSwitch::On => taste.copy_from_slice(&taste_raw[..4]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                // Only emit scrambled taste when physically in contact (or distribution-matched noise)
+                let r = self.next_scramble_u64(tk_salt ^ 0x74617374);
+                let active_ch = (r & 3) as usize;
+                for c in 0..4 {
+                    taste[c] = if c == active_ch {
+                        2800 + (((r >> (8 + c * 8)) & 0x3FF) as i32)
+                    } else {
+                        ((r >> (8 + c * 8)) & 0x1FF) as i32
+                    };
+                }
+            }
+        }
+
+        let therm_raw = self.cart.read_i32_buffer("therm_out")?;
+        let mut thermal = [0i32; 8];
+        match self.sensory_cfg.thermal {
+            SenseSwitch::On => thermal.copy_from_slice(&therm_raw[..8]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x74686572);
+                for c in 0..7 {
+                    thermal[c] = 1000 + (((r.rotate_left((c * 9) as u32)) & 0x1FFF) as i32);
+                }
+                thermal[7] = ((r >> 63) & 1) as i32;
+            }
+        }
 
         let curtain = match self.curtain_mode {
             CurtainMode::Off => None,
@@ -1248,6 +1470,9 @@ impl World3DHost {
             eye_shade,
             proprio,
             curtain,
+            touch,
+            taste,
+            thermal,
         })
     }
 }
