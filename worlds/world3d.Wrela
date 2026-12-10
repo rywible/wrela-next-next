@@ -51,6 +51,13 @@ state buffer world_state[64]: i32;
 // Physically typed token buffer (writable ONLY via real 3D nub-keycap AABB collisions!)
 state buffer code_buf[64]: i32;
 
+// Previous first-person eye frame for event-change stream (`eye_event[192]`)
+state buffer prev_eye_depth[192]: i32;
+state buffer prev_eye_shade[192]: i32;
+
+// Per-ray transient hit record: [0]=t_q16, [1]=mat, [2]=shade, [3..6]=nx,ny,nz, [6..9]=obj_vx,obj_vy,obj_vz
+scratch buffer ray_hit[9]: i32;
+
 // Host-written inputs (compile-time read-only inside .Wrela)
 // reset_cfg[0..16]:
 //   0: ball_x, 1: ball_y, 2: ball_z, 3: ball_vx, 4: ball_vy, 5: ball_vz
@@ -97,6 +104,16 @@ input buffer obj_props[8]: i32;
 //   4: smoke_blind_flag (1=blinds optical eye_mat/shade/depth; echo_ring & eye_ir remain physical!), 5..8: reserved
 input buffer sense_cfg2[8]: i32;
 
+// optics_cfg[0..12]: Milestone 9 Unified Causal Optics + Wall Mirror + Steerable Fovea (all 0 = M1-M8 legacy!)
+//   0: mirror_mode (0=off, 1=physical 1-bounce specular wall mirror, 2=matte 0-bounce panel)
+//   1: mirror_axis (0=Z-plane z=plane, 1=X-plane x=plane)
+//   2: mirror_plane_q16, 3: mirror_u0_q16, 4: mirror_u1_q16, 5: mirror_y0_q16, 6: mirror_y1_q16
+//   7: ambient_mode (0=legacy M1-M8 full ambient, 1=custom ambient_q8 in [8])
+//   8: ambient_q8 (0..256; 0=pitch-dark room lit ONLY by unified fire emitter)
+//   9: shadows_enabled (0=off, 1=real hard shadow rays toward unified fire emitter)
+//  10: fovea_yaw_off_bam, 11: fovea_pitch_off_bam
+input buffer optics_cfg[12]: i32;
+
 // Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
 // [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
 // [6..8]: yaw, pitch, [8]: holding_ball, [9]: code_len, [10]: last_typed_kid, [11]: run_trigger_count
@@ -124,6 +141,19 @@ output buffer eye_ir[192]: i32;
 output buffer eye_depth[192]: i32;
 output buffer eye_mat[192]: i32;
 output buffer eye_shade[192]: i32;
+// Event-change stream: packed (delta_depth_q7 << 16) | (delta_shade & 0xFFFF); 0 on static pixels
+output buffer eye_event[192]: i32;
+
+// Milestone 9 Steerable 48x32 High-Res Fovea (1,536 rays, full 1-bounce mirror + hard shadows)
+output buffer fovea_depth[1536]: i32;
+output buffer fovea_mat[1536]: i32;
+output buffer fovea_shade[1536]: i32;
+
+// Milestone 9 360-deg Coherent 4D FMCW Ray Ring (32 azimuth x 4 elevation = 128 rays)
+output buffer fmcw_depth[128]: i32;
+output buffer fmcw_doppler[128]: i32;
+output buffer fmcw_mat_norm[128]: i32;
+output buffer fmcw_shade_ir[128]: i32;
 
 // External third-person mirror camera outputs (16 x 12 = 192 rays, shows agent body + true aim)
 output buffer mirror_depth[192]: i32;
@@ -207,10 +237,11 @@ export fn reset_world() {
     world_state[29] = law_cfg[1];
     world_state[30] = law_cfg[2];
     world_state[31] = 0;
-    // Embodied drone initial pose at (0, 1.50m, 0.60m), facing +Z, empty physical keypad buffer
+    // Embodied drone initial pose at (0, 1.50m, drone_start_z or 0.60m), facing +Z, empty physical keypad buffer
+    let start_dz: i32 = select(sense_cfg2[5] > 0, sense_cfg2[5], AGENT_Z);
     world_state[32] = 0;
     world_state[33] = AGENT_Y;
-    world_state[34] = AGENT_Z;
+    world_state[34] = start_dz;
     world_state[35] = 0;
     world_state[36] = 0;
     world_state[37] = 0;
@@ -223,7 +254,7 @@ export fn reset_world() {
     world_state[44] = 0;  // run_trigger_count
     world_state[45] = drone_perturb[0];
     world_state[46] = AGENT_Y + drone_perturb[1];
-    world_state[47] = AGENT_Z + NUB_LEN;
+    world_state[47] = start_dz + NUB_LEN;
     // Hidden physical/chemical object properties & fire source (Milestone 6 Phase A)
     world_state[48] = select(obj_props[0] > 0, obj_props[0], ONE); // ball_mass_q16
     world_state[49] = obj_props[1];                                // ball_chem_class
@@ -245,6 +276,13 @@ export fn reset_world() {
     while ci < 64 {
         code_buf[ci] = -1;
         ci += 1;
+    }
+    let mut pi: i32 = 0;
+    while pi < 192 {
+        prev_eye_depth[pi] = 0;
+        prev_eye_shade[pi] = 0;
+        eye_event[pi] = 0;
+        pi += 1;
     }
     let mut si: i32 = 0;
     while si < 8 {
@@ -289,16 +327,15 @@ fn emit_sound_event(ex: i32, ey: i32, ez: i32, energy: i32, hardness: i32, kind:
     }
 }
 
-// Sample wind-advected smell plume concentration at (px, pz) in Q12 (0 DIV!).
-fn sample_odor_at(px: i32, pz: i32) -> i32 {
-    let ostr: i32 = sense_cfg2[2];
+// Sample wind-advected plume concentration from source (sx, sz, ostr) at (px, pz) in Q12 (0 DIV!).
+fn sample_plume_at(px: i32, pz: i32, sx: i32, sz: i32, ostr: i32) -> i32 {
     if ostr <= 0 {
         return 0;
     }
-    let dx: i32 = px - sense_cfg2[0];
-    let dz: i32 = pz - sense_cfg2[1];
+    let dx: i32 = px - sx;
+    let dz: i32 = pz - sz;
     let wx: i32 = world_state[17];
-    // Physical wind advection along X: long downwind tail (0.30x stretch), steep upwind decay (2.4x)
+    // Physical wind advection along X: long downwind tail (0.35x stretch), steep upwind decay (2.2x)
     let mut eff_dx: i32 = dx;
     if wx > 16384 {
         eff_dx = select(dx >= 0, q16_mul(dx, 22938), q16_mul(dx, 144179));
@@ -311,6 +348,10 @@ fn sample_odor_at(px: i32, pz: i32) -> i32 {
     let d2_q16: i32 = if d2_raw > 67108864 { 67108864 } else { i32(d2_raw) };
     let inv_d2: i32 = inv_q16(d2_q16 + 32768);
     max(0, min(65535, q16_mul(ostr, inv_d2) >> 6))
+}
+
+fn sample_odor_at(px: i32, pz: i32) -> i32 {
+    sample_plume_at(px, pz, sense_cfg2[0], sense_cfg2[1], sense_cfg2[2])
 }
 
 // Update Stereo Sound, Wind-Advected Stereo Smell, and Local Vector Field + Vestibular senses.
@@ -364,6 +405,8 @@ fn update_phase_b_senses() {
     }
 
     // 2. Wind-Advected Stereo Smell Plume (2 offset nostrils L/R x 2 odorants)
+    //    Unified Fire Emitter couples downwind fire smoke into channel 1 (smell_out[2..4])
+    //    whenever fire_power > 0 and no explicit odor1 overrides it!
     let nos_dx: i32 = q16_mul(11796, cy); // 0.18 m nostril half-spacing
     let nos_dz: i32 = 0 - q16_mul(11796, sy);
     let c_l: i32 = max(0, sample_odor_at(ox - nos_dx, oz - nos_dz) + zero_mean_jitter(seed, tk, 0x736D00, nq));
@@ -371,8 +414,15 @@ fn update_phase_b_senses() {
     if sense_cfg2[3] == 0 {
         smell_out[0] = c_l;
         smell_out[1] = c_r;
-        smell_out[2] = 0;
-        smell_out[3] = 0;
+        if world_state[52] > 0 {
+            let fs_l: i32 = sample_plume_at(ox - nos_dx, oz - nos_dz, world_state[50], world_state[51], world_state[52]);
+            let fs_r: i32 = sample_plume_at(ox + nos_dx, oz + nos_dz, world_state[50], world_state[51], world_state[52]);
+            smell_out[2] = max(0, fs_l + zero_mean_jitter(seed, tk, 0x736D02, nq));
+            smell_out[3] = max(0, fs_r + zero_mean_jitter(seed, tk, 0x736D03, nq));
+        } else {
+            smell_out[2] = 0;
+            smell_out[3] = 0;
+        }
     } else {
         smell_out[0] = 0;
         smell_out[1] = 0;
@@ -1063,17 +1113,122 @@ fn ray_aabb_t(
     }
 }
 
-// Cast a single 3D ray and write `(depth_q12, mat_id, shade_u8)` into target slices at `pix`.
-// `show_agent_body = 1` for the third-person mirror camera so the agent can see its own body & aim!
-fn trace_ray(
+// Compute outward unit normal of an AABB at hit point (hx, hy, hz) into ray_hit[3..6] (0 DIV!).
+fn set_aabb_normal(
+    hx: i32, hy: i32, hz: i32,
+    x0: i32, x1: i32, y0: i32, y1: i32, z0: i32, z1: i32
+) {
+    let dx0: i32 = abs(hx - x0);
+    let dx1: i32 = abs(hx - x1);
+    let dy0: i32 = abs(hy - y0);
+    let dy1: i32 = abs(hy - y1);
+    let dz0: i32 = abs(hz - z0);
+    let dz1: i32 = abs(hz - z1);
+    let mut best: i32 = dx0;
+    let mut nx: i32 = 0 - ONE;
+    let mut ny: i32 = 0;
+    let mut nz: i32 = 0;
+    if dx1 < best { best = dx1; nx = ONE; ny = 0; nz = 0; }
+    if dy0 < best { best = dy0; nx = 0; ny = 0 - ONE; nz = 0; }
+    if dy1 < best { best = dy1; nx = 0; ny = ONE; nz = 0; }
+    if dz0 < best { best = dz0; nx = 0; ny = 0; nz = 0 - ONE; }
+    if dz1 < best { nx = 0; ny = 0; nz = ONE; }
+    ray_hit[3] = nx;
+    ray_hit[4] = ny;
+    ray_hit[5] = nz;
+}
+
+// Cast a deterministic integer hard-shadow ray from surface hit point (hx, hy, hz)
+// toward the unified fire point light at (lx, ly, lz). Returns 1 if occluded, 0 if lit.
+fn is_in_fire_shadow(
+    hx: i32, hy: i32, hz: i32,
+    lx: i32, ly: i32, lz: i32,
+    skip_ball: i32, skip_drone: i32
+) -> i32 {
+    let vx: i32 = lx - hx;
+    let vy: i32 = ly - hy;
+    let vz: i32 = lz - hz;
+    let dist: i32 = vec3_norm_q16(vx, vy, vz);
+    if dist <= 16384 {
+        return 0;
+    }
+    let inv_d: i32 = inv_q16_fast(dist);
+    let sdx: i32 = q16_mul(vx, inv_d);
+    let sdy: i32 = q16_mul(vy, inv_d);
+    let sdz: i32 = q16_mul(vz, inv_d);
+    let sox: i32 = hx + (sdx >> 5);
+    let soy: i32 = hy + (sdy >> 5);
+    let soz: i32 = hz + (sdz >> 5);
+    let t_max: i32 = dist - 22938;
+    if t_max <= 2048 {
+        return 0;
+    }
+    let idx: i32 = inv_q16_fast(sdx);
+    let idy: i32 = inv_q16_fast(sdy);
+    let idz: i32 = inv_q16_fast(sdz);
+
+    // 1. Solid barrier AABB occluder
+    let by1: i32 = world_state[11];
+    if by1 > 0 && world_state[10] > world_state[9] {
+        let tb: i32 = ray_aabb_t(
+            sox, soy, soz, idx, idy, idz,
+            world_state[9], world_state[10], 0, by1, world_state[12], world_state[12] + 26214
+        );
+        if tb < t_max {
+            return 1;
+        }
+    }
+    // 2. Ball sphere occluder
+    if skip_ball == 0 {
+        let ocx: i32 = sox - world_state[0];
+        let ocy: i32 = soy - world_state[1];
+        let ocz: i32 = soz - world_state[2];
+        let b: i64 = (i64(ocx) * i64(sdx) + i64(ocy) * i64(sdy) + i64(ocz) * i64(sdz)) >> 16;
+        let r2_q16: i64 = (i64(BALL_R) * i64(BALL_R)) >> 16;
+        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - r2_q16;
+        let disc: i64 = ((b * b) >> 16) - c;
+        if disc >= 0 {
+            let ts: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
+            if ts > 1024 && ts < t_max {
+                return 1;
+            }
+        }
+    }
+    // 3. Drone chassis & console occluders in embodied mode
+    if drone_cmd[0] != 0 {
+        if skip_drone == 0 {
+            let bx_d: i32 = world_state[32];
+            let by_d: i32 = world_state[33];
+            let bz_d: i32 = world_state[34];
+            let td: i32 = ray_aabb_t(
+                sox, soy, soz, idx, idy, idz,
+                bx_d - 14418, bx_d + 14418, by_d - 11141, by_d + 11141, bz_d - 14418, bz_d + 14418
+            );
+            if td < t_max {
+                return 1;
+            }
+        }
+        let tc: i32 = ray_aabb_t(
+            sox, soy, soz, idx, idy, idz,
+            -186778, -42598, 36045, 206438, KP_Z_BACK, 147456
+        );
+        if tc < t_max {
+            return 1;
+        }
+    }
+    0
+}
+
+// Single-bounce core ray tracer populating scratch buffer `ray_hit[0..9]`:
+//   [0]=best_t (Q16), [1]=best_mat, [2]=final_shade, [3..6]=normal(nx,ny,nz), [6..9]=obj_vel(vx,vy,vz).
+// If `allow_mirror != 0` and ray hits the interior of an active specular wall mirror (`optics_cfg[0] == 1`),
+// writes `ray_hit[1] = 13` so `trace_ray_with_bounce` executes the exact 1-bounce reflection!
+fn trace_ray_single(
     rox: i32, roy: i32, roz: i32,
     dx: i32, dy: i32, dz: i32,
     show_agent_body: i32,
-    out_depth: &mut [i32],
-    out_mat: &mut [i32],
-    out_shade: &mut [i32],
-    pix: i32
-) -> i32 {
+    allow_mirror: i32
+) {
     let idx: i32 = inv_q16_fast(dx);
     let idy: i32 = inv_q16_fast(dy);
     let idz: i32 = inv_q16_fast(dz);
@@ -1081,6 +1236,13 @@ fn trace_ray(
     let mut best_t: i32 = 2097152; // 32 m max
     let mut best_mat: i32 = 0;
     let mut best_shade: i32 = 40;
+    let mut hit_kind: i32 = 0; // 0=plane/custom normal, 1=barrier, 2=ramp, 3=console, 4=drone, 5=sphere
+    let mut bnx: i32 = 0;
+    let mut bny: i32 = ONE;
+    let mut bnz: i32 = 0;
+    let mut ovx: i32 = 0;
+    let mut ovy: i32 = 0;
+    let mut ovz: i32 = 0;
 
     // 1. Floor (y = 0) & goal ring
     if dy < -64 {
@@ -1090,6 +1252,8 @@ fn trace_ray(
             let hz: i32 = roz + q16_mul(dz, tf);
             if hx >= (0 - ROOM_HALF_X) && hx <= ROOM_HALF_X && hz >= 0 && hz <= ROOM_MAX_Z {
                 best_t = tf;
+                bnx = 0; bny = ONE; bnz = 0;
+                hit_kind = 0;
                 let gdx: i64 = i64(hx - world_state[6]);
                 let gdz: i64 = i64(hz - world_state[7]);
                 let gr: i64 = i64(world_state[8]);
@@ -1112,6 +1276,8 @@ fn trace_ray(
             best_t = tc;
             best_mat = 0;
             best_shade = 90;
+            bnx = 0; bny = 0 - ONE; bnz = 0;
+            hit_kind = 0;
         }
     }
 
@@ -1122,6 +1288,8 @@ fn trace_ray(
             best_t = tz;
             best_mat = 3;
             best_shade = 150;
+            bnx = 0; bny = 0; bnz = 0 - ONE;
+            hit_kind = 0;
         }
     } else if dz < -64 {
         let tz: i32 = q16_mul(0 - roz, idz);
@@ -1129,6 +1297,8 @@ fn trace_ray(
             best_t = tz;
             best_mat = 3;
             best_shade = 110;
+            bnx = 0; bny = 0; bnz = ONE;
+            hit_kind = 0;
         }
     }
 
@@ -1139,6 +1309,8 @@ fn trace_ray(
             best_t = tx;
             best_mat = 3;
             best_shade = 135;
+            bnx = 0 - ONE; bny = 0; bnz = 0;
+            hit_kind = 0;
         }
     } else if dx < -64 {
         let tx: i32 = q16_mul((0 - ROOM_HALF_X) - rox, idx);
@@ -1146,6 +1318,68 @@ fn trace_ray(
             best_t = tx;
             best_mat = 3;
             best_shade = 125;
+            bnx = ONE; bny = 0; bnz = 0;
+            hit_kind = 0;
+        }
+    }
+
+    // 4b. Physical Wall Mirror Panel (mat=12 frame/matte, mat=13 interior 1-bounce specular!)
+    let mmode: i32 = optics_cfg[0];
+    if mmode != 0 {
+        let maxis: i32 = optics_cfg[1];
+        let mplane: i32 = optics_cfg[2];
+        let mu0: i32 = optics_cfg[3];
+        let mu1: i32 = optics_cfg[4];
+        let my0: i32 = optics_cfg[5];
+        let my1: i32 = optics_cfg[6];
+        if maxis == 0 {
+            if abs(dz) > 64 {
+                let tm: i32 = q16_mul(mplane - roz, idz);
+                if tm > 1024 && tm < best_t {
+                    let mhx: i32 = rox + q16_mul(dx, tm);
+                    let mhy: i32 = roy + q16_mul(dy, tm);
+                    if mhx >= mu0 && mhx <= mu1 && mhy >= my0 && mhy <= my1 {
+                        best_t = tm;
+                        bnx = 0; bny = 0; bnz = select(dz > 0, 0 - ONE, ONE);
+                        hit_kind = 0;
+                        let in_glass: i32 = select(
+                            mhx > (mu0 + 2621) && mhx < (mu1 - 2621) && mhy > (my0 + 2621) && mhy < (my1 - 2621),
+                            1, 0
+                        );
+                        if allow_mirror != 0 && mmode == 1 && in_glass != 0 {
+                            best_mat = 13; // triggers 1-bounce reflection in caller
+                            best_shade = 225;
+                        } else {
+                            best_mat = 12; // silver bezel or matte 0-bounce panel
+                            best_shade = select(mmode == 1, 235, 135);
+                        }
+                    }
+                }
+            }
+        } else {
+            if abs(dx) > 64 {
+                let tm: i32 = q16_mul(mplane - rox, idx);
+                if tm > 1024 && tm < best_t {
+                    let mhz: i32 = roz + q16_mul(dz, tm);
+                    let mhy: i32 = roy + q16_mul(dy, tm);
+                    if mhz >= mu0 && mhz <= mu1 && mhy >= my0 && mhy <= my1 {
+                        best_t = tm;
+                        bnx = select(dx > 0, 0 - ONE, ONE); bny = 0; bnz = 0;
+                        hit_kind = 0;
+                        let in_glass: i32 = select(
+                            mhz > (mu0 + 2621) && mhz < (mu1 - 2621) && mhy > (my0 + 2621) && mhy < (my1 - 2621),
+                            1, 0
+                        );
+                        if allow_mirror != 0 && mmode == 1 && in_glass != 0 {
+                            best_mat = 13;
+                            best_shade = 225;
+                        } else {
+                            best_mat = 12;
+                            best_shade = select(mmode == 1, 235, 135);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1160,6 +1394,7 @@ fn trace_ray(
             best_t = tb;
             best_mat = 6;
             best_shade = 165;
+            hit_kind = 1;
         }
     }
 
@@ -1177,6 +1412,30 @@ fn trace_ray(
             best_t = tr;
             best_mat = 7;
             best_shade = 190;
+            hit_kind = 2;
+        }
+    }
+
+    // 6b. Unified Fire Emitter visible flame core (mat=7, y in [0.075m, 0.675m] — occluded by 1.10m Task 6B barrier!)
+    if world_state[52] > 0 {
+        let focx: i32 = rox - world_state[50];
+        let focy: i32 = roy - 24576; // y = 0.375 m
+        let focz: i32 = roz - world_state[51];
+        let fb: i64 = (i64(focx) * i64(dx) + i64(focy) * i64(dy) + i64(focz) * i64(dz)) >> 16;
+        // Flame sphere radius 0.30 m (r^2 in Q16 = 5898)
+        let fc: i64 = ((i64(focx) * i64(focx) + i64(focy) * i64(focy) + i64(focz) * i64(focz)) >> 16) - 5898;
+        let fdisc: i64 = ((fb * fb) >> 16) - fc;
+        if fdisc >= 0 {
+            let tf_s: i32 = i32((0 - fb) - isqrt64_exact(fdisc << 16));
+            if tf_s > 1024 && tf_s < best_t {
+                best_t = tf_s;
+                best_mat = 7;
+                best_shade = 255;
+                bnx = ((rox + q16_mul(dx, tf_s)) - world_state[50]) * 3;
+                bny = ((roy + q16_mul(dy, tf_s)) - 24576) * 3;
+                bnz = ((roz + q16_mul(dz, tf_s)) - world_state[51]) * 3;
+                hit_kind = 0;
+            }
         }
     }
 
@@ -1190,6 +1449,8 @@ fn trace_ray(
             best_t = td;
             best_mat = 8; // In-world computer screen
             best_shade = 220;
+            bnx = 0; bny = 0; bnz = 0 - ONE;
+            hit_kind = 0;
         }
     } else {
         // Console housing backplate ([-2.85, -0.65] x [0.55, 2.30] x [2.00, 2.25])
@@ -1201,6 +1462,7 @@ fn trace_ray(
             best_t = tc_box;
             best_mat = 8;
             best_shade = 95;
+            hit_kind = 3;
         }
         // Status monitor above keypad ([-2.75, -0.75] x [2.35, 3.15] x [2.00, 2.25])
         let tm_box: i32 = ray_aabb_t(
@@ -1212,6 +1474,8 @@ fn trace_ray(
             let mstat: i32 = drone_perturb[3];
             best_mat = select(mstat == 1, 14, select(mstat == 2, 15, 8));
             best_shade = select(mstat == 1, 245, select(mstat == 2, 175, 210));
+            bnx = 0; bny = 0; bnz = 0 - ONE;
+            hit_kind = 0;
         }
         // Physical 5x4 = 20 chunky 3D keycaps (fast outer-bbox early-out!)
         let tk_env: i32 = ray_aabb_t(
@@ -1238,6 +1502,8 @@ fn trace_ray(
                         best_t = tk;
                         best_mat = 20 + kid;
                         best_shade = select(kid == pressed_k, 255, 160 + ((kid & 3) * 20));
+                        bnx = 0; bny = 0; bnz = 0 - ONE;
+                        hit_kind = 0;
                     }
                     col += 1;
                 }
@@ -1246,7 +1512,7 @@ fn trace_ray(
         }
     }
 
-    // 8. External mirror only: render agent's own body & true stylus/aim visually in 3D!
+    // 8. Mirror / reflected view only: render agent's own body & true stylus/aim visually in 3D!
     if show_agent_body != 0 {
         if drone_cmd[0] == 0 {
             let ta: i32 = ray_aabb_t(
@@ -1255,8 +1521,10 @@ fn trace_ray(
             );
             if ta < best_t {
                 best_t = ta;
-                best_mat = 9; // Agent body
+                best_mat = 9;
                 best_shade = 200;
+                bnx = 0; bny = 0; bnz = ONE;
+                hit_kind = 0;
             }
             let eff_yaw: i32 = world_state[27];
             let spd_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
@@ -1275,6 +1543,7 @@ fn trace_ray(
                     best_t = t_aim;
                     best_mat = 10;
                     best_shade = 250;
+                    hit_kind = 0;
                 }
             }
             let cam_yaw_vis: i32 = world_state[20] + perturb_cfg[1];
@@ -1292,6 +1561,7 @@ fn trace_ray(
                     best_t = t_vis;
                     best_mat = 11;
                     best_shade = 235;
+                    hit_kind = 0;
                 }
             }
         } else {
@@ -1305,8 +1575,10 @@ fn trace_ray(
             );
             if td_body < best_t {
                 best_t = td_body;
-                best_mat = 9; // Drone chassis
+                best_mat = 9;
                 best_shade = 195;
+                ovx = world_state[35]; ovy = world_state[36]; ovz = world_state[37];
+                hit_kind = 4;
             }
             let nx_t: i32 = world_state[45];
             let ny_t: i32 = world_state[46];
@@ -1315,15 +1587,16 @@ fn trace_ray(
             let scy: i32 = roy - ny_t;
             let scz: i32 = roz - nz_t;
             let sb: i64 = (i64(scx) * i64(dx) + i64(scy) * i64(dy) + i64(scz) * i64(dz)) >> 16;
-            // Stylus tip visual beacon radius 0.16m (r^2 = 1678 Q16)
             let sc: i64 = ((i64(scx) * i64(scx) + i64(scy) * i64(scy) + i64(scz) * i64(scz)) >> 16) - 1678;
             let sdisc: i64 = ((sb * sb) >> 16) - sc;
             if sdisc >= 0 {
                 let t_nub: i32 = i32((0 - sb) - isqrt64_exact(sdisc << 16));
                 if t_nub > 1024 && t_nub < best_t {
                     best_t = t_nub;
-                    best_mat = 10; // True stylus nub tip (visibly reveals hidden nub offset in mirror!)
+                    best_mat = 10;
                     best_shade = 252;
+                    ovx = world_state[35]; ovy = world_state[36]; ovz = world_state[37];
+                    hit_kind = 0;
                 }
             }
         }
@@ -1343,27 +1616,156 @@ fn trace_ray(
         if ts > 1024 && ts < best_t {
             best_t = ts;
             best_mat = 4; // Ball
-            // Surface normal Lambertian shade with overhead light (0.3, 0.9, -0.3)
             let nx: i32 = ((rox + q16_mul(dx, ts)) - world_state[0]) << 2;
             let ny: i32 = ((roy + q16_mul(dy, ts)) - world_state[1]) << 2;
             let nz: i32 = ((roz + q16_mul(dz, ts)) - world_state[2]) << 2;
+            bnx = nx; bny = ny; bnz = nz;
+            ovx = world_state[3]; ovy = world_state[4]; ovz = world_state[5];
             let nl: i32 = (q16_mul(nx, 19661) + q16_mul(ny, 58982) - q16_mul(nz, 19661)) >> 8;
             best_shade = max(55, min(255, 110 + nl));
+            hit_kind = 5;
         }
     }
 
-    // Distance fog attenuation
-    let depth_q12: i32 = best_t >> 4;
-    let atten: i32 = max(16384, ONE - (best_t >> 4));
-    let final_shade: i32 = max(16, min(255, q16_mul(best_shade, atten)));
+    // Resolve hit-point AABB normal when needed
+    let hx: i32 = rox + q16_mul(dx, best_t);
+    let hy: i32 = roy + q16_mul(dy, best_t);
+    let hz: i32 = roz + q16_mul(dz, best_t);
+    if hit_kind == 1 {
+        set_aabb_normal(hx, hy, hz, world_state[9], world_state[10], 0, world_state[11], world_state[12], world_state[12] + 26214);
+        bnx = ray_hit[3]; bny = ray_hit[4]; bnz = ray_hit[5];
+    } else if hit_kind == 2 {
+        let rh: i32 = max(16384, q16_mul(rx1 - rx0, abs(rslope)));
+        set_aabb_normal(hx, hy, hz, rx0, rx1, 0, rh, 144179, 275251);
+        bnx = ray_hit[3]; bny = ray_hit[4]; bnz = ray_hit[5];
+    } else if hit_kind == 3 {
+        set_aabb_normal(hx, hy, hz, -186778, -42598, 36045, 150733, KP_Z_BACK, 147456);
+        bnx = ray_hit[3]; bny = ray_hit[4]; bnz = ray_hit[5];
+    } else if hit_kind == 4 {
+        let bx_d: i32 = world_state[32];
+        let by_d: i32 = world_state[33];
+        let bz_d: i32 = world_state[34];
+        set_aabb_normal(hx, hy, hz, bx_d - 14418, bx_d + 14418, by_d - 11141, by_d + 11141, bz_d - 14418, bz_d + 14418);
+        bnx = ray_hit[3]; bny = ray_hit[4]; bnz = ray_hit[5];
+    }
 
-    out_depth[pix] = depth_q12;
-    out_mat[pix] = best_mat;
-    out_shade[pix] = final_shade;
-    best_mat
+    // Unified Causal Optics Lighting: custom ambient + inverse-square fire Lambertian + real hard shadow rays!
+    // Skipped completely when optics_cfg[7]==0 && optics_cfg[9]==0 for 100% bit-exact M1-M8 compatibility.
+    let mut final_shade: i32 = 0;
+    if optics_cfg[7] == 0 && optics_cfg[9] == 0 {
+        let atten: i32 = max(16384, ONE - (best_t >> 4));
+        final_shade = max(16, min(255, q16_mul(best_shade, atten)));
+    } else if best_mat == 13 {
+        final_shade = best_shade;
+    } else if best_mat == 7 || best_mat == 10 || best_mat == 14 || best_mat == 15 {
+        // Self-emissive flame / beacon / monitor status stays bright even in pitch dark
+        final_shade = best_shade;
+    } else {
+        let amb_q8: i32 = select(optics_cfg[7] != 0, max(0, min(256, optics_cfg[8])), 256);
+        let mut lit_shade: i32 = (best_shade * amb_q8) >> 8;
+        if world_state[52] > 0 {
+            let lx: i32 = world_state[50];
+            let ly: i32 = 49152; // 0.75 m unified fire light height
+            let lz: i32 = world_state[51];
+            let lvx: i32 = lx - hx;
+            let lvy: i32 = ly - hy;
+            let lvz: i32 = lz - hz;
+            let ld: i32 = vec3_norm_q16(lvx, lvy, lvz);
+            let inv_ld: i32 = inv_q16_fast(ld);
+            let ldx: i32 = q16_mul(lvx, inv_ld);
+            let ldy: i32 = q16_mul(lvy, inv_ld);
+            let ldz: i32 = q16_mul(lvz, inv_ld);
+            let ndotl: i32 = max(0, q16_mul(bnx, ldx) + q16_mul(bny, ldy) + q16_mul(bnz, ldz));
+            if ndotl > 0 {
+                let mut shadowed: i32 = 0;
+                if optics_cfg[9] != 0 {
+                    shadowed = is_in_fire_shadow(
+                        hx, hy, hz, lx, ly, lz,
+                        select(best_mat == 4, 1, 0),
+                        select(best_mat == 9, 1, 0)
+                    );
+                }
+                if shadowed == 0 {
+                    let d2_raw: i64 = (i64(ld) * i64(ld)) >> 16;
+                    let d2_q16: i32 = if d2_raw > 67108864 { 67108864 } else { i32(d2_raw) };
+                    let inv_d2: i32 = inv_q16(d2_q16 + 24576);
+                    let rad: i32 = min(524288, q16_mul(world_state[52], inv_d2));
+                    let lam: i32 = q16_mul(rad, ndotl);
+                    let fire_add: i32 = min(255, i32((i64(lam) * i64(best_shade)) >> 16));
+                    lit_shade = min(255, lit_shade + fire_add);
+                }
+            }
+        }
+        let atten: i32 = max(24576, ONE - (best_t >> 4));
+        final_shade = max(0, min(255, q16_mul(lit_shade, atten)));
+        // Pitch-dark unlit surface (0 photons received): passive optical camera sees pure darkness!
+        if optics_cfg[7] != 0 && final_shade <= 2 {
+            final_shade = 0;
+            best_mat = 0;
+            best_t = 0;
+        }
+    }
+
+    ray_hit[0] = best_t;
+    ray_hit[1] = best_mat;
+    ray_hit[2] = final_shade;
+    ray_hit[3] = bnx;
+    ray_hit[4] = bny;
+    ray_hit[5] = bnz;
+    ray_hit[6] = ovx;
+    ray_hit[7] = ovy;
+    ray_hit[8] = ovz;
 }
 
-// Render 16x12 first-person raycast eye view + honest proprioception.
+// Trace ray with real 1-bounce specular reflection off physical wall mirror (`mat=13` interior).
+fn trace_ray_with_bounce(
+    rox: i32, roy: i32, roz: i32,
+    dx: i32, dy: i32, dz: i32,
+    show_agent_body: i32,
+    allow_mirror: i32
+) {
+    trace_ray_single(rox, roy, roz, dx, dy, dz, show_agent_body, allow_mirror);
+    if allow_mirror != 0 && optics_cfg[0] == 1 && ray_hit[1] == 13 {
+        let t1: i32 = ray_hit[0];
+        let hx: i32 = rox + q16_mul(dx, t1);
+        let hy: i32 = roy + q16_mul(dy, t1);
+        let hz: i32 = roz + q16_mul(dz, t1);
+        // Exact integer planar reflection r = d - 2*(d.n)*n (0 DIV, zero drift!)
+        let rdx: i32 = select(optics_cfg[1] == 1, 0 - dx, dx);
+        let rdy: i32 = dy;
+        let rdz: i32 = select(optics_cfg[1] == 0, 0 - dz, dz);
+        // Trace 1-bounce secondary ray with show_agent_body = 1 (true Gallup mirror self-recognition!)
+        trace_ray_single(
+            hx + (rdx >> 6), hy + (rdy >> 6), hz + (rdz >> 6),
+            rdx, rdy, rdz,
+            1, 0
+        );
+        let total_t: i32 = min(2097152, t1 + ray_hit[0]);
+        ray_hit[0] = total_t;
+        // Subtle 0.94x mirror reflectivity so mirror interior looks physically glass-like
+        ray_hit[2] = max(0, min(255, q16_mul(ray_hit[2], 61604)));
+    }
+}
+
+// Cast a single 3D ray and write `(depth_q12, mat_id, shade_u8)` into target slices at `pix`.
+fn trace_ray(
+    rox: i32, roy: i32, roz: i32,
+    dx: i32, dy: i32, dz: i32,
+    show_agent_body: i32,
+    allow_mirror: i32,
+    out_depth: &mut [i32],
+    out_mat: &mut [i32],
+    out_shade: &mut [i32],
+    pix: i32
+) -> i32 {
+    trace_ray_with_bounce(rox, roy, roz, dx, dy, dz, show_agent_body, allow_mirror);
+    out_depth[pix] = ray_hit[0] >> 4;
+    out_mat[pix] = ray_hit[1];
+    out_shade[pix] = ray_hit[2];
+    ray_hit[1]
+}
+
+// Render 16x12 first-person raycast eye view + eye_ir + eye_event + honest proprioception.
 export fn render_eyes() -> i32 {
     let ep_seed: i32 = noise_cfg[0];
     let sensor_amp: i32 = noise_cfg[1];
@@ -1375,6 +1777,7 @@ export fn render_eyes() -> i32 {
     let eye_ox: i32 = select(is_drone != 0, world_state[32], 0);
     let eye_oy: i32 = select(is_drone != 0, world_state[33], AGENT_Y);
     let eye_oz: i32 = select(is_drone != 0, world_state[34], AGENT_Z);
+    let has_prev: i32 = world_state[31];
 
     let mut ball_rays: i32 = 0;
     let mut goal_rays: i32 = 0;
@@ -1382,11 +1785,9 @@ export fn render_eyes() -> i32 {
 
     let mut py: i32 = 0;
     while py < 12 {
-        // Vertical FOV: centered in drone mode for keypad+room viewing, slightly tilted down in legacy mode
         let vy_local: i32 = select(is_drone != 0, 33000 - py * 6000, 18350 - py * 4800);
         let mut px: i32 = 0;
         while px < 16 {
-            // Horizontal FOV across [-0.60, +0.60] (wider [-0.80, +0.80] in drone mode for full keypad view)
             let vx_local: i32 = select(is_drone != 0, (px * 6990) - 52428, (px * 5243) - 39322);
             let vz_local: i32 = ONE;
             let rdx: i32 = q16_mul(vx_local, cy) + q16_mul(vz_local, sy);
@@ -1401,7 +1802,7 @@ export fn render_eyes() -> i32 {
             let mat: i32 = trace_ray(
                 eye_ox, eye_oy, eye_oz,
                 dx, dy, dz,
-                0,
+                0, 1,
                 &mut eye_depth, &mut eye_mat, &mut eye_shade, pix
             );
             // Per-ray Thermal / IR Vision channel (works even in pitch darkness / optical smoke!)
@@ -1425,6 +1826,19 @@ export fn render_eyes() -> i32 {
                 eye_depth[pix] = max(64, eye_depth[pix] + d_jit);
                 eye_shade[pix] = max(0, min(255, eye_shade[pix] + s_jit));
             }
+            // Event-change stream: fires ONLY on real temporal depth/shade shifts!
+            if has_prev != 0 {
+                let dd: i32 = eye_depth[pix] - prev_eye_depth[pix];
+                let ds: i32 = eye_shade[pix] - prev_eye_shade[pix];
+                let ev_d: i32 = select(abs(dd) > 96, max(-127, min(127, dd >> 5)), 0);
+                let ev_s: i32 = select(abs(ds) > 6, max(-127, min(127, ds)), 0);
+                eye_event[pix] = (ev_d << 16) | (ev_s & 65535);
+            } else {
+                eye_event[pix] = 0;
+            }
+            prev_eye_depth[pix] = eye_depth[pix];
+            prev_eye_shade[pix] = eye_shade[pix];
+
             if eye_mat[pix] == 4 {
                 ball_rays += 1;
                 if eye_depth[pix] < min_ball_d {
@@ -1437,6 +1851,7 @@ export fn render_eyes() -> i32 {
         }
         py += 1;
     }
+    world_state[31] = 1;
 
     // Honest proprioception ONLY (no oracle coordinates!)
     proprio[0] = world_state[22]; // tick
@@ -1448,6 +1863,149 @@ export fn render_eyes() -> i32 {
     proprio[6] = goal_rays;
     proprio[7] = min_ball_d;
     ball_rays
+}
+
+// Milestone 9: Steerable 48x32 High-Res Fovea (1,536 rays, narrow +/-20 deg x +/-13.5 deg FOV,
+// full 1-bounce specular wall mirror reflection + fire hard shadows!).
+export fn render_fovea() -> i32 {
+    let ep_seed: i32 = noise_cfg[0];
+    let sensor_amp: i32 = noise_cfg[1];
+    let is_drone: i32 = drone_cmd[0];
+    let ox: i32 = select(is_drone != 0, world_state[32], 0);
+    let oy: i32 = select(is_drone != 0, world_state[33], AGENT_Y);
+    let oz: i32 = select(is_drone != 0, world_state[34], AGENT_Z);
+    let fyaw: i32 = select(is_drone != 0, world_state[38], world_state[20]) + perturb_cfg[1] + optics_cfg[10];
+    let fpitch: i32 = select(is_drone != 0, world_state[39], 0) + optics_cfg[11];
+
+    let sy: i32 = q14_to_q16(sin_c1_q14(fyaw));
+    let cy: i32 = q14_to_q16(cos_c1_q14(fyaw));
+    let sp: i32 = q14_to_q16(sin_c1_q14(fpitch));
+    let cp: i32 = q14_to_q16(cos_c1_q14(fpitch));
+
+    // Camera orthonormal basis: fwd=(cp*sy, sp, cp*cy), right=(cy, 0, -sy), up=(-sp*sy, cp, -sp*cy)
+    let fwd_x: i32 = q16_mul(cp, sy);
+    let fwd_y: i32 = sp;
+    let fwd_z: i32 = q16_mul(cp, cy);
+    let rgt_x: i32 = cy;
+    let rgt_z: i32 = 0 - sy;
+    let up_x: i32 = 0 - q16_mul(sp, sy);
+    let up_y: i32 = cp;
+    let up_z: i32 = 0 - q16_mul(sp, cy);
+
+    let mut active_hits: i32 = 0;
+    let mut py: i32 = 0;
+    while py < 32 {
+        let v: i32 = 15728 - (py * 1015); // +/- 0.24 (~ +/- 13.5 deg)
+        let mut px: i32 = 0;
+        while px < 48 {
+            let u: i32 = (px * 1004) - 23594; // +/- 0.36 (~ +/- 19.8 deg)
+            let rdx: i32 = fwd_x + q16_mul(u, rgt_x) + q16_mul(v, up_x);
+            let rdy: i32 = fwd_y + q16_mul(v, up_y);
+            let rdz: i32 = fwd_z + q16_mul(u, rgt_z) + q16_mul(v, up_z);
+            let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
+            let dx: i32 = q16_mul(rdx, inv_l);
+            let dy: i32 = q16_mul(rdy, inv_l);
+            let dz: i32 = q16_mul(rdz, inv_l);
+
+            let pix: i32 = py * 48 + px;
+            if sense_cfg2[4] != 0 {
+                fovea_depth[pix] = 0;
+                fovea_mat[pix] = 0;
+                fovea_shade[pix] = 0;
+            } else {
+                let mat: i32 = trace_ray(
+                    ox, oy, oz, dx, dy, dz,
+                    0, 1,
+                    &mut fovea_depth, &mut fovea_mat, &mut fovea_shade, pix
+                );
+                if sensor_amp > 0 && fovea_shade[pix] > 0 {
+                    let d_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], 0x666F0000 + pix, sensor_amp);
+                    let s_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], 0x666F4000 + pix, sensor_amp >> 4);
+                    fovea_depth[pix] = max(64, fovea_depth[pix] + d_jit);
+                    fovea_shade[pix] = max(0, min(255, fovea_shade[pix] + s_jit));
+                }
+                if mat == 4 || mat == 9 || mat == 10 {
+                    active_hits += 1;
+                }
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    active_hits
+}
+
+// Milestone 9: 360-degree Coherent 4D FMCW Ray Ring (32 azimuth x 4 elevation = 128 rays).
+// Outputs strictly local (depth, radial Doppler velocity, packed mat+normal, packed shade+IR).
+export fn render_fmcw_360() -> i32 {
+    let is_d: i32 = drone_cmd[0];
+    let ox: i32 = select(is_d != 0, world_state[32], 0);
+    let oy: i32 = select(is_d != 0, world_state[33], AGENT_Y);
+    let oz: i32 = select(is_d != 0, world_state[34], AGENT_Z);
+    let avx: i32 = select(is_d != 0, world_state[35], 0);
+    let avy: i32 = select(is_d != 0, world_state[36], 0);
+    let avz: i32 = select(is_d != 0, world_state[37], 0);
+    let base_yaw: i32 = select(is_d != 0, world_state[38], world_state[20]);
+    let seed: i32 = noise_cfg[0];
+    let tk: i32 = world_state[22];
+    let nq: i32 = obj_props[7];
+
+    let mut ball_hits: i32 = 0;
+    let mut el: i32 = 0;
+    while el < 4 {
+        // 4 elevation rows spanning [+0.21, +0.07, -0.07, -0.21] (8 deg spacing)
+        let vy_local: i32 = 13763 - el * 9175;
+        let mut az: i32 = 0;
+        while az < 32 {
+            let ang: i32 = base_yaw + (az << 11); // 32 * 2048 = 65536 BAM (360 deg)
+            let sx: i32 = q14_to_q16(sin_c1_q14(ang));
+            let cz: i32 = q14_to_q16(cos_c1_q14(ang));
+            let inv_l: i32 = inv_q16_fast(vec3_norm_q16(sx, vy_local, cz));
+            let dx: i32 = q16_mul(sx, inv_l);
+            let dy: i32 = q16_mul(vy_local, inv_l);
+            let dz: i32 = q16_mul(cz, inv_l);
+
+            trace_ray_single(ox, oy, oz, dx, dy, dz, 0, 0);
+            let idx_r: i32 = (el << 5) + az;
+            let hit_t: i32 = ray_hit[0];
+            let mat: i32 = ray_hit[1];
+            let shade: i32 = ray_hit[2];
+
+            // Strictly local Doppler radial velocity: (v_obj - v_agent) . ray_dir in Q12 m/s!
+            let rvx: i32 = ray_hit[6] - avx;
+            let rvy: i32 = ray_hit[7] - avy;
+            let rvz: i32 = ray_hit[8] - avz;
+            let dop_q16: i32 = q16_mul(rvx, dx) + q16_mul(rvy, dy) + q16_mul(rvz, dz);
+            let dop_q12: i32 = (dop_q16 >> 4) + zero_mean_jitter(seed, tk, 0x646F7000 + idx_r, nq);
+
+            let d_q12: i32 = max(64, (hit_t >> 4) + zero_mean_jitter(seed, tk, 0x666D0000 + idx_r, nq));
+            // Pack mat_id + signed 8-bit surface normal (nx, ny, nz)
+            let pnx: i32 = max(0, min(255, (ray_hit[3] >> 9) + 128));
+            let pny: i32 = max(0, min(255, (ray_hit[4] >> 9) + 128));
+            let pnz: i32 = max(0, min(255, (ray_hit[5] >> 9) + 128));
+            let mat_norm: i32 = (mat & 255) | (pnx << 8) | (pny << 16) | (pnz << 24);
+
+            // Co-registered thermal IR at hit point
+            let mut ir_val: i32 = 0;
+            if world_state[52] > 0 {
+                let hx_ir: i32 = ox + q16_mul(dx, hit_t);
+                let hy_ir: i32 = oy + q16_mul(dy, hit_t);
+                let hz_ir: i32 = oz + q16_mul(dz, hit_t);
+                ir_val = min(65535, sample_temp_at(hx_ir, hy_ir, hz_ir));
+            }
+            fmcw_depth[idx_r] = d_q12;
+            fmcw_doppler[idx_r] = dop_q12;
+            fmcw_mat_norm[idx_r] = mat_norm;
+            fmcw_shade_ir[idx_r] = (shade & 255) | (ir_val << 16);
+
+            if mat == 4 {
+                ball_hits += 1;
+            }
+            az += 1;
+        }
+        el += 1;
+    }
+    ball_hits
 }
 
 // Render 16x12 third-person ceiling/chase mirror view (used ONLY when Curtain == ON).
@@ -1475,7 +2033,7 @@ export fn render_mirror() -> i32 {
                 let mat: i32 = trace_ray(
                     rox, roy, roz,
                     dx, dy, dz,
-                    1,
+                    1, 0,
                     &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
                 );
                 if mat == 9 || mat == 10 || mat == 11 {
@@ -1486,12 +2044,9 @@ export fn render_mirror() -> i32 {
             py += 1;
         }
     } else {
-        // Third-person chase mirror behind & above the drone: frames drone chassis (mat=9)
-        // AND true perturbed stylus tip (mat=10) cleanly unoccluded in 16x12 rays!
         let rox: i32 = world_state[32];
-        let roy: i32 = min(ROOM_MAX_Y - 16384, world_state[33] + 55706); // +0.85 m above
-        let roz: i32 = max(8192, world_state[34] - 72090);               // -1.10 m behind
-        // Basis: forward=(0, -0.55, +0.835), right=(1, 0, 0), up=(0, +0.835, +0.55)
+        let roy: i32 = min(ROOM_MAX_Y - 16384, world_state[33] + 55706);
+        let roz: i32 = max(8192, world_state[34] - 72090);
         let mut py: i32 = 0;
         while py < 12 {
             let v: i32 = 24750 - py * 4500;
@@ -1509,7 +2064,7 @@ export fn render_mirror() -> i32 {
                 let mat: i32 = trace_ray(
                     rox, roy, roz,
                     dx, dy, dz,
-                    1,
+                    1, 0,
                     &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
                 );
                 if mat == 9 || mat == 10 {

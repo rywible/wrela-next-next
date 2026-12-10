@@ -750,3 +750,229 @@ fn echo_ring_detects_solid_console_housing_aabb() {
         "forward echo sector[0] must hit console housing at z=2.0m (~1.0m ahead), not far wall (7.0m); got {front_m:.3} m"
     );
 }
+
+#[test]
+fn milestone9_unified_fire_shadows_wall_mirror_fmcw_and_events() {
+    use wrela_runtime::env3d::{
+        DroneAction, DronePerturbation, FmcwFrame, ObjectPropsConfig, OpticsConfig, FMCW_RAYS,
+        FOVEA_RAYS,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    // 1. Unified Fire Emitter: visible flame (mat=7) + hard shadows in pitch-dark room + downwind smoke smell[2..4]
+    // Fire at (+1.1m, 0.75m, 2.8m), ball at (+0.1m, 0.55m, 3.2m) -> casts dramatic hard shadow onto floor/left wall!
+    let ep_shadow = EpisodeConfig {
+        ball_pos: [6554, 36045, 209715], // (+0.1m, 0.55m, 3.2m)
+        ball_vel: [0, 0, 0],
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        wind_x: 163840, // +2.5 m/s^2 wind
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 72090, // +1.1m (clear of left console!)
+            fire_z_q16: 183501, // 2.8m (inside drone eye FOV)
+            fire_power_q16: 2_621_440, // 40.0 Q16 radiant power
+            fire_radius_q16: 55706,
+            fire_updraft_q16: 655360,
+            ..ObjectPropsConfig::default()
+        },
+        optics: OpticsConfig {
+            ambient_mode: 1,
+            ambient_q8: 0, // pitch dark room lit ONLY by unified fire!
+            shadows_enabled: 1,
+            fovea_yaw_off_bam: -3200, // look toward the ball's hard shadow on floor/left-center
+            fovea_pitch_off_bam: -3800,
+            ..OpticsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let (o_lit, _) = host
+        .reset_drone(ep_shadow, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Unified fire drives visible flame (mat=7), fire-lit surfaces, thermal skin, AND downwind smoke smell[2..4]!
+    assert!(
+        o_lit.eye_mat.iter().any(|&m| m == 7),
+        "unified fire emitter must be visible as mat=7 flame when unoccluded"
+    );
+    assert!(
+        o_lit.smell[2] > 200 || o_lit.smell[3] > 200,
+        "unified fire emitter must couple downwind fire smoke into smell_out[2..4] (got {:?})",
+        o_lit.smell
+    );
+
+    // Compare Shadows ON vs Shadows OFF on fovea looking toward the wall behind the ball
+    let fov_shadow_on = host.render_fovea().unwrap();
+    assert_eq!(fov_shadow_on.shade.len(), FOVEA_RAYS);
+    let dark_with_shadow = fov_shadow_on.shade.iter().filter(|&&s| s == 0).count();
+
+    let mut opt_no_shad = ep_shadow.optics;
+    opt_no_shad.shadows_enabled = 0;
+    host.set_optics_cfg(opt_no_shad).unwrap();
+    let fov_shadow_off = host.render_fovea().unwrap();
+    let dark_without_shadow = fov_shadow_off.shade.iter().filter(|&&s| s == 0).count();
+    assert!(
+        dark_with_shadow > dark_without_shadow + 15,
+        "real hard shadow rays must cast dark shadow pixels behind ball (on={dark_with_shadow}, off={dark_without_shadow})"
+    );
+
+    // Pitch-dark room with Fire OFF -> 100% black passive optical eyes!
+    let mut ep_dark = ep_shadow;
+    ep_dark.obj_props.fire_power_q16 = 0;
+    let (o_dark, _) = host
+        .reset_drone(ep_dark, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(
+        o_dark.eye_shade.iter().all(|&s| s == 0) && o_dark.eye_mat.iter().all(|&m| m == 0),
+        "pitch-dark room with fire OFF must produce 0 photons in passive eyes"
+    );
+
+    // Task 6B safety check: 1.10m solid barrier at z=2.0m MUST completely occlude fire flame behind it!
+    let ep_6b_occ = EpisodeConfig {
+        barrier_x0: -144179,
+        barrier_x1: 144179,
+        barrier_y1: 72090, // 1.10m tall
+        barrier_z0: 131072, // z=2.0m
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 65536,
+            fire_z_q16: 183501, // 2.8m behind barrier
+            fire_power_q16: 1_310_720,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let (o_occ, _) = host
+        .reset_drone(ep_6b_occ, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(
+        !o_occ.eye_mat.iter().any(|&m| m == 7),
+        "Task 6B 1.10m barrier MUST completely hide the visible fire flame behind it!"
+    );
+
+    // 2. Physical 1-Bounce Specular Wall Mirror (CurtainMode::Off! ZERO third-person camera!)
+    // Mirror mounted on Z=2.6m facing -Z; drone at (0, 1.5m, 0.6m) looking +Z sees its own chassis (mat=9),
+    // its bent yellow stylus (mat=10), AND a red ball (mat=4) behind the drone at z=0.4m!
+    let ep_mirror = EpisodeConfig {
+        ball_pos: [52429, 98304, 32768], // ball at (+0.8m, 1.5m, 0.5m) right beside/behind drone (outside direct forward FOV!)
+        ball_vel: [0, 0, 0],
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        optics: OpticsConfig {
+            mirror_mode: 1, // 1-bounce specular mirror
+            mirror_axis: 0, // Z-plane
+            mirror_plane_q16: 170394, // z = 2.6 m
+            mirror_u0_q16: -117965, // x in [-1.8m, +1.8m]
+            mirror_u1_q16: 117965,
+            mirror_y0_q16: 39322, // y in [0.6m, 2.6m]
+            mirror_y1_q16: 170394,
+            ..OpticsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let bend = DronePerturbation {
+        nub_offset_x_q16: 16384, // +0.25m visible bend in mirror!
+        nub_offset_y_q16: -9830,
+        thruster_bias_x_q16: 0,
+    };
+    let (o_mir, _) = host
+        .reset_drone(ep_mirror, PerturbationConfig::default(), bend)
+        .unwrap();
+    assert!(o_mir.curtain.is_none(), "physical wall mirror must work with CurtainMode::Off!");
+    let fov_mir = host.render_fovea().unwrap();
+    assert!(
+        fov_mir.mat.iter().any(|&m| m == 9),
+        "1-bounce physical wall mirror must reflect drone's own chassis (mat=9) into first-person fovea"
+    );
+    assert!(
+        fov_mir.mat.iter().any(|&m| m == 10),
+        "1-bounce physical wall mirror must reflect drone's own bent stylus tip (mat=10) into first-person fovea"
+    );
+    assert!(
+        fov_mir.mat.iter().any(|&m| m == 4),
+        "1-bounce physical wall mirror must reflect behind-agent red ball (mat=4) into first-person fovea"
+    );
+
+    // Ablation: MATTE wall mirror (mirror_mode = 2, 0-bounce) sees ZERO body/stylus/ball reflection!
+    let mut opt_matte = ep_mirror.optics;
+    opt_matte.mirror_mode = 2;
+    host.set_optics_cfg(opt_matte).unwrap();
+    let fov_matte = host.render_fovea().unwrap();
+    assert!(
+        !fov_matte.mat.iter().any(|&m| m == 9 || m == 10 || m == 4),
+        "matte 0-bounce panel must hide body/stylus/ball reflection"
+    );
+
+    // 3. Suprahuman 360-deg 4D FMCW Vision: detect fast ball directly BEHIND drone with exact Doppler sign!
+    // Drone sits at (0, 1.5m, 3.0m) after moving, or simpler: ball at (0, 1.5m, 0.35m) behind drone at (0, 1.5m, 0.6m) -> wait:
+    // put ball behind drone at z = 0.25m? Better: fly drone to z = 3.0m or test ball at x = -2.2m (90 deg left, outside 16x12 FOV!)
+    let ep_fmcw = EpisodeConfig {
+        ball_pos: [-131072, 98304, 39322], // x = -2.0m, y = 1.5m, z = 0.6m (pure 90 deg left: invisible to forward eyes!)
+        ball_vel: [-262144, 0, 0], // -4.0 m/s moving AWAY along -X -> positive radial Doppler!
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        ..EpisodeConfig::default()
+    };
+    let (o_fmcw, _) = host
+        .reset_drone(ep_fmcw, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert_eq!(o_fmcw.proprio[5], 0, "ball at 90 deg left must be invisible to standard forward 16x12 eyes");
+    let fmcw_on = host.render_fmcw_360(true).unwrap();
+    assert_eq!(fmcw_on.depth.len(), FMCW_RAYS);
+    let ball_fmcw_rays: Vec<usize> = (0..FMCW_RAYS)
+        .filter(|&i| FmcwFrame::unpack_mat(fmcw_on.mat_norm[i]) == 4)
+        .collect();
+    assert!(
+        !ball_fmcw_rays.is_empty(),
+        "360-deg FMCW ring must detect ball at 90 deg left in 1 frame"
+    );
+    let dop_receding = fmcw_on.doppler[ball_fmcw_rays[0]];
+    assert!(
+        dop_receding > 10_000,
+        "receding ball at -4 m/s along -X must produce strong positive radial Doppler (> +2.5 m/s Q12, got {dop_receding})"
+    );
+
+    // 4. Event-Change Stream (`eye_event`): 0 on initial/static frame, non-zero on moving ball!
+    let ep_ev = EpisodeConfig {
+        ball_pos: [0, 98304, 163840], // right in front of drone at z = 2.5m
+        ball_vel: [393216, 0, 0],     // moving +6 m/s laterally across FOV
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        ramp_x0: 0,
+        ramp_x1: 0,
+        ramp_slope_q16: 0,
+        ..EpisodeConfig::default()
+    };
+    let (o_ev0, _) = host
+        .reset_drone(ep_ev, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(
+        o_ev0.eye_event.iter().all(|&e| e == 0),
+        "initial frame eye_event must be all 0"
+    );
+    let (o_ev1, _, _) = host.step_drone(&engine, DroneAction::default()).unwrap();
+    let active_events = o_ev1.eye_event.iter().filter(|&&e| e != 0).count();
+    assert!(
+        active_events >= 2,
+        "moving ball across eye FOV must trigger non-zero eye_event spikes (got {active_events})"
+    );
+}

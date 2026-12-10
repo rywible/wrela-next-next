@@ -6,6 +6,7 @@ use wrela_train::benchmarks::run_full_suite;
 use wrela_train::closed_loop_bench::run_milestone8_benchmark;
 use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
+use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -312,6 +313,61 @@ fn print_milestone8_report(rep: &wrela_train::closed_loop_bench::Milestone8Repor
     );
 }
 
+fn print_milestone9_report(rep: &wrela_train::milestone9_bench::Milestone9Report) {
+    println!("\n=== MILESTONE 9: UNIFIED CAUSAL OPTICS + SUPRAHUMAN VISION + LEARNED PATCH-CONV ({} SEEDS) ===", rep.seeds);
+
+    println!("\n--- Task 9A: Unified Fire Light & Hard-Shadow Triangulation (Dark Room amb=0, 48x32 Raw PatchConv, 0 Ball Px) ---");
+    println!(
+        "{:<22} | {:<18} | {:>8} | {:>7} | {:>7} | {:>7} | {:>8} | {:>8}",
+        "Model", "Condition", "PosMAE m", "X MAE", "Y MAE", "Z MAE", "<25cm %", "BallPx%"
+    );
+    println!("{}", "-".repeat(102));
+    for r in &rep.task9a {
+        println!(
+            "{:<22} | {:<18} | {:>8.3} | {:>7.3} | {:>7.3} | {:>7.3} | {:>7.1}% | {:>7.2}%",
+            r.model_name, r.condition, r.pos_mae_m, r.x_mae_m, r.y_mae_m, r.z_mae_m, r.within_25cm_pct, r.direct_ball_px_pct
+        );
+    }
+
+    println!("\n--- Task 9B: Physical 1-Bounce Wall Mirror (Gallup Self-Bend + Corner Periscope, Curtain=OFF, 48x32 Raw PatchConv) ---");
+    println!(
+        "{:<22} | {:<18} | {:>10} | {:>12} | {:>9} | {:>8}",
+        "Model", "Condition", "BendMAE cm", "BallMAE cm", "CompHit%", "DirBall%"
+    );
+    println!("{}", "-".repeat(94));
+    for r in &rep.task9b {
+        println!(
+            "{:<22} | {:<18} | {:>10.2} | {:>12.2} | {:>8.1}% | {:>7.2}%",
+            r.model_name, r.condition, r.bend_mae_cm, r.corner_ball_mae_cm, r.comp_hit_pct, r.direct_ball_px_pct
+        );
+    }
+
+    println!("\n--- Task 9C: Suprahuman 360-deg 4D FMCW vs Standard 16x12 Eye (1-Frame, Raw Learned PatchConv Only) ---");
+    println!(
+        "{:<22} | {:<20} | {:>10} | {:>10} | {:>11} | {:>9}",
+        "Model", "Modality", "DirMAE deg", "VelMAE m/s", "Fut0.5s m", "Hit<60cm%"
+    );
+    println!("{}", "-".repeat(96));
+    for r in &rep.task9c {
+        println!(
+            "{:<22} | {:<20} | {:>10.2} | {:>10.3} | {:>11.3} | {:>8.1}%",
+            r.model_name, r.modality, r.dir_mae_deg, r.vel_mae_ms, r.fut_05s_mae_m, r.hit_60cm_pct
+        );
+    }
+
+    let w = &rep.task9c_wasm;
+    println!("\n--- Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary 32x4 4D FMCW PatchConv + Recurrent) ---");
+    println!(
+        "  wasm={} B | tables={} B | compile={:.2} ms | audit_0FP_0DIV_0IMP={} | frames={} | max_abs_lsb_diff={}",
+        w.wasm_bytes, w.table_bytes, w.compile_ms, w.audit_0fp_0div_0imp, w.verified_frames, w.max_abs_lsb_diff
+    );
+    println!(
+        "  live WASM parity: DirMAE={:.2} deg | VelMAE={:.3} m/s | Fut0.5s={:.3} m | Hit<60cm={:.1}% | 1-core={:.0} frames/s",
+        w.dir_mae_deg, w.vel_mae_ms, w.fut_05s_mae_m, w.hit_60cm_pct, w.infer_ticks_per_sec
+    );
+    println!("  visual verification stills saved to: renders/m9_optics/01_fire_hard_shadow.png, 02_physical_wall_mirror.png, 03_suprahuman_fmcw_360.png");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -322,6 +378,7 @@ fn main() {
     let milestone6_only = args.iter().any(|a| a == "--milestone6");
     let milestone7_only = args.iter().any(|a| a == "--milestone7");
     let milestone8_only = args.iter().any(|a| a == "--milestone8");
+    let milestone9_only = args.iter().any(|a| a == "--milestone9");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -332,7 +389,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -392,6 +449,13 @@ fn main() {
                 process::exit(1);
             });
             print_milestone8_report(&m8);
+        }
+        if milestone9_only {
+            let m9 = run_milestone9_suite(n_seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_milestone9_report(&m9);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

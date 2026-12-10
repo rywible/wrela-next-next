@@ -113,14 +113,14 @@ pub fn write_png_rgb(path: &Path, w: usize, h: usize, rgb: &[u8]) -> Result<(), 
 
 // ================================ CANVAS & 5x7 BITMAP FONT ================================
 
-struct Canvas {
-    w: usize,
-    h: usize,
-    rgb: Vec<u8>,
+pub(crate) struct Canvas {
+    pub(crate) w: usize,
+    pub(crate) h: usize,
+    pub(crate) rgb: Vec<u8>,
 }
 
 impl Canvas {
-    fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
+    pub(crate) fn new(w: usize, h: usize, bg: [u8; 3]) -> Self {
         let mut rgb = vec![0u8; w * h * 3];
         for px in rgb.chunks_exact_mut(3) {
             px.copy_from_slice(&bg);
@@ -129,7 +129,7 @@ impl Canvas {
     }
 
     #[inline]
-    fn set_px(&mut self, x: i32, y: i32, c: [u8; 3]) {
+    pub(crate) fn set_px(&mut self, x: i32, y: i32, c: [u8; 3]) {
         if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             let idx = ((y as usize) * self.w + (x as usize)) * 3;
             self.rgb[idx] = c[0];
@@ -139,7 +139,7 @@ impl Canvas {
     }
 
     #[inline]
-    fn blend_px(&mut self, x: i32, y: i32, c: [u8; 3], alpha: f32) {
+    pub(crate) fn blend_px(&mut self, x: i32, y: i32, c: [u8; 3], alpha: f32) {
         if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             let idx = ((y as usize) * self.w + (x as usize)) * 3;
             let a = alpha.clamp(0.0, 1.0);
@@ -150,7 +150,7 @@ impl Canvas {
         }
     }
 
-    fn fill_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, c: [u8; 3]) {
+    pub(crate) fn fill_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, c: [u8; 3]) {
         for y in y0.max(0)..(y0 + rh).min(self.h as i32) {
             for x in x0.max(0)..(x0 + rw).min(self.w as i32) {
                 self.set_px(x, y, c);
@@ -158,7 +158,7 @@ impl Canvas {
         }
     }
 
-    fn stroke_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, c: [u8; 3]) {
+    pub(crate) fn stroke_rect(&mut self, x0: i32, y0: i32, rw: i32, rh: i32, c: [u8; 3]) {
         for x in x0..(x0 + rw) {
             self.set_px(x, y0, c);
             self.set_px(x, y0 + rh - 1, c);
@@ -169,7 +169,7 @@ impl Canvas {
         }
     }
 
-    fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 3], thick: i32) {
+    pub(crate) fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: [u8; 3], thick: i32) {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
@@ -187,7 +187,7 @@ impl Canvas {
         }
     }
 
-    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3], alpha: f32) {
+    pub(crate) fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 3], alpha: f32) {
         let ir = r.ceil() as i32;
         let icx = cx.round() as i32;
         let icy = cy.round() as i32;
@@ -230,7 +230,7 @@ impl Canvas {
         }
     }
 
-    fn draw_text(&mut self, x0: i32, y0: i32, s: &str, c: [u8; 3], scale: i32) {
+    pub(crate) fn draw_text(&mut self, x0: i32, y0: i32, s: &str, c: [u8; 3], scale: i32) {
         let mut cx = x0;
         for ch in s.chars() {
             let g = glyph_5x7(ch.to_ascii_uppercase());
@@ -296,6 +296,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         _ => [0x00; 7],
     }
 }

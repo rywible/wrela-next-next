@@ -17,6 +17,14 @@ pub const EYE_W: usize = 16;
 pub const EYE_H: usize = 12;
 pub const EYE_RAYS: usize = EYE_W * EYE_H;
 
+pub const FOVEA_W: usize = 48;
+pub const FOVEA_H: usize = 32;
+pub const FOVEA_RAYS: usize = FOVEA_W * FOVEA_H;
+
+pub const FMCW_AZ: usize = 32;
+pub const FMCW_EL: usize = 4;
+pub const FMCW_RAYS: usize = FMCW_AZ * FMCW_EL;
+
 /// Embedded `std/math.Wrela` source for zero-I/O in-memory compilation of nested inner sims.
 pub const STD_MATH_WRELA: &str = include_str!("../../../std/math.Wrela");
 /// Embedded `worlds/world3d.Wrela` source for fast self-contained outer world instantiation.
@@ -167,6 +175,8 @@ pub struct ObjectPropsConfig {
     pub smoke_blind: bool,
     /// Compute deadline / fuel budget for digital Compute Proprioception sense (`0` = default 5M).
     pub compute_rollout_budget: i32,
+    /// Optional initial drone Z coordinate in Q16 (`0` = default `0.60 m`).
+    pub drone_start_z_q16: i32,
 }
 
 impl Default for ObjectPropsConfig {
@@ -186,7 +196,94 @@ impl Default for ObjectPropsConfig {
             odor_kind: 0,
             smoke_blind: false,
             compute_rollout_budget: 72,
+            drone_start_z_q16: 0,
         }
+    }
+}
+
+/// Milestone 9 Unified Causal Optics + Physical Wall Mirror + Steerable Fovea configuration.
+/// Default is all zeros so M1–M8 episodes remain 100% bit-exact backwards-compatible.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct OpticsConfig {
+    /// `0` = off, `1` = physical 1-bounce specular wall mirror (`mat=12` bezel + real reflection),
+    /// `2` = matte 0-bounce non-reflective panel (`mat=12`, ablation control).
+    pub mirror_mode: i32,
+    /// `0` = Z-plane (`z = mirror_plane_q16`), `1` = X-plane (`x = mirror_plane_q16`).
+    pub mirror_axis: i32,
+    pub mirror_plane_q16: i32,
+    pub mirror_u0_q16: i32,
+    pub mirror_u1_q16: i32,
+    pub mirror_y0_q16: i32,
+    pub mirror_y1_q16: i32,
+    /// `0` = legacy M1-M8 full ambient, `1` = custom `ambient_q8` (`0` = pitch dark lit ONLY by fire).
+    pub ambient_mode: i32,
+    pub ambient_q8: i32,
+    /// `0` = off, `1` = cast deterministic integer hard-shadow rays toward unified fire emitter.
+    pub shadows_enabled: i32,
+    /// Steerable 48x32 fovea yaw offset in BAM (65536 = 360 deg).
+    pub fovea_yaw_off_bam: i32,
+    /// Steerable 48x32 fovea pitch offset in BAM.
+    pub fovea_pitch_off_bam: i32,
+}
+
+impl OpticsConfig {
+    pub fn to_i32_array(&self) -> [i32; 12] {
+        [
+            self.mirror_mode,
+            self.mirror_axis,
+            self.mirror_plane_q16,
+            self.mirror_u0_q16,
+            self.mirror_u1_q16,
+            self.mirror_y0_q16,
+            self.mirror_y1_q16,
+            self.ambient_mode,
+            self.ambient_q8,
+            self.shadows_enabled,
+            self.fovea_yaw_off_bam,
+            self.fovea_pitch_off_bam,
+        ]
+    }
+}
+
+/// Steerable 48x32 high-res fovea frame rendered by `world3d.wasm::render_fovea()`.
+#[derive(Debug, Clone)]
+pub struct FoveaFrame {
+    pub depth: Vec<i32>,
+    pub mat: Vec<i32>,
+    pub shade: Vec<i32>,
+}
+
+/// 360-degree coherent 4D FMCW ray ring (32 azimuth x 4 elevation = 128 rays) rendered by `world3d.wasm::render_fmcw_360()`.
+#[derive(Debug, Clone)]
+pub struct FmcwFrame {
+    pub depth: Vec<i32>,
+    pub doppler: Vec<i32>,
+    pub mat_norm: Vec<i32>,
+    pub shade_ir: Vec<i32>,
+}
+
+impl FmcwFrame {
+    #[inline]
+    pub fn unpack_mat(mn: i32) -> i32 {
+        mn & 0xFF
+    }
+
+    #[inline]
+    pub fn unpack_normal(mn: i32) -> [f32; 3] {
+        let nx = (((mn >> 8) & 0xFF) as f32 - 128.0) / 128.0;
+        let ny = (((mn >> 16) & 0xFF) as f32 - 128.0) / 128.0;
+        let nz = (((mn >> 24) & 0xFF) as f32 - 128.0) / 128.0;
+        [nx, ny, nz]
+    }
+
+    #[inline]
+    pub fn unpack_shade(si: i32) -> i32 {
+        si & 0xFFFF
+    }
+
+    #[inline]
+    pub fn unpack_ir(si: i32) -> i32 {
+        ((si as u32) >> 16) as i32
     }
 }
 
@@ -213,6 +310,7 @@ pub struct EpisodeConfig {
     pub law_param0: i32,
     pub law_param1: i32,
     pub obj_props: ObjectPropsConfig,
+    pub optics: OpticsConfig,
 }
 
 impl Default for EpisodeConfig {
@@ -239,6 +337,7 @@ impl Default for EpisodeConfig {
             law_param0: 0,
             law_param1: 0,
             obj_props: ObjectPropsConfig::default(),
+            optics: OpticsConfig::default(),
         }
     }
 }
@@ -489,6 +588,8 @@ pub struct AgentObservation {
     pub eye_depth: Vec<i32>,
     pub eye_mat: Vec<i32>,
     pub eye_shade: Vec<i32>,
+    /// Milestone 9 Event-Change Stream (`(delta_depth_q7 << 16) | (delta_shade & 0xFFFF)`).
+    pub eye_event: Vec<i32>,
     pub proprio: [i32; 8],
     pub curtain: Option<CurtainTelemetry>,
     /// Milestone 6 Phase A strictly-local sensory bus channels (gated by `SensoryBusConfig`):
@@ -1156,11 +1257,13 @@ impl World3DHost {
                 op.odor_strength_q16,
                 op.odor_kind,
                 if op.smoke_blind { 1 } else { 0 },
-                0,
+                op.drone_start_z_q16,
                 0,
                 0,
             ],
         )?;
+        self.cart
+            .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
         self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
@@ -1256,11 +1359,13 @@ impl World3DHost {
                 op.odor_strength_q16,
                 op.odor_kind,
                 if op.smoke_blind { 1 } else { 0 },
-                0,
+                op.drone_start_z_q16,
                 0,
                 0,
             ],
         )?;
+        self.cart
+            .write_i32_buffer("optics_cfg", &ep.optics.to_i32_array())?;
         self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
         self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
@@ -1300,6 +1405,53 @@ impl World3DHost {
             self.monitor_status,
         ];
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)
+    }
+
+    /// Update Milestone 9 `optics_cfg` live (e.g., to steer the `48x32` fovea or toggle mirror/shadows).
+    pub fn set_optics_cfg(&mut self, optics: OpticsConfig) -> Result<(), String> {
+        self.episode.optics = optics;
+        self.cart
+            .write_i32_buffer("optics_cfg", &optics.to_i32_array())
+    }
+
+    /// Steer the high-res `48x32` fovea relative to the agent's heading.
+    pub fn set_fovea_aim(&mut self, yaw_off_bam: i32, pitch_off_bam: i32) -> Result<(), String> {
+        self.episode.optics.fovea_yaw_off_bam = yaw_off_bam;
+        self.episode.optics.fovea_pitch_off_bam = pitch_off_bam;
+        self.cart
+            .write_i32_buffer("optics_cfg", &self.episode.optics.to_i32_array())
+    }
+
+    /// Render the steerable `48x32` high-resolution fovea (`1,536` rays) with 1-bounce mirror & hard shadows.
+    pub fn render_fovea(&mut self) -> Result<FoveaFrame, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        let _ = self.cart.call_i32("render_fovea", &[])?;
+        Ok(FoveaFrame {
+            depth: self.cart.read_i32_buffer("fovea_depth")?,
+            mat: self.cart.read_i32_buffer("fovea_mat")?,
+            shade: self.cart.read_i32_buffer("fovea_shade")?,
+        })
+    }
+
+    /// Render the 360-degree coherent 4D FMCW ray ring (`32 azimuth x 4 elevation = 128` rays).
+    /// When `doppler_enabled` is `false`, zeroes the Doppler channel (ablation control).
+    pub fn render_fmcw_360(&mut self, doppler_enabled: bool) -> Result<FmcwFrame, String> {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        let _ = self.cart.call_i32("render_fmcw_360", &[])?;
+        let depth = self.cart.read_i32_buffer("fmcw_depth")?;
+        let doppler = if doppler_enabled {
+            self.cart.read_i32_buffer("fmcw_doppler")?
+        } else {
+            vec![0i32; FMCW_RAYS]
+        };
+        let mat_norm = self.cart.read_i32_buffer("fmcw_mat_norm")?;
+        let shade_ir = self.cart.read_i32_buffer("fmcw_shade_ir")?;
+        Ok(FmcwFrame {
+            depth,
+            doppler,
+            mat_norm,
+            shade_ir,
+        })
     }
 
     /// Read raw `world_state[0..64]` strictly for host-side visualization / storyboard rendering
@@ -1445,6 +1597,7 @@ impl World3DHost {
         let eye_depth = self.cart.read_i32_buffer("eye_depth")?;
         let eye_mat = self.cart.read_i32_buffer("eye_mat")?;
         let eye_shade = self.cart.read_i32_buffer("eye_shade")?;
+        let eye_event = self.cart.read_i32_buffer("eye_event")?;
         let prop_vec = self.cart.read_i32_buffer("proprio")?;
         let mut proprio = [0i32; 8];
         proprio.copy_from_slice(&prop_vec[..8]);
@@ -1692,6 +1845,7 @@ impl World3DHost {
             eye_depth,
             eye_mat,
             eye_shade,
+            eye_event,
             proprio,
             curtain,
             touch,

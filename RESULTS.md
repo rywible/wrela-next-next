@@ -402,5 +402,70 @@ Replaced Milestone 5's 1-shot open-loop perception + hand-coded PD state machine
 - Eliminating cross-mode gradient interference via **Modular 3-Skill Closed-Loop Quantized Control (`H=128`)** lifted 1.58-bit Ternary from `19.4%` → **`77.8%` Goal Hit** on Test 8A (within `5.5 pp` of FP32 `83.3%`) and `0.0%` → **`50.0%` Goal Hit** on Test 8B, and lifted sub-1-bit `W(F4)` (`0.6875 b/e`) from `0.0%` → **`22.2%` end-to-end physical Goal Hits** on both Test 8A and Test 8B — culminating in **`9/12 (75.0%)` live Pure-WASM end-to-end physical Goal Hits at `0 LSB diff`**!
 - Sub-1-bit `W(F4)` (`0.6875 b/e`) still trails 1.58-bit Ternary on millimeter keycap poking (`33.3%` vs `88.9%` Comp OK) at `H=128`, confirming a real bitrate-vs-precision frontier for continuous closed-loop control.
 
+---
+
+## Milestone 9 — Unified Causal Optics + Suprahuman Vision + Real Learned Patch-Conv Encoder
+
+Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,919 insns | 0 FP | 0 DIV/REM | 0 imports**) with full backwards-compatibility (`optics_cfg = [0; 12]` keeps M1–M8 bit-exact) plus:
+1. **Unified Fire Emitter:** Single physical fire source simultaneously drives (i) raycastable flame (`mat = 7`, occluded by Task 6B's `1.10 m` barrier), (ii) inverse-square Lambertian point light + deterministic integer hard shadow rays (`is_in_fire_shadow`, pitch-dark `0`-photon blackout when unlit), (iii) 6-face thermal skin + `eye_ir`, (iv) vertical convection updraft, and (v) downwind fire smoke plume (`smell_out[2..4]`).
+2. **Real 1-Bounce Specular Wall Mirror (`mat = 12` bezel / `mat = 13` 1-bounce glass):** Exact integer reflection `r = d - 2*(d·n)*n` (`0 DIV`, `show_agent_body = 1` on secondary bounce) replacing the host chase camera (`CurtainMode::Off`!) for genuine Gallup mirror self-recognition and around-the-corner periscope vision.
+3. **Suprahuman Vision Suite:**
+   - **360° Coherent 4D FMCW Ray Ring (`render_fmcw_360`, `32 azimuth × 4 elevation = 128` rays):** strictly local `(depth_q12, radial Doppler velocity, packed mat+normal, packed shade+IR)`.
+   - **Steerable `48×32` High-Res Fovea (`render_fovea`, `1,536` rays):** narrow `±19.8° × ±13.5°` steerable FOV with 1-bounce mirror & hard shadows.
+   - **Event-Change Stream (`eye_event[192]`):** `0` on static pixels, signed `(Δdepth, Δshade)` spikes strictly on moving edges.
+4. **Real Differentiable Learned 2D Patch-Conv + Recurrent Encoder (`crates/wrela-train/src/conv_encoder.rs`):** ZERO hand-coded ray centroids (`extract_ray_centroids` / `extract_keycap_ray_target` NEVER called!), pure raw RGBD / 4D-FMCW grids into shared quantized 2D Patch-Conv + weight-tied recurrent backbone + leaky-STE `hard_tanh` backward (exact integer `clamp(-65536, 65536)` forward) + bit-exact SIMD128 `.Wrela` WASM export (`./target/release/wrela-bench 3 --milestone9`, 3 seeds).
+
+### Task 9A — Unified Fire Light & Hard-Shadow Triangulation (Dark Room `ambient = 0`, Raw `48×32` PatchConv, `0.00%` Direct Ball Pixels)
+
+| Model | Condition | PosMAE (m) | X MAE | Y MAE | Z MAE | `<25 cm` % | Direct Ball Px % |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **FP32 PatchConv** (`H=64`) | **Fire+Shadows ON** | **0.113** | 0.080 | 0.020 | 0.065 | **89.6%** | 0.00% |
+| FP32 PatchConv (`H=64`) | Shadows OFF | 0.251 | 0.136 | 0.092 | 0.156 | 45.8% | 0.00% |
+| FP32 PatchConv (`H=64`) | Fire OFF (Dark) | 0.260 | 0.140 | 0.090 | 0.164 | 47.9% | 0.00% |
+| **Ternary `1.58 b/e + VecSD`** | **Fire+Shadows ON** | **0.151** | 0.111 | 0.026 | 0.080 | **83.9%** | 0.00% |
+| Ternary `1.58 b/e + VecSD` | Shadows OFF | 0.251 | 0.135 | 0.090 | 0.156 | 47.9% | 0.00% |
+| Ternary `1.58 b/e + VecSD` | Fire OFF (Dark) | 0.252 | 0.138 | 0.089 | 0.158 | 44.8% | 0.00% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Fire+Shadows ON** | **0.175** | 0.130 | 0.033 | 0.089 | **78.6%** | 0.00% |
+| `W(F4) 0.688 b/e + VecSD` | Shadows OFF | 0.261 | 0.143 | 0.092 | 0.158 | 46.4% | 0.00% |
+| `W(F4) 0.688 b/e + VecSD` | Fire OFF (Dark) | 0.255 | 0.138 | 0.085 | 0.163 | 50.0% | 0.00% |
+
+### Task 9B — Physical 1-Bounce Specular Wall Mirror (Gallup Self-Bend + Corner Periscope, `CurtainMode::Off`, Raw `48×32` PatchConv)
+
+| Model | Condition | Stylus Bend MAE (cm) | Corner Ball MAE (cm) | Joint Comp Hit % | Direct Ball Px % |
+|---|---|---:|---:|---:|---:|
+| **FP32 PatchConv** (`H=64`) | **Wall Mirror ON** | **1.66** | **6.02** | **98.4%** | 0.00% |
+| FP32 PatchConv (`H=64`) | Mirror MATTE (0-bounce) | 20.08 | 80.57 | 0.0% | 0.00% |
+| FP32 PatchConv (`H=64`) | SCRAMBLED | 24.91 | 96.65 | 0.0% | 0.00% |
+| **Ternary `1.58 b/e + VecSD`** | **Wall Mirror ON** | **1.85** | **6.51** | **99.0%** | 0.00% |
+| Ternary `1.58 b/e + VecSD` | Mirror MATTE (0-bounce) | 19.22 | 79.87 | 0.0% | 0.00% |
+| Ternary `1.58 b/e + VecSD` | SCRAMBLED | 24.92 | 96.68 | 0.0% | 0.00% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Wall Mirror ON** | **4.58** | **17.61** | **57.3%** | 0.00% |
+| `W(F4) 0.688 b/e + VecSD` | Mirror MATTE (0-bounce) | 19.52 | 80.60 | 0.0% | 0.00% |
+| `W(F4) 0.688 b/e + VecSD` | SCRAMBLED | 24.79 | 93.15 | 1.0% | 0.00% |
+
+### Task 9C — Suprahuman 360° 4D FMCW Vision vs. Standard `16×12` Eye (1-Frame, 360° Azimuth + 3D Velocity + 0.5 s Impact, Raw PatchConv `conv_c=12, H=96`)
+
+| Model | Modality (1-Frame) | Dir MAE (deg) | Vel MAE (m/s) | Fut 0.5 s MAE (m) | Hit `<60 cm` % |
+|---|---|---:|---:|---:|---:|
+| FP32 PatchConv | Std `16×12` Eye | 49.79° | 3.122 | 1.898 | 12.1% |
+| FP32 PatchConv | 360° FMCW (Doppler OFF) | **9.97°** | 3.261 | 1.644 | 14.6% |
+| **FP32 PatchConv** | **360° 4D FMCW (Full)** | **10.78°** | **1.297** | **0.920** | **38.3%** |
+| Ternary `1.58 b/e + VecSD` | Std `16×12` Eye | 50.00° | 2.876 | 1.848 | 15.4% |
+| Ternary `1.58 b/e + VecSD` | 360° FMCW (Doppler OFF) | **14.77°** | 3.102 | 1.598 | 15.4% |
+| **Ternary `1.58 b/e + VecSD`** | **360° 4D FMCW (Full)** | **16.80°** | **1.541** | **1.060** | **26.7%** |
+| `W(F4) 0.688 b/e + VecSD` | Std `16×12` Eye | 63.90° | 2.899 | 1.936 | 12.1% |
+| `W(F4) 0.688 b/e + VecSD` | 360° FMCW (Doppler OFF) | 60.67° | 2.951 | 1.936 | 7.1% |
+| `W(F4) 0.688 b/e + VecSD` | 360° 4D FMCW (Full) | 60.13° | 2.372 | 1.983 | 11.7% |
+
+- **Task 9C Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary `32×4` 4D FMCW PatchConv + Recurrent):**
+  - **`2,634 B`** WASM code | **`13,504 B`** packed 2-bit tables | **`9.47 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
+  - **`max_abs_lsb_diff = 0`** across all `80` held-out test frames (`DirMAE = 14.54°`, `VelMAE = 1.320 m/s`, `Fut0.5s = 1.071 m`, `Hit<60cm = 28.8%`)
+  - **1-Core Throughput:** **`44,387 frames/s`** (`22.5 µs/frame` end-to-end raw `32×4×8` 4D FMCW PatchConv + Recurrent inference in pure integer SIMD128 WASM!).
+- **Visual Verification Stills (`renders/m9_optics/`):**
+  - `renders/m9_optics/01_fire_hard_shadow.png` — unified fire flame, half-lit red ball, floor shadow, and crisp Task 9A dark-room wall shadow (`Shadows ON` vs `Shadows OFF` vs `Fire OFF Dark`).
+  - `renders/m9_optics/02_physical_wall_mirror.png` — first-person `48×32` fovea 1-bounce specular wall mirror (`CurtainMode::Off`) clearly reflecting the blue chassis, bent yellow stylus, and behind-drone red ball (`Mirror ON` vs `MATTE 0-bounce` + XZ ray diagram).
+  - `renders/m9_optics/03_suprahuman_fmcw_360.png` — unwrapped `32×4` 360° FMCW Depth, Radial Doppler, Surface Normal/Material, and directional Thermal IR heatmaps + `16×12` sparse `eye_event` stream (`0` on static pixels).
+
+
 
 

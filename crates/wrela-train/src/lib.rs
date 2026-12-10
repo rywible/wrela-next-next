@@ -9,9 +9,11 @@
 
 pub mod benchmarks;
 pub mod closed_loop_bench;
+pub mod conv_encoder;
 pub mod embodied_bench;
 pub mod export_wrela;
 pub mod llvm_bench;
+pub mod milestone9_bench;
 pub mod models;
 pub mod quant;
 pub mod risk_bench;

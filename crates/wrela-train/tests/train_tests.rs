@@ -307,3 +307,66 @@ fn closed_loop_motor_encoder_and_action_decoder_are_strictly_local_and_bounded()
     assert_eq!(act.d_yaw_bam, 4096);
     assert!(act.grab);
 }
+
+#[test]
+fn simd128_frozen_patch_conv_matches_rust_q16_reference_bit_for_bit() {
+    use wrela_train::conv_encoder::{
+        eval_frozen_patch_conv_q16_reference, export_frozen_patch_conv_simd128_wrela,
+        PatchConvConfig, PatchConvRecurrentModel,
+    };
+
+    let cfg = PatchConvConfig {
+        grid_w: 32,
+        grid_h: 4,
+        in_c: 8,
+        patch_w: 2,
+        patch_h: 2,
+        conv_c: 8,
+        hidden_dim: 64,
+        out_dim: 6,
+        max_ticks: 3,
+        min_ticks: 1,
+        quant_mode: QuantMode::Ternary,
+        use_vecsd: true,
+        adaptive_ticks: true,
+        stop_delta_thresh: 0.03,
+    };
+    let model = PatchConvRecurrentModel::new(cfg.clone(), 909);
+    let frozen = model.freeze_quantized();
+    let (src, tables) =
+        export_frozen_patch_conv_simd128_wrela(&frozen).expect("export patch_conv simd128");
+    let opts = CompileOptions {
+        opt_level: OptLevel::O2,
+        bounds_checked: false,
+        run_audit: true,
+        ..CompileOptions::default()
+    };
+    let compiled = compile_in_memory("patch_conv_simd128.Wrela", &src, &HashMap::new(), &opts)
+        .expect("compile patch_conv simd128");
+    let rep = compiled.audit.as_ref().expect("audit missing");
+    assert!(
+        rep.is_compliant(),
+        "SIMD128 PatchConv failed 0-FP/0-DIV/0-import audit"
+    );
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut cart = engine.load_compiled(&compiled, 50_000_000).unwrap();
+    tables.load_into_cartridge(&mut cart).unwrap();
+
+    let total_in = cfg.num_patches() * cfg.patch_dim();
+    let mut rng = Rng::new(2027);
+    for i in 0..12 {
+        let patch_q16: Vec<i32> = (0..total_in)
+            .map(|_| f32_to_q16(rng.uniform(-1.0, 1.0)))
+            .collect();
+        let budget = 1 + (i % 3);
+        let (ref_out, ref_ticks) =
+            eval_frozen_patch_conv_q16_reference(&frozen, &patch_q16, Some(budget));
+        cart.set_fuel(50_000_000).unwrap();
+        cart.write_i32_buffer("patch_in", &patch_q16).unwrap();
+        let wasm_ticks = cart.call_i32("infer_policy", &[budget as i32]).unwrap() as usize;
+        let wasm_out = cart.read_i32_buffer("act_out").unwrap();
+        assert_eq!(wasm_ticks, ref_ticks, "PatchConv SIMD128 tick mismatch on {i}");
+        assert_eq!(wasm_out, ref_out, "PatchConv SIMD128 0-LSB mismatch on {i}");
+    }
+}
