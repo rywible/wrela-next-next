@@ -59,6 +59,7 @@ fn compiles_and_audits_all_example_programs() {
         "examples/linear_and_reversible.Wrela",
         "examples/lifting53_demo.Wrela",
         "examples/spectral8_demo.Wrela",
+        "examples/slices_and_simd_opt.Wrela",
     ];
     for ex in examples {
         for profile in [Profile::Cpu, Profile::NoMul, Profile::Tiny] {
@@ -285,4 +286,162 @@ fn auditor_detects_forbidden_fp_div_and_imports() {
     let rep_imp = audit_wasm(&m3.finish()).expect("valid wasm bytes");
     assert!(!rep_imp.is_compliant());
     assert_eq!(rep_imp.imports, vec!["env.host_fn"]);
+}
+
+#[test]
+fn reports_file_line_col_in_diagnostics() {
+    let opts = CompileOptions::default();
+
+    // Lexer error on line 3, col 15
+    let src_div = "export fn f(x: i32) -> i32 {\n    let y: i32 = x + 1;\n    let z = y / 2;\n    z\n}\n";
+    let err_div = compile_source(src_div, "demo.Wrela", &opts).expect_err("div must fail");
+    assert!(
+        err_div.starts_with("demo.Wrela:3:15:"),
+        "expected demo.Wrela:3:15: prefix, got: {err_div}"
+    );
+
+    // Parser error on line 2, col 15
+    let src_fp = "export fn bad(\n    x: f32\n) -> i32 { 0 }\n";
+    let err_fp = compile_source(src_fp, "bad_ty.Wrela", &opts).expect_err("f32 must fail");
+    assert!(
+        err_fp.starts_with("bad_ty.Wrela:2:8:"),
+        "expected bad_ty.Wrela:2:8: prefix, got: {err_fp}"
+    );
+
+    // Desugar error includes fn definition file:line:col
+    let src_desugar = "buffer b[2]: i32;\n\nexport fn bad_shift(x: i32) -> i32 {\n    b[0] = x << 40;\n    b[0]\n}\n";
+    let err_ds = compile_source(src_desugar, "ds.Wrela", &opts).expect_err("bad shift must fail");
+    assert!(
+        err_ds.starts_with("ds.Wrela:3:1 (in fn 'bad_shift'):"),
+        "expected ds.Wrela:3:1 prefix, got: {err_ds}"
+    );
+}
+
+#[test]
+fn supports_struct_and_enum_if_and_match_expressions() {
+    let opts = CompileOptions::default();
+    let ok_src = "
+        struct Pair { a: i32, b: i32 }
+        enum Choice { Left(i32), Right(i32) }
+        export fn pick(k: i32, x: i32) -> i32 {
+            let c: Choice = if k > 0 { Choice::Left(x) } else { Choice::Right(x + 1) };
+            let p: Pair = match c {
+                Choice::Left(v) => Pair { a: v, b: v + 10 },
+                Choice::Right(v) => Pair { a: v + 20, b: v },
+            };
+            p.a + p.b
+        }
+    ";
+    let out = compile_source(ok_src, "if_struct.Wrela", &opts)
+        .expect("struct/enum if & match expressions should compile");
+    assert!(out.audit.unwrap().is_compliant());
+
+    // Negative: consuming a linear value in only one branch of a struct-returning `if` must fail
+    let bad_lin = "
+        linear struct Tok { v: i32 }
+        struct Out { x: i32 }
+        @consume inline fn drop_tok(t: Tok) -> i32 { t.v }
+        export fn bad(cond: i32) -> i32 {
+            let t: Tok = Tok { v: 9 };
+            let o: Out = if cond != 0 {
+                Out { x: drop_tok(t) }
+            } else {
+                Out { x: 0 }
+            };
+            o.x
+        }
+    ";
+    let err = compile_source(bad_lin, "if_lin.Wrela", &opts)
+        .expect_err("unbalanced linear consumption in struct-returning if must fail");
+    assert!(err.contains("LINEAR BRANCH MISMATCH"), "got: {err}");
+}
+
+#[test]
+fn supports_typed_slices_and_enforces_slice_safety() {
+    let opts = CompileOptions::default();
+
+    // Writing to a read-only `&[i32]` slice must fail
+    let ro_write = "
+        buffer buf[4]: i32;
+        fn bad_write(s: &[i32]) { s[0] = 42; }
+        export fn main() { bad_write(&buf); }
+    ";
+    let err1 = compile_source(ro_write, "ro_slice.Wrela", &opts)
+        .expect_err("writing to &[i32] must fail");
+    assert!(err1.contains("IMMUTABLE BORROW VIOLATION"), "got: {err1}");
+
+    // Passing the same buffer mutably twice must fail
+    let mut_alias = "
+        buffer buf[4]: i32;
+        fn collide(a: &mut [i32], b: &mut [i32]) { a[0] = b[0]; }
+        export fn main() { collide(&mut buf, &mut buf); }
+    ";
+    let err2 = compile_source(mut_alias, "alias_slice.Wrela", &opts)
+        .expect_err("aliased &mut [i32] must fail");
+    assert!(err2.contains("SLICE ALIASING VIOLATION"), "got: {err2}");
+
+    // Passing the same buffer as both `&[i32]` and `&mut [i32]` must fail
+    let rw_alias = "
+        buffer buf[4]: i32;
+        fn collide(a: &[i32], b: &mut [i32]) { b[0] = a[0]; }
+        export fn main() { collide(&buf, &mut buf); }
+    ";
+    let err3 = compile_source(rw_alias, "rw_slice.Wrela", &opts)
+        .expect_err("simultaneous & and &mut slice must fail");
+    assert!(err3.contains("SLICE ALIASING VIOLATION"), "got: {err3}");
+
+    // Element type mismatch (`&[i32]` passed `&u8_buf`) must fail
+    let ty_mismatch = "
+        buffer bytes[4]: u8;
+        fn read_i32(a: &[i32]) -> i32 { a[0] }
+        export fn main() -> i32 { read_i32(&bytes) }
+    ";
+    let err4 = compile_source(ty_mismatch, "ty_slice.Wrela", &opts)
+        .expect_err("mismatched slice element type must fail");
+    assert!(err4.contains("slice type mismatch"), "got: {err4}");
+
+    // Distinct constant rows `&rows[0]` and `&mut rows[1]` are non-aliasing and compile cleanly
+    let ok_rows = "
+        buffer rows[2][4]: i32;
+        fn copy_row(src: &[i32], dst: &mut [i32]) {
+            let mut i: i32 = 0;
+            while i < 4 { dst[i] = src[i]; i += 1; }
+        }
+        export fn main() -> i32 {
+            rows[0][0] = 77;
+            copy_row(&rows[0], &mut rows[1]);
+            rows[1][0]
+        }
+    ";
+    let out = compile_source(ok_rows, "rows_ok.Wrela", &opts)
+        .expect("distinct constant rows must compile cleanly");
+    assert!(out.audit.unwrap().is_compliant());
+}
+
+#[test]
+fn broadened_egraph_optimizes_imperative_i32_and_v128_simd() {
+    let opts = CompileOptions {
+        profile: Profile::Cpu,
+        run_audit: true,
+    };
+    let out = compile_file(&repo_path("examples/slices_and_simd_opt.Wrela"), &opts)
+        .expect("slices_and_simd_opt.Wrela should compile");
+    let rep = out.audit.expect("audit report missing");
+    assert!(rep.is_compliant());
+
+    // `v128_and(va, v128_not(vb))` must be fused into `v128.andnot` by the SIMD e-graph
+    assert!(
+        rep.op_counts.get("v128.andnot").copied().unwrap_or(0) >= 1,
+        "expected v128.andnot fusion in op_counts: {:?}",
+        rep.op_counts
+    );
+    // `i32x4_mul(masked, i32x4_splat(255))` must be rewritten to 0 `i32x4.mul` ops!
+    assert_eq!(
+        rep.op_counts.get("i32x4.mul").copied().unwrap_or(0),
+        0,
+        "expected i32x4.mul by 255 to be eliminated by SIMD e-graph: {:?}",
+        rep.op_counts
+    );
+    assert!(out.egraph_hits >= 3, "expected >= 3 e-graph hits, got {}", out.egraph_hits);
+    assert!(out.egraph_muls_saved >= 2, "expected >= 2 muls saved (i32 + v128), got {}", out.egraph_muls_saved);
 }

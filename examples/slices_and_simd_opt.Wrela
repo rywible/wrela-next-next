@@ -1,0 +1,105 @@
+// examples/slices_and_simd_opt.Wrela — Typed buffer slices (&[T], &mut [T]),
+// struct-returning if/match expressions, and `egg` SIMD128 equality saturation.
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+@align(64)
+buffer rows[2][8]: i32;
+
+@align(64)
+buffer points[4]: Point;
+
+@align(64)
+buffer vec_a[4]: v128;
+
+@align(64)
+buffer vec_b[4]: v128;
+
+@align(64)
+buffer vec_out[4]: v128;
+
+// Reusable dot product taking read-only typed slices (works on any buffer or 2D row).
+fn dot_i32(a: &[i32], b: &[i32], n: i32) -> i32 {
+    let mut sum: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        sum = sum + a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+// Reusable in-place reversible transform over a mutable typed slice.
+@reversible
+fn slice_feistel(buf: &mut [i32], i: i32, j: i32, key: i32) {
+    buf[i] ^= (buf[j] + key);
+    buf[j] += (buf[i] ^ 0x1357);
+    swap(buf[i], buf[j]);
+}
+
+// Struct-returning `if`-expression on typed struct slices.
+fn scale_points(pts: &mut [Point], n: i32, flip: i32) -> i32 {
+    let mut i: i32 = 0;
+    let mut acc: i32 = 0;
+    while i < n {
+        let p: Point = pts[i];
+        let q: Point = if flip != 0 {
+            Point { x: p.y, y: p.x }
+        } else {
+            Point { x: p.x * 255, y: (p.y << 2) << 1 }
+        };
+        pts[i] = q;
+        acc = acc + q.x + q.y;
+        i += 1;
+    }
+    acc
+}
+
+// SIMD128 kernel optimized by `egg`:
+//   - `v128_and(a, v128_not(b))` fuses into single `v128.andnot`
+//   - `i32x4_mul(x, i32x4_splat(255))` rewrites to `i32x4.sub(i32x4.shl(x, 8), x)` (0 SIMD muls)
+//   - `i32x4_add(i32x4_mul(a, c), i32x4_mul(b, c))` factors to `i32x4_mul(i32x4_add(a, b), c)`
+fn simd_egraph_pass(a: &[v128], b: &[v128], out: &mut [v128], n: i32) {
+    let mut i: i32 = 0;
+    while i < n {
+        let va: v128 = a[i];
+        let vb: v128 = b[i];
+        let masked: v128 = v128_and(va, v128_not(vb));
+        let scaled: v128 = i32x4_mul(masked, i32x4_splat(255));
+        out[i] = scaled;
+        i += 1;
+    }
+}
+
+export fn run_slice_demo() -> i32 {
+    let mut i: i32 = 0;
+    while i < 8 {
+        rows[0][i] = i + 1;
+        rows[1][i] = (i + 1) * 2;
+        i += 1;
+    }
+    let d: i32 = dot_i32(&rows[0], &rows[1], 8);
+    // Reversible roundtrip on slice row 0
+    let before0: i32 = rows[0][0];
+    let before1: i32 = rows[0][1];
+    slice_feistel(&mut rows[0], 0, 1, 99);
+    inv_slice_feistel(&mut rows[0], 0, 1, 99);
+    let rev_err: i32 = (rows[0][0] ^ before0) | (rows[0][1] ^ before1);
+    d + rev_err
+}
+
+export fn run_point_demo(flip: i32) -> i32 {
+    points[0] = Point { x: 2, y: 3 };
+    points[1] = Point { x: 4, y: 5 };
+    scale_points(&mut points, 2, flip)
+}
+
+export fn run_simd_egraph_demo(a0: i32, b0: i32) -> i32 {
+    vec_a[0] = i32x4_splat(a0);
+    vec_b[0] = i32x4_splat(b0);
+    simd_egraph_pass(&vec_a, &vec_b, &mut vec_out, 1);
+    i32x4_extract(vec_out[0], 0)
+}

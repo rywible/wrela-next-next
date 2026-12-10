@@ -20,19 +20,25 @@ reproducible numeric kernels.
 
 - **Static linear-memory arena layout** (`buffer name[D0][D1]: T;` with `@align(N)`),
   automatic power-of-2 stride shifts, and `--dump-layout`.
-- **Zero-cost struct & enum/match scalarization** (`struct`, `enum`, exhaustive `match`),
-  lowering structs in locals, buffers, parameters, and inline returns to flat WASM locals.
+- **Zero-cost struct & enum/match scalarization** (`struct`, `enum`, exhaustive `match`,
+  and struct/enum-returning `if`/`match` expressions), lowering structs in locals,
+  buffers, parameters, and inline returns to flat WASM locals.
+- **Typed buffer slices (`&[T]` and `&mut [T]`)**: pass global buffers, 2D row sub-slices
+  (`&rows[0]`), or existing slices to normal or inline functions with zero fat-pointer
+  overhead, compile-time read-only enforcement, and non-aliasing checks.
 - **Linear & affine ownership checking** (`linear struct`, `affine struct`, `@consume`,
   shared `&T` and exclusive `&mut T` borrows with compile-time non-aliasing checks).
 - **Janus-style `@reversible` functions** (`^=`, `+=`, `-=`, `swap`), checked for
   syntactic bijectivity with automatic `inv_<name>` inverse synthesis.
-- **Fixed-point & shift-width safety** (`fix16` auto-widening Q16 multiply; compile-time
-  range checks on `<<`, `>>`, `>>>`).
+- **Fixed-point, shift-width safety & `file:line:col` diagnostics** (`fix16` auto-widening
+  Q16 multiply; compile-time range checks on `<<`, `>>`, `>>>`; span-annotated errors).
 - **Core IR optimizer (`src/opt.rs`)**: inlining, constant folding, algebraic/SIMD
   peepholes, LICM, loop-carried buffer `mem2reg`, store-to-load forwarding, DSE, and DCE.
-- **Equality saturation (`egg`, `src/egraph.rs`)** on pure `i32` expression subtrees
-  (ring factoring, constant folding, power-of-2 shifts, and Canonical Signed Digit
-  constant-multiplier elimination) with `--profile cpu|nomul|tiny`.
+- **Equality saturation (`egg`, `src/egraph.rs`)** on both `i32` subtrees (including pure
+  opaque leaves like buffer loads, shift fusion, ring factoring, and CSD constant-mul
+  elimination) and `v128` SIMD128 subtrees (`v128.andnot` fusion, `i32x4` CSD multiply
+  elimination, lane-wise factoring) with DAG-shared `local.tee` emission and
+  `--profile cpu|nomul|tiny`.
 - **Native WASM SIMD128 integer intrinsics** (`i32x4`, `i16x8`, `i8x16`, `i64x2`,
   `i8x16_swizzle`, `i16x8_q15mulr_sat_s`, `i8x16_avgr_u`, etc.).
 
@@ -42,9 +48,9 @@ reproducible numeric kernels.
   enforced via compiler static checks, binary opcode auditing, and differential/runtime tests.
 - **Not a general-purpose systems language:** No heap allocator, pointers to stack,
   generics, closures, or dynamic dispatch.
-- **Limited e-graph scope:** `egg` optimizes pure `i32` expression subtrees (very effective
-  on combinational algebraic kernels like `examples/kernels.Wrela`, modest on loop-heavy
-  imperative/SIMD code).
+- **Limited e-graph scope:** `egg` optimizes pure `i32` and `v128` expression subtrees
+  (including constant-splat propagation across LICM and pure opaque leaves), not whole
+  control-flow graphs or loop nests.
 
 ## Usage
 
@@ -54,7 +60,9 @@ cargo test
 
 # Compile a .Wrela file to freestanding .wasm and print the opcode audit
 ./target/release/wrelac examples/kernels.Wrela -o kernels.wasm --audit
-./target/release/wrelac examples/lifting53_demo.Wrela -o lifting53.wasm --dump-layout --audit
+./target/release/wrelac examples/linear_and_reversible.Wrela -o linrev.wasm --audit
+./target/release/wrelac examples/slices_and_simd_opt.Wrela -o slices_simd.wasm --dump-layout --audit
+./target/release/wrelac examples/lifting53_demo.Wrela -o lifting53.wasm --audit
 ./target/release/wrelac examples/spectral8_demo.Wrela -o spectral8.wasm --audit
 ```
 

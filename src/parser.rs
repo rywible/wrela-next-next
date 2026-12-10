@@ -68,77 +68,120 @@ enum Tok {
     Eof,
 }
 
-fn lex(src: &str, file: &str) -> Result<Vec<Tok>, String> {
+#[derive(Debug, Clone)]
+struct SpannedTok {
+    tok: Tok,
+    line: u32,
+    col: u32,
+}
+
+fn lex(src: &str, file: &str) -> Result<Vec<SpannedTok>, String> {
     let b = src.as_bytes();
     let mut i = 0;
+    let mut line: u32 = 1;
+    let mut col: u32 = 1;
     let mut out = Vec::new();
     while i < b.len() {
         let c = b[i] as char;
+        if c == '\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
         if c.is_ascii_whitespace() {
             i += 1;
+            col += 1;
             continue;
         }
         if c == '/' && i + 1 < b.len() && b[i + 1] == b'/' {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
+                col += 1;
             }
             continue;
         }
+        let tok_line = line;
+        let tok_col = col;
         if c == '/' || c == '%' {
             return Err(format!(
-                "{file}: integer-only rule violation: operator '{c}' (division/remainder) is forbidden in Wrela; use shifts or reciprocal fixed-point math"
+                "{file}:{tok_line}:{tok_col}: integer-only rule violation: operator '{c}' (division/remainder) is forbidden in Wrela; use shifts or reciprocal fixed-point math"
             ));
         }
         if c == '"' {
             i += 1;
+            col += 1;
             let start = i;
             while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
                 i += 1;
             }
             if i >= b.len() {
-                return Err(format!("{file}: unterminated string literal"));
+                return Err(format!("{file}:{tok_line}:{tok_col}: unterminated string literal"));
             }
-            out.push(Tok::Str(src[start..i].to_string()));
+            out.push(SpannedTok {
+                tok: Tok::Str(src[start..i].to_string()),
+                line: tok_line,
+                col: tok_col,
+            });
             i += 1;
+            col += 1;
             continue;
         }
         if c.is_ascii_digit() {
             let start = i;
             if c == '0' && i + 1 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
                 i += 2;
+                col += 2;
                 let hstart = i;
                 while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
                     i += 1;
+                    col += 1;
                 }
                 let raw: String = src[hstart..i].chars().filter(|&ch| ch != '_').collect();
                 let v = u64::from_str_radix(&raw, 16)
-                    .map_err(|e| format!("{file}: bad hex literal '0x{raw}': {e}"))?;
-                out.push(Tok::Int(v as i64));
+                    .map_err(|e| format!("{file}:{tok_line}:{tok_col}: bad hex literal '0x{raw}': {e}"))?;
+                out.push(SpannedTok {
+                    tok: Tok::Int(v as i64),
+                    line: tok_line,
+                    col: tok_col,
+                });
                 continue;
             }
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
                 i += 1;
+                col += 1;
             }
             if i < b.len() && b[i] == b'.' {
                 return Err(format!(
-                    "{file}: integer-only rule violation: floating-point literal near '{}' is forbidden in Wrela; use fixed-point integers",
+                    "{file}:{tok_line}:{tok_col}: integer-only rule violation: floating-point literal near '{}' is forbidden in Wrela; use fixed-point integers",
                     &src[start..=(i.min(b.len() - 1))]
                 ));
             }
             let raw: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
             let v: i64 = raw
                 .parse()
-                .map_err(|e| format!("{file}: bad integer '{raw}': {e}"))?;
-            out.push(Tok::Int(v));
+                .map_err(|e| format!("{file}:{tok_line}:{tok_col}: bad integer '{raw}': {e}"))?;
+            out.push(SpannedTok {
+                tok: Tok::Int(v),
+                line: tok_line,
+                col: tok_col,
+            });
             continue;
         }
         if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
+                col += 1;
             }
             let s = &src[start..i];
-            out.push(match s {
+            let tok = match s {
                 "use" => Tok::Use,
                 "memory" => Tok::Memory,
                 "const" => Tok::Const,
@@ -159,102 +202,154 @@ fn lex(src: &str, file: &str) -> Result<Vec<Tok>, String> {
                 "break" => Tok::Break,
                 "return" => Tok::Return,
                 _ => Tok::Ident(s.to_string()),
+            };
+            out.push(SpannedTok {
+                tok,
+                line: tok_line,
+                col: tok_col,
             });
             continue;
         }
         let next = b.get(i + 1).copied().unwrap_or(0) as char;
         let next2 = b.get(i + 2).copied().unwrap_or(0) as char;
-        match c {
-            '@' => { out.push(Tok::At); i += 1; }
-            '{' => { out.push(Tok::LBrace); i += 1; }
-            '}' => { out.push(Tok::RBrace); i += 1; }
-            '(' => { out.push(Tok::LParen); i += 1; }
-            ')' => { out.push(Tok::RParen); i += 1; }
-            '[' => { out.push(Tok::LBracket); i += 1; }
-            ']' => { out.push(Tok::RBracket); i += 1; }
-            ',' => { out.push(Tok::Comma); i += 1; }
-            ':' if next == ':' => { out.push(Tok::ColonColon); i += 2; }
-            ':' => { out.push(Tok::Colon); i += 1; }
-            ';' => { out.push(Tok::Semi); i += 1; }
-            '.' => { out.push(Tok::Dot); i += 1; }
-            '*' => { out.push(Tok::Star); i += 1; }
-            '^' if next == '=' => { out.push(Tok::CaretEq); i += 2; }
-            '^' => { out.push(Tok::Caret); i += 1; }
-            '=' if next == '=' => { out.push(Tok::EqEq); i += 2; }
-            '=' if next == '>' => { out.push(Tok::FatArrow); i += 2; }
-            '=' => { out.push(Tok::Eq); i += 1; }
-            '!' if next == '=' => { out.push(Tok::BangEq); i += 2; }
-            '+' if next == '=' => { out.push(Tok::PlusEq); i += 2; }
-            '+' => { out.push(Tok::Plus); i += 1; }
-            '-' if next == '>' => { out.push(Tok::Arrow); i += 2; }
-            '-' if next == '=' => { out.push(Tok::MinusEq); i += 2; }
-            '-' => { out.push(Tok::Minus); i += 1; }
-            '&' if next == '&' => { out.push(Tok::AmpAmp); i += 2; }
-            '&' => { out.push(Tok::Amp); i += 1; }
-            '|' if next == '|' => { out.push(Tok::PipePipe); i += 2; }
-            '|' => { out.push(Tok::Pipe); i += 1; }
-            '<' if next == '<' => { out.push(Tok::Shl); i += 2; }
-            '<' if next == '=' => { out.push(Tok::Le); i += 2; }
-            '<' => { out.push(Tok::Lt); i += 1; }
-            '>' if next == '>' && next2 == '>' => { out.push(Tok::ShrU); i += 3; }
-            '>' if next == '>' => { out.push(Tok::ShrS); i += 2; }
-            '>' if next == '=' => { out.push(Tok::Ge); i += 2; }
-            '>' => { out.push(Tok::Gt); i += 1; }
-            _ => return Err(format!("{file}: unexpected character '{c}'")),
-        }
+        let (tok, adv) = match c {
+            '@' => (Tok::At, 1),
+            '{' => (Tok::LBrace, 1),
+            '}' => (Tok::RBrace, 1),
+            '(' => (Tok::LParen, 1),
+            ')' => (Tok::RParen, 1),
+            '[' => (Tok::LBracket, 1),
+            ']' => (Tok::RBracket, 1),
+            ',' => (Tok::Comma, 1),
+            ':' if next == ':' => (Tok::ColonColon, 2),
+            ':' => (Tok::Colon, 1),
+            ';' => (Tok::Semi, 1),
+            '.' => (Tok::Dot, 1),
+            '*' => (Tok::Star, 1),
+            '^' if next == '=' => (Tok::CaretEq, 2),
+            '^' => (Tok::Caret, 1),
+            '=' if next == '=' => (Tok::EqEq, 2),
+            '=' if next == '>' => (Tok::FatArrow, 2),
+            '=' => (Tok::Eq, 1),
+            '!' if next == '=' => (Tok::BangEq, 2),
+            '+' if next == '=' => (Tok::PlusEq, 2),
+            '+' => (Tok::Plus, 1),
+            '-' if next == '>' => (Tok::Arrow, 2),
+            '-' if next == '=' => (Tok::MinusEq, 2),
+            '-' => (Tok::Minus, 1),
+            '&' if next == '&' => (Tok::AmpAmp, 2),
+            '&' => (Tok::Amp, 1),
+            '|' if next == '|' => (Tok::PipePipe, 2),
+            '|' => (Tok::Pipe, 1),
+            '<' if next == '<' => (Tok::Shl, 2),
+            '<' if next == '=' => (Tok::Le, 2),
+            '<' => (Tok::Lt, 1),
+            '>' if next == '>' && next2 == '>' => (Tok::ShrU, 3),
+            '>' if next == '>' => (Tok::ShrS, 2),
+            '>' if next == '=' => (Tok::Ge, 2),
+            '>' => (Tok::Gt, 1),
+            _ => return Err(format!("{file}:{tok_line}:{tok_col}: unexpected character '{c}'")),
+        };
+        out.push(SpannedTok {
+            tok,
+            line: tok_line,
+            col: tok_col,
+        });
+        i += adv;
+        col += adv as u32;
     }
-    out.push(Tok::Eof);
+    out.push(SpannedTok {
+        tok: Tok::Eof,
+        line,
+        col,
+    });
     Ok(out)
 }
 
 struct Parser {
-    toks: Vec<Tok>,
+    toks: Vec<SpannedTok>,
     pos: usize,
     file: String,
 }
 
 impl Parser {
+    fn cur_span(&self) -> Span {
+        let st = &self.toks[self.pos];
+        Span::new(self.file.clone(), st.line, st.col)
+    }
+    fn loc(&self) -> String {
+        let st = &self.toks[self.pos];
+        format!("{}:{}:{}", self.file, st.line, st.col)
+    }
+    fn err_at(&self, line: u32, col: u32, msg: impl std::fmt::Display) -> String {
+        format!("{}:{}:{}: {msg}", self.file, line, col)
+    }
     fn peek(&self) -> &Tok {
-        &self.toks[self.pos]
+        &self.toks[self.pos].tok
     }
     fn peek2(&self) -> &Tok {
-        self.toks.get(self.pos + 1).unwrap_or(&Tok::Eof)
+        self.toks.get(self.pos + 1).map(|t| &t.tok).unwrap_or(&Tok::Eof)
     }
     fn peek3(&self) -> &Tok {
-        self.toks.get(self.pos + 2).unwrap_or(&Tok::Eof)
+        self.toks.get(self.pos + 2).map(|t| &t.tok).unwrap_or(&Tok::Eof)
     }
-    fn bump(&mut self) -> Tok {
+    fn bump_spanned(&mut self) -> SpannedTok {
         let t = self.toks[self.pos].clone();
         if self.pos + 1 < self.toks.len() {
             self.pos += 1;
         }
         t
     }
+    fn bump(&mut self) -> Tok {
+        self.bump_spanned().tok
+    }
     fn expect(&mut self, want: Tok) -> Result<(), String> {
-        let got = self.bump();
-        if got == want {
+        let got = self.bump_spanned();
+        if got.tok == want {
             Ok(())
         } else {
-            Err(format!("{}: expected {:?}, got {:?}", self.file, want, got))
+            Err(self.err_at(got.line, got.col, format!("expected {:?}, got {:?}", want, got.tok)))
         }
     }
     fn expect_ident(&mut self) -> Result<String, String> {
-        match self.bump() {
+        let got = self.bump_spanned();
+        match got.tok {
             Tok::Ident(s) => Ok(s),
-            other => Err(format!("{}: expected identifier, got {:?}", self.file, other)),
+            other => Err(self.err_at(got.line, got.col, format!("expected identifier, got {:?}", other))),
         }
     }
 
     fn parse_type(&mut self) -> Result<Type, String> {
         if *self.peek() == Tok::Amp {
             self.bump();
-            if *self.peek() == Tok::Mut {
+            let is_mut = if *self.peek() == Tok::Mut {
                 self.bump();
-                return Ok(Type::RefMut(Box::new(self.parse_type()?)));
+                true
+            } else {
+                false
+            };
+            if *self.peek() == Tok::LBracket {
+                self.bump();
+                let elem = self.parse_type()?;
+                self.expect(Tok::RBracket)?;
+                return Ok(if is_mut {
+                    Type::SliceMut(Box::new(elem))
+                } else {
+                    Type::Slice(Box::new(elem))
+                });
             }
-            return Ok(Type::Ref(Box::new(self.parse_type()?)));
+            let inner = self.parse_type()?;
+            return Ok(if is_mut {
+                Type::RefMut(Box::new(inner))
+            } else {
+                Type::Ref(Box::new(inner))
+            });
         }
-        let name = self.expect_ident()?;
+        let st = self.bump_spanned();
+        let name = match st.tok {
+            Tok::Ident(s) => s,
+            other => return Err(self.err_at(st.line, st.col, format!("expected type name, got {:?}", other))),
+        };
         match name.as_str() {
             "i32" | "u32" | "q16" | "q14" | "q8" => Ok(Type::I32),
             "fix16" => Ok(Type::Fix16),
@@ -263,9 +358,10 @@ impl Parser {
             "i64" | "u64" => Ok(Type::I64),
             "v128" | "i32x4" | "u16x8" => Ok(Type::V128),
             "void" => Ok(Type::Void),
-            "f32" | "f64" => Err(format!(
-                "{}: integer-only rule violation: floating-point type '{name}' is forbidden in Wrela",
-                self.file
+            "f32" | "f64" => Err(self.err_at(
+                st.line,
+                st.col,
+                format!("integer-only rule violation: floating-point type '{name}' is forbidden in Wrela"),
             )),
             _ => Ok(Type::Struct(name)),
         }
@@ -274,20 +370,24 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut prog = Program::default();
         while *self.peek() != Tok::Eof {
+            let item_span = self.cur_span();
             let mut pending_align: Option<u32> = None;
             let mut pending_kind = FnKind::Normal;
             while *self.peek() == Tok::At {
                 self.bump();
+                let attr_loc = self.loc();
                 let attr = self.expect_ident()?;
                 match attr.as_str() {
                     "align" => {
                         self.expect(Tok::LParen)?;
-                        match self.bump() {
+                        let tok = self.bump_spanned();
+                        match tok.tok {
                             Tok::Int(n) if n > 0 => pending_align = Some(n as u32),
                             other => {
-                                return Err(format!(
-                                    "{}: expected positive int in @align, got {:?}",
-                                    self.file, other
+                                return Err(self.err_at(
+                                    tok.line,
+                                    tok.col,
+                                    format!("expected positive int in @align, got {:?}", other),
                                 ));
                             }
                         }
@@ -300,7 +400,7 @@ impl Parser {
                         pending_kind = FnKind::Consume;
                     }
                     other => {
-                        return Err(format!("{}: unknown attribute '@{other}'", self.file));
+                        return Err(format!("{attr_loc}: unknown attribute '@{other}'"));
                     }
                 }
             }
@@ -308,30 +408,34 @@ impl Parser {
             match self.peek() {
                 Tok::Use => {
                     self.bump();
-                    match self.bump() {
+                    let tok = self.bump_spanned();
+                    match tok.tok {
                         Tok::Str(p) => {
                             self.expect(Tok::Semi)?;
                             prog.imports.push(p);
                         }
                         other => {
-                            return Err(format!(
-                                "{}: expected string path after use, got {:?}",
-                                self.file, other
+                            return Err(self.err_at(
+                                tok.line,
+                                tok.col,
+                                format!("expected string path after use, got {:?}", other),
                             ));
                         }
                     }
                 }
                 Tok::Memory => {
                     self.bump();
-                    match self.bump() {
+                    let tok = self.bump_spanned();
+                    match tok.tok {
                         Tok::Int(pages) if pages > 0 => {
                             self.expect(Tok::Semi)?;
                             prog.memory_pages = Some(pages as u32);
                         }
                         other => {
-                            return Err(format!(
-                                "{}: expected positive page count after memory, got {:?}",
-                                self.file, other
+                            return Err(self.err_at(
+                                tok.line,
+                                tok.col,
+                                format!("expected positive page count after memory, got {:?}", other),
                             ));
                         }
                     }
@@ -344,7 +448,7 @@ impl Parser {
                     self.expect(Tok::Eq)?;
                     let expr = self.parse_expr()?;
                     self.expect(Tok::Semi)?;
-                    prog.consts.push(ConstDef { name, ty, expr });
+                    prog.consts.push(ConstDef { name, ty, expr, span: item_span });
                 }
                 Tok::Buffer => {
                     self.bump();
@@ -363,6 +467,7 @@ impl Parser {
                         dims,
                         elem_ty,
                         align: pending_align,
+                        span: item_span,
                     });
                 }
                 Tok::Linear | Tok::Affine | Tok::Struct | Tok::Enum => {
@@ -408,6 +513,7 @@ impl Parser {
                             ownership,
                             name,
                             variants,
+                            span: item_span,
                         });
                     } else {
                         self.expect(Tok::Struct)?;
@@ -428,6 +534,7 @@ impl Parser {
                             ownership,
                             name,
                             fields,
+                            span: item_span,
                         });
                     }
                 }
@@ -474,12 +581,13 @@ impl Parser {
                         params,
                         ret,
                         body,
+                        span: item_span,
                     });
                 }
                 other => {
                     return Err(format!(
                         "{}: unexpected top-level token {:?}",
-                        self.file, other
+                        self.loc(), other
                     ));
                 }
             }
@@ -512,16 +620,19 @@ impl Parser {
                 }
                 Tok::At => {
                     self.bump();
+                    let attr_loc = self.loc();
                     let attr = self.expect_ident()?;
                     match attr.as_str() {
                         "unroll" => {
                             self.expect(Tok::LParen)?;
-                            let factor = match self.bump() {
+                            let tok = self.bump_spanned();
+                            let factor = match tok.tok {
                                 Tok::Int(n) if (2..=16).contains(&n) => n as u32,
                                 other => {
-                                    return Err(format!(
-                                        "{}: @unroll expects constant 2..16, got {:?}",
-                                        self.file, other
+                                    return Err(self.err_at(
+                                        tok.line,
+                                        tok.col,
+                                        format!("@unroll expects constant 2..16, got {:?}", other),
                                     ));
                                 }
                             };
@@ -537,8 +648,7 @@ impl Parser {
                         }
                         other => {
                             return Err(format!(
-                                "{}: unknown statement attribute '@{other}'",
-                                self.file
+                                "{attr_loc}: unknown statement attribute '@{other}'"
                             ));
                         }
                     }
@@ -756,9 +866,10 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         if *self.peek() == Tok::If {
+            let if_loc = self.loc();
             let (cond, then_blk, else_blk) = self.parse_if_parts()?;
             let eb = else_blk
-                .ok_or_else(|| format!("{}: if expression requires else branch", self.file))?;
+                .ok_or_else(|| format!("{if_loc}: if expression requires else branch"))?;
             return Ok(Expr::IfExpr {
                 cond: Box::new(cond),
                 then_blk,
@@ -924,7 +1035,8 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> Result<Expr, String> {
-        match self.bump() {
+        let st = self.bump_spanned();
+        match st.tok {
             Tok::Int(v) => Ok(Expr::Int(v)),
             Tok::LParen => {
                 let e = self.parse_expr()?;
@@ -979,7 +1091,7 @@ impl Parser {
                     Ok(Expr::Var(name))
                 }
             }
-            other => Err(format!("{}: unexpected token in expr: {:?}", self.file, other)),
+            other => Err(self.err_at(st.line, st.col, format!("unexpected token in expr: {:?}", other))),
         }
     }
 }

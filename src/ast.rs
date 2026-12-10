@@ -4,6 +4,37 @@
 //! WebAssembly with zero floating-point operations, zero hardware division or
 //! remainder, and zero external imports.
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Span {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+impl Span {
+    pub fn new(file: impl Into<String>, line: u32, col: u32) -> Self {
+        Self {
+            file: file.into(),
+            line,
+            col,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.line > 0
+    }
+
+    pub fn format_prefix(&self) -> String {
+        if self.is_valid() {
+            format!("{}:{}:{}", self.file, self.line, self.col)
+        } else if !self.file.is_empty() {
+            self.file.clone()
+        } else {
+            "<unknown>".into()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
     Copy,   // Freely copyable and droppable (default)
@@ -35,8 +66,10 @@ pub enum Type {
     Fix16, // Auto-widening Q16 fixed-point: `a * b` lowers to `i32((i64(a) * i64(b)) >> 16)`
     Void,
     Struct(String),
-    Ref(Box<Type>),    // Read-only borrow `&T`
-    RefMut(Box<Type>), // Exclusive mutable borrow `&mut T`
+    Ref(Box<Type>),      // Read-only borrow `&T`
+    RefMut(Box<Type>),   // Exclusive mutable borrow `&mut T`
+    Slice(Box<Type>),    // Read-only typed buffer slice `&[T]` (lowers to i32 base address)
+    SliceMut(Box<Type>), // Exclusive mutable typed buffer slice `&mut [T]` (lowers to i32 base address)
 }
 
 #[allow(dead_code)]
@@ -45,6 +78,7 @@ pub struct StructDef {
     pub ownership: Ownership,
     pub name: String,
     pub fields: Vec<(String, Type)>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +92,7 @@ pub struct EnumDef {
     pub ownership: Ownership,
     pub name: String,
     pub variants: Vec<EnumVariant>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +108,7 @@ pub struct ConstDef {
     pub name: String,
     pub ty: Type,
     pub expr: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +117,7 @@ pub struct BufferDef {
     pub dims: Vec<Expr>,
     pub elem_ty: Type,
     pub align: Option<u32>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +219,7 @@ pub struct FnDef {
     pub params: Vec<(String, Type)>,
     pub ret: Type,
     pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Default)]

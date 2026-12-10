@@ -4,14 +4,17 @@
 //! `select`, `clz`, `ctz`, `popcnt`, function calls, and inline `egg` e-graph optimization on
 //! pure `i32` expression subtrees) directly into freestanding, zero-import, zero-FP, zero-DIV `.wasm`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction,
     MemArg, MemorySection, MemoryType, Module, TypeSection, ValType,
 };
 
 use crate::ast::*;
-use crate::egraph::{optimize_kernel, Profile};
+use crate::egraph::{
+    expr_dag_profile_cost, expr_dag_stats, optimize_kernel_bounded, optimize_v128, v128_dag_stats,
+    Profile, V128Expr,
+};
 use crate::lower::IrExpr;
 
 fn mem_off(align: u32, offset: u64) -> MemArg {
@@ -100,7 +103,7 @@ enum WTy {
 impl WTy {
     fn from_ast(t: &Type) -> Result<WTy, String> {
         match t {
-            Type::I32 | Type::U8 | Type::U16 | Type::Fix16 => Ok(WTy::I32),
+            Type::I32 | Type::U8 | Type::U16 | Type::Fix16 | Type::Slice(_) | Type::SliceMut(_) => Ok(WTy::I32),
             Type::I64 => Ok(WTy::I64),
             Type::V128 => Ok(WTy::V128),
             Type::Void => Ok(WTy::Void),
@@ -150,6 +153,27 @@ struct FnCompiler<'a> {
     insns: Vec<Instruction<'static>>,
     egraph_hits: usize,
     egraph_muls_saved: usize,
+    mutated_vars: HashSet<String>,
+    const_i32_slots: HashMap<u32, i32>,
+    const_v128_splats: HashMap<u32, (bool, i32)>,
+}
+
+fn collect_mutated_vars(blk: &Block, out: &mut HashSet<String>) {
+    for st in &blk.stmts {
+        match st {
+            Stmt::Assign { name, .. } => {
+                out.insert(name.clone());
+            }
+            Stmt::If { then_blk, else_blk, .. } => {
+                collect_mutated_vars(then_blk, out);
+                if let Some(eb) = else_blk {
+                    collect_mutated_vars(eb, out);
+                }
+            }
+            Stmt::While { body, .. } => collect_mutated_vars(body, out),
+            _ => {}
+        }
+    }
 }
 
 impl<'a> FnCompiler<'a> {
@@ -159,6 +183,7 @@ impl<'a> FnCompiler<'a> {
         profile: Profile,
         ret_ty: WTy,
         params: &[(String, WTy)],
+        mutated_vars: HashSet<String>,
     ) -> Self {
         let mut root_scope = HashMap::new();
         for (i, (nm, ty)) in params.iter().enumerate() {
@@ -178,6 +203,9 @@ impl<'a> FnCompiler<'a> {
             insns: Vec::new(),
             egraph_hits: 0,
             egraph_muls_saved: 0,
+            mutated_vars,
+            const_i32_slots: HashMap::new(),
+            const_v128_splats: HashMap::new(),
         }
     }
 
@@ -281,29 +309,107 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    /// Try lifting a pure i32 expression subtree into `IrExpr` so we can optimize it with `egg`!
-    fn try_lift_pure_i32(&self, e: &Expr, var_map: &mut Vec<u32>, rev: &mut HashMap<u32, usize>) -> Option<IrExpr> {
+    fn is_pure_opaque_expr(&self, e: &Expr) -> bool {
         match e {
-            Expr::Int(v) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => Some(IrExpr::Const(*v as i32)),
+            Expr::Int(_) | Expr::Var(_) => true,
+            Expr::Neg(x) => self.is_pure_opaque_expr(x),
+            Expr::Bin(_, a, b) => self.is_pure_opaque_expr(a) && self.is_pure_opaque_expr(b),
+            Expr::Call(nm, args) => {
+                let pure_builtin = matches!(
+                    nm.as_str(),
+                    "i32"
+                        | "i64"
+                        | "u64"
+                        | "load32"
+                        | "load16u"
+                        | "load8u"
+                        | "load64"
+                        | "clz"
+                        | "ctz"
+                        | "popcnt"
+                        | "abs"
+                        | "min"
+                        | "max"
+                        | "select"
+                        | "lt_u"
+                        | "le_u"
+                        | "gt_u"
+                        | "ge_u"
+                        | "v128_load"
+                        | "v128_load32_splat"
+                        | "v128_load64_splat"
+                        | "v128_const"
+                        | "lut16"
+                        | "i32x4_extract"
+                        | "i32x4_bitmask"
+                        | "i8x16_bitmask"
+                        | "v128_any_true"
+                        | "i8x16_extract_s"
+                        | "i8x16_extract_u"
+                        | "i16x8_extract_s"
+                        | "i16x8_extract_u"
+                        | "i64x2_extract"
+                ) || nm.starts_with("i8x16_")
+                    || nm.starts_with("i16x8_")
+                    || nm.starts_with("i32x4_")
+                    || nm.starts_with("u32x4_")
+                    || nm.starts_with("i64x2_")
+                    || nm.starts_with("v128_");
+                pure_builtin
+                    && nm != "v128_store"
+                    && args.iter().all(|a| self.is_pure_opaque_expr(a))
+            }
+            _ => false,
+        }
+    }
+
+    /// Try lifting a pure `i32` expression subtree into `IrExpr` (with pure opaque leaves)
+    /// so we can optimize it with `egg`.
+    fn try_lift_pure_i32<'b>(
+        &self,
+        e: &'b Expr,
+        leaves: &mut Vec<Result<u32, &'b Expr>>,
+        slot_rev: &mut HashMap<u32, usize>,
+    ) -> Option<IrExpr> {
+        match e {
+            Expr::Int(v) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => {
+                Some(IrExpr::Const(*v as i32))
+            }
             Expr::Var(nm) => {
                 let (slot, ty) = self.lookup(nm)?;
                 if ty != WTy::I32 {
                     return None;
                 }
-                let vid = *rev.entry(slot).or_insert_with(|| {
-                    let id = var_map.len();
-                    var_map.push(slot);
+                if let Some(&c) = self.const_i32_slots.get(&slot) {
+                    return Some(IrExpr::Const(c));
+                }
+                let vid = *slot_rev.entry(slot).or_insert_with(|| {
+                    let id = leaves.len();
+                    leaves.push(Ok(slot));
                     id
                 });
                 Some(IrExpr::Var(vid))
             }
             Expr::Neg(x) => Some(IrExpr::Sub(
                 Box::new(IrExpr::Const(0)),
-                Box::new(self.try_lift_pure_i32(x, var_map, rev)?),
+                Box::new(self.try_lift_pure_i32(x, leaves, slot_rev)?),
             )),
-            Expr::Bin(op, a, b) => {
-                let la = self.try_lift_pure_i32(a, var_map, rev)?;
-                let lb = self.try_lift_pure_i32(b, var_map, rev)?;
+            Expr::Bin(op, a, b)
+                if matches!(
+                    op,
+                    BinOp::Add
+                        | BinOp::Sub
+                        | BinOp::Mul
+                        | BinOp::And
+                        | BinOp::Or
+                        | BinOp::Xor
+                        | BinOp::Shl
+                        | BinOp::ShrS
+                        | BinOp::ShrU
+                ) =>
+            {
+                let la = self.try_lift_pure_i32(a, leaves, slot_rev)?;
+                let lb = self.try_lift_pure_i32(b, leaves, slot_rev)?;
                 match op {
                     BinOp::Add => Some(IrExpr::Add(Box::new(la), Box::new(lb))),
                     BinOp::Sub => Some(IrExpr::Sub(Box::new(la), Box::new(lb))),
@@ -323,43 +429,480 @@ impl<'a> FnCompiler<'a> {
                         IrExpr::Const(k) => Some(IrExpr::ShrU(Box::new(la), (k as u32) & 31)),
                         _ => None,
                     },
-                    _ => None,
+                    _ => unreachable!(),
                 }
             }
+            other => {
+                if self.is_pure_opaque_expr(other)
+                    && self.infer_expr_ty(other, Some(WTy::I32)).ok() == Some(WTy::I32)
+                {
+                    let id = leaves.len();
+                    leaves.push(Err(other));
+                    Some(IrExpr::Var(id))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn collect_i32_vars(e: &IrExpr, used: &mut Vec<bool>) {
+        match e {
+            IrExpr::Var(i) => {
+                if *i < used.len() {
+                    used[*i] = true;
+                }
+            }
+            IrExpr::Const(_) => {}
+            IrExpr::Add(a, b)
+            | IrExpr::Sub(a, b)
+            | IrExpr::Mul(a, b)
+            | IrExpr::BitAnd(a, b)
+            | IrExpr::BitOr(a, b)
+            | IrExpr::BitXor(a, b) => {
+                Self::collect_i32_vars(a, used);
+                Self::collect_i32_vars(b, used);
+            }
+            IrExpr::Shl(a, _) | IrExpr::ShrS(a, _) | IrExpr::ShrU(a, _) => {
+                Self::collect_i32_vars(a, used);
+            }
+        }
+    }
+
+    fn emit_ir_i32_dag(&mut self, root: &IrExpr, var_slots: &[u32]) {
+        let mut counts: HashMap<IrExpr, usize> = HashMap::new();
+        fn count_nodes(e: &IrExpr, counts: &mut HashMap<IrExpr, usize>) {
+            if matches!(e, IrExpr::Var(_) | IrExpr::Const(_)) {
+                return;
+            }
+            let c = counts.entry(e.clone()).or_insert(0);
+            *c += 1;
+            if *c > 1 {
+                return;
+            }
+            match e {
+                IrExpr::Add(a, b)
+                | IrExpr::Sub(a, b)
+                | IrExpr::Mul(a, b)
+                | IrExpr::BitAnd(a, b)
+                | IrExpr::BitOr(a, b)
+                | IrExpr::BitXor(a, b) => {
+                    count_nodes(a, counts);
+                    count_nodes(b, counts);
+                }
+                IrExpr::Shl(a, _) | IrExpr::ShrS(a, _) | IrExpr::ShrU(a, _) => {
+                    count_nodes(a, counts);
+                }
+                IrExpr::Var(_) | IrExpr::Const(_) => {}
+            }
+        }
+        count_nodes(root, &mut counts);
+
+        let mut cached: HashMap<IrExpr, u32> = HashMap::new();
+        fn emit(
+            this: &mut FnCompiler,
+            e: &IrExpr,
+            var_slots: &[u32],
+            counts: &HashMap<IrExpr, usize>,
+            cached: &mut HashMap<IrExpr, u32>,
+        ) {
+            if let Some(&slot) = cached.get(e) {
+                this.insns.push(Instruction::LocalGet(slot));
+                return;
+            }
+            match e {
+                IrExpr::Var(i) => {
+                    this.insns.push(Instruction::LocalGet(var_slots[*i]));
+                    return;
+                }
+                IrExpr::Const(c) => {
+                    this.insns.push(Instruction::I32Const(*c));
+                    return;
+                }
+                IrExpr::Add(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Add);
+                }
+                IrExpr::Sub(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Sub);
+                }
+                IrExpr::Mul(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Mul);
+                }
+                IrExpr::BitAnd(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32And);
+                }
+                IrExpr::BitOr(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Or);
+                }
+                IrExpr::BitXor(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Xor);
+                }
+                IrExpr::Shl(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32Shl);
+                }
+                IrExpr::ShrS(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32ShrS);
+                }
+                IrExpr::ShrU(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32ShrU);
+                }
+            }
+            if counts.get(e).copied().unwrap_or(0) > 1 {
+                let slot = this.alloc_local(WTy::I32);
+                this.insns.push(Instruction::LocalTee(slot));
+                cached.insert(e.clone(), slot);
+            }
+        }
+        emit(self, root, var_slots, &counts, &mut cached);
+    }
+
+    /// Try lifting a pure `v128` SIMD128 expression subtree into `V128Expr` for `egg`.
+    fn try_lift_pure_v128<'b>(
+        &self,
+        e: &'b Expr,
+        leaves: &mut Vec<Result<u32, &'b Expr>>,
+        slot_rev: &mut HashMap<u32, usize>,
+    ) -> Option<V128Expr> {
+        match e {
+            Expr::Int(v) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => {
+                Some(V128Expr::Splat32(*v as i32))
+            }
+            Expr::Var(nm) => {
+                let (slot, ty) = self.lookup(nm)?;
+                if ty != WTy::V128 {
+                    return None;
+                }
+                if let Some(&(is32, c)) = self.const_v128_splats.get(&slot) {
+                    return Some(if is32 {
+                        V128Expr::Splat32(c)
+                    } else {
+                        V128Expr::Splat16(c)
+                    });
+                }
+                let vid = *slot_rev.entry(slot).or_insert_with(|| {
+                    let id = leaves.len();
+                    leaves.push(Ok(slot));
+                    id
+                });
+                Some(V128Expr::Var(vid))
+            }
+            Expr::Call(nm, args) => match (nm.as_str(), args.as_slice()) {
+                ("i32x4_splat", [Expr::Int(v)]) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => {
+                    Some(V128Expr::Splat32(*v as i32))
+                }
+                ("i16x8_splat", [Expr::Int(v)]) if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 => {
+                    Some(V128Expr::Splat16(*v as i32))
+                }
+                ("v128_not", [a]) => Some(V128Expr::Not(Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?))),
+                ("v128_and", [a, b]) => Some(V128Expr::And(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("v128_andnot", [a, b]) => Some(V128Expr::AndNot(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("v128_or", [a, b]) => Some(V128Expr::Or(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("v128_xor", [a, b]) => Some(V128Expr::Xor(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("i32x4_add", [a, b]) => Some(V128Expr::Add32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("i32x4_sub", [a, b]) => Some(V128Expr::Sub32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("i32x4_mul", [a, b]) => Some(V128Expr::Mul32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("i32x4_shl", [a, Expr::Int(k)]) => Some(V128Expr::Shl32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    (*k as u32) & 31,
+                )),
+                ("i32x4_shr_s", [a, Expr::Int(k)]) => Some(V128Expr::ShrS32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    (*k as u32) & 31,
+                )),
+                ("i32x4_shr_u", [a, Expr::Int(k)]) => Some(V128Expr::ShrU32(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    (*k as u32) & 31,
+                )),
+                ("i16x8_add", [a, b]) => Some(V128Expr::Add16(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                ("i16x8_sub", [a, b]) => Some(V128Expr::Sub16(
+                    Box::new(self.try_lift_pure_v128(a, leaves, slot_rev)?),
+                    Box::new(self.try_lift_pure_v128(b, leaves, slot_rev)?),
+                )),
+                _ => {
+                    if self.is_pure_opaque_expr(e)
+                        && self.infer_expr_ty(e, Some(WTy::V128)).ok() == Some(WTy::V128)
+                    {
+                        let id = leaves.len();
+                        leaves.push(Err(e));
+                        Some(V128Expr::Var(id))
+                    } else {
+                        None
+                    }
+                }
+            },
             _ => None,
         }
     }
 
-    fn emit_ir_i32(&mut self, e: &IrExpr, var_slots: &[u32]) {
+    fn collect_v128_vars(e: &V128Expr, used: &mut Vec<bool>) {
         match e {
-            IrExpr::Var(i) => self.insns.push(Instruction::LocalGet(var_slots[*i])),
-            IrExpr::Const(c) => self.insns.push(Instruction::I32Const(*c)),
-            IrExpr::Add(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32Add); }
-            IrExpr::Sub(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32Sub); }
-            IrExpr::Mul(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32Mul); }
-            IrExpr::BitAnd(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32And); }
-            IrExpr::BitOr(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32Or); }
-            IrExpr::BitXor(a, b) => { self.emit_ir_i32(a, var_slots); self.emit_ir_i32(b, var_slots); self.insns.push(Instruction::I32Xor); }
-            IrExpr::Shl(a, k) => { self.emit_ir_i32(a, var_slots); self.insns.push(Instruction::I32Const((*k & 31) as i32)); self.insns.push(Instruction::I32Shl); }
-            IrExpr::ShrS(a, k) => { self.emit_ir_i32(a, var_slots); self.insns.push(Instruction::I32Const((*k & 31) as i32)); self.insns.push(Instruction::I32ShrS); }
-            IrExpr::ShrU(a, k) => { self.emit_ir_i32(a, var_slots); self.insns.push(Instruction::I32Const((*k & 31) as i32)); self.insns.push(Instruction::I32ShrU); }
+            V128Expr::Var(i) => {
+                if *i < used.len() {
+                    used[*i] = true;
+                }
+            }
+            V128Expr::Splat32(_) | V128Expr::Splat16(_) => {}
+            V128Expr::Not(a)
+            | V128Expr::Shl32(a, _)
+            | V128Expr::ShrS32(a, _)
+            | V128Expr::ShrU32(a, _) => Self::collect_v128_vars(a, used),
+            V128Expr::And(a, b)
+            | V128Expr::AndNot(a, b)
+            | V128Expr::Or(a, b)
+            | V128Expr::Xor(a, b)
+            | V128Expr::Add32(a, b)
+            | V128Expr::Sub32(a, b)
+            | V128Expr::Mul32(a, b)
+            | V128Expr::Add16(a, b)
+            | V128Expr::Sub16(a, b) => {
+                Self::collect_v128_vars(a, used);
+                Self::collect_v128_vars(b, used);
+            }
         }
     }
 
+    fn emit_ir_v128_dag(&mut self, root: &V128Expr, var_slots: &[u32]) {
+        let mut counts: HashMap<V128Expr, usize> = HashMap::new();
+        fn count_nodes(e: &V128Expr, counts: &mut HashMap<V128Expr, usize>) {
+            if matches!(e, V128Expr::Var(_)) {
+                return;
+            }
+            let c = counts.entry(e.clone()).or_insert(0);
+            *c += 1;
+            if *c > 1 {
+                return;
+            }
+            match e {
+                V128Expr::Var(_) | V128Expr::Splat32(_) | V128Expr::Splat16(_) => {}
+                V128Expr::Not(a)
+                | V128Expr::Shl32(a, _)
+                | V128Expr::ShrS32(a, _)
+                | V128Expr::ShrU32(a, _) => count_nodes(a, counts),
+                V128Expr::And(a, b)
+                | V128Expr::AndNot(a, b)
+                | V128Expr::Or(a, b)
+                | V128Expr::Xor(a, b)
+                | V128Expr::Add32(a, b)
+                | V128Expr::Sub32(a, b)
+                | V128Expr::Mul32(a, b)
+                | V128Expr::Add16(a, b)
+                | V128Expr::Sub16(a, b) => {
+                    count_nodes(a, counts);
+                    count_nodes(b, counts);
+                }
+            }
+        }
+        count_nodes(root, &mut counts);
+
+        let mut cached: HashMap<V128Expr, u32> = HashMap::new();
+        fn emit(
+            this: &mut FnCompiler,
+            e: &V128Expr,
+            var_slots: &[u32],
+            counts: &HashMap<V128Expr, usize>,
+            cached: &mut HashMap<V128Expr, u32>,
+        ) {
+            if let Some(&slot) = cached.get(e) {
+                this.insns.push(Instruction::LocalGet(slot));
+                return;
+            }
+            match e {
+                V128Expr::Var(i) => {
+                    this.insns.push(Instruction::LocalGet(var_slots[*i]));
+                    return;
+                }
+                V128Expr::Splat32(c) => {
+                    this.insns.push(Instruction::I32Const(*c));
+                    this.insns.push(Instruction::I32x4Splat);
+                }
+                V128Expr::Splat16(c) => {
+                    this.insns.push(Instruction::I32Const(*c));
+                    this.insns.push(Instruction::I16x8Splat);
+                }
+                V128Expr::Not(a) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::V128Not);
+                }
+                V128Expr::And(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::V128And);
+                }
+                V128Expr::AndNot(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::V128AndNot);
+                }
+                V128Expr::Or(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::V128Or);
+                }
+                V128Expr::Xor(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::V128Xor);
+                }
+                V128Expr::Add32(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32x4Add);
+                }
+                V128Expr::Sub32(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32x4Sub);
+                }
+                V128Expr::Mul32(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32x4Mul);
+                }
+                V128Expr::Shl32(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32x4Shl);
+                }
+                V128Expr::ShrS32(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32x4ShrS);
+                }
+                V128Expr::ShrU32(a, k) => {
+                    emit(this, a, var_slots, counts, cached);
+                    this.insns.push(Instruction::I32Const((*k & 31) as i32));
+                    this.insns.push(Instruction::I32x4ShrU);
+                }
+                V128Expr::Add16(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I16x8Add);
+                }
+                V128Expr::Sub16(a, b) => {
+                    emit(this, a, var_slots, counts, cached);
+                    emit(this, b, var_slots, counts, cached);
+                    this.insns.push(Instruction::I16x8Sub);
+                }
+            }
+            if counts.get(e).copied().unwrap_or(0) > 1 {
+                let slot = this.alloc_local(WTy::V128);
+                this.insns.push(Instruction::LocalTee(slot));
+                cached.insert(e.clone(), slot);
+            }
+        }
+        emit(self, root, var_slots, &counts, &mut cached);
+    }
+
     fn emit_expr(&mut self, e: &Expr, want: WTy) -> Result<(), String> {
-        // Automatic `egg` E-Graph pass on any non-trivial pure i32 expression subtree!
+        // Automatic `egg` equality saturation on non-trivial pure `i32` subtrees (including opaque pure leaves).
         if want == WTy::I32 {
-            let mut var_slots = Vec::new();
-            let mut rev = HashMap::new();
-            if let Some(ir) = self.try_lift_pure_i32(e, &mut var_slots, &mut rev) {
-                let (b_ops, b_mul, b_cost) = crate::egraph::expr_dag_stats(&ir);
-                if b_ops >= 2 && b_mul >= 1 {
-                    if let Ok(res) = optimize_kernel(&ir, self.profile) {
-                        let (_, o_mul, o_cost) = crate::egraph::expr_dag_stats(&res.opt_expr);
+            let mut leaves: Vec<Result<u32, &Expr>> = Vec::new();
+            let mut slot_rev = HashMap::new();
+            if let Some(ir) = self.try_lift_pure_i32(e, &mut leaves, &mut slot_rev) {
+                let (b_ops, b_mul, _) = expr_dag_stats(&ir);
+                if b_ops >= 2 || b_mul >= 1 {
+                    let b_cost = expr_dag_profile_cost(&ir, self.profile);
+                    if let Ok(res) = optimize_kernel_bounded(&ir, self.profile, 6, 4_000) {
+                        let (_, o_mul, _) = expr_dag_stats(&res.opt_expr);
+                        let o_cost = expr_dag_profile_cost(&res.opt_expr, self.profile);
                         if o_cost < b_cost || (self.profile == Profile::NoMul && o_mul < b_mul) {
+                            let mut used = vec![false; leaves.len()];
+                            Self::collect_i32_vars(&res.opt_expr, &mut used);
+                            let mut var_slots = vec![0u32; leaves.len()];
+                            for (i, leaf) in leaves.iter().enumerate() {
+                                match leaf {
+                                    Ok(slot) => var_slots[i] = *slot,
+                                    Err(sub_e) => {
+                                        if used[i] {
+                                            self.emit_expr(sub_e, WTy::I32)?;
+                                            let tmp = self.alloc_local(WTy::I32);
+                                            self.insns.push(Instruction::LocalSet(tmp));
+                                            var_slots[i] = tmp;
+                                        }
+                                    }
+                                }
+                            }
                             self.egraph_hits += 1;
                             self.egraph_muls_saved += b_mul.saturating_sub(o_mul);
-                            self.emit_ir_i32(&res.opt_expr, &var_slots);
+                            self.emit_ir_i32_dag(&res.opt_expr, &var_slots);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Automatic `egg` equality saturation on non-trivial `v128` SIMD128 subtrees.
+        if want == WTy::V128 {
+            let mut leaves: Vec<Result<u32, &Expr>> = Vec::new();
+            let mut slot_rev = HashMap::new();
+            if let Some(vir) = self.try_lift_pure_v128(e, &mut leaves, &mut slot_rev) {
+                let (b_ops, b_mul, b_cost) = v128_dag_stats(&vir, self.profile);
+                if b_ops >= 2 || b_mul >= 1 {
+                    if let Ok(opt_v) = optimize_v128(&vir, self.profile) {
+                        let (_, o_mul, o_cost) = v128_dag_stats(&opt_v, self.profile);
+                        if o_cost < b_cost || (self.profile == Profile::NoMul && o_mul < b_mul) {
+                            let mut used = vec![false; leaves.len()];
+                            Self::collect_v128_vars(&opt_v, &mut used);
+                            let mut var_slots = vec![0u32; leaves.len()];
+                            for (i, leaf) in leaves.iter().enumerate() {
+                                match leaf {
+                                    Ok(slot) => var_slots[i] = *slot,
+                                    Err(sub_e) => {
+                                        if used[i] {
+                                            self.emit_expr(sub_e, WTy::V128)?;
+                                            let tmp = self.alloc_local(WTy::V128);
+                                            self.insns.push(Instruction::LocalSet(tmp));
+                                            var_slots[i] = tmp;
+                                        }
+                                    }
+                                }
+                            }
+                            self.egraph_hits += 1;
+                            self.egraph_muls_saved += b_mul.saturating_sub(o_mul);
+                            self.emit_ir_v128_dag(&opt_v, &var_slots);
                             return Ok(());
                         }
                     }
@@ -940,6 +1483,27 @@ impl<'a> FnCompiler<'a> {
                 let slot = self.alloc_local(vty);
                 self.emit_expr(expr, vty)?;
                 self.insns.push(Instruction::LocalSet(slot));
+                if !self.mutated_vars.contains(name) {
+                    if vty == WTy::I32 {
+                        if let Expr::Int(v) = expr {
+                            if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
+                                self.const_i32_slots.insert(slot, *v as i32);
+                            }
+                        }
+                    } else if vty == WTy::V128 {
+                        if let Expr::Call(nm, args) = expr {
+                            if let [Expr::Int(v)] = args.as_slice() {
+                                if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 {
+                                    if nm == "i32x4_splat" {
+                                        self.const_v128_splats.insert(slot, (true, *v as i32));
+                                    } else if nm == "i16x8_splat" {
+                                        self.const_v128_splats.insert(slot, (false, *v as i32));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.scopes.last_mut().unwrap().insert(name.clone(), (slot, vty));
                 Ok(())
             }
@@ -1095,7 +1659,9 @@ pub fn compile_imperative_program(prog: &Program, profile: Profile) -> Result<Im
             .zip(sig.params.iter())
             .map(|((nm, _), &t)| (nm.clone(), t))
             .collect();
-        let mut fc = FnCompiler::new(&sigs, &inline_fns, profile, sig.ret, &named_params);
+        let mut mutated = HashSet::new();
+        collect_mutated_vars(&f.body, &mut mutated);
+        let mut fc = FnCompiler::new(&sigs, &inline_fns, profile, sig.ret, &named_params, mutated);
         fc.emit_block(&f.body, sig.ret)?;
         fc.insns.push(Instruction::End);
         fc.insns = peephole_wasm_insns(fc.insns);

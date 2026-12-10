@@ -51,7 +51,12 @@ fn scalar_size_align(ty: &Type) -> Option<(u32, u32)> {
         Type::I32 | Type::Fix16 => Some((4, 4)),
         Type::I64 => Some((8, 8)),
         Type::V128 => Some((16, 16)),
-        Type::Void | Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) => None,
+        Type::Void
+        | Type::Struct(_)
+        | Type::Ref(_)
+        | Type::RefMut(_)
+        | Type::Slice(_)
+        | Type::SliceMut(_) => None,
     }
 }
 
@@ -100,7 +105,7 @@ fn eval_const(e: &Expr, consts: &HashMap<String, (Type, i64)>) -> Result<i64, St
 
 fn core_ty(t: &Type) -> Type {
     match t {
-        Type::U8 | Type::U16 | Type::Fix16 => Type::I32,
+        Type::U8 | Type::U16 | Type::Fix16 | Type::Slice(_) | Type::SliceMut(_) => Type::I32,
         other => other.clone(),
     }
 }
@@ -123,7 +128,12 @@ fn load_call_for(ty: &Type, addr: Expr) -> Result<Expr, String> {
         Type::I32 | Type::Fix16 => "load32",
         Type::I64 => "load64",
         Type::V128 => "v128_load",
-        Type::Void | Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) => {
+        Type::Void
+        | Type::Struct(_)
+        | Type::Ref(_)
+        | Type::RefMut(_)
+        | Type::Slice(_)
+        | Type::SliceMut(_) => {
             return Err(format!("cannot load non-scalar type {:?} directly", ty));
         }
     };
@@ -137,7 +147,12 @@ fn store_stmt_for(ty: &Type, addr: Expr, val: Expr) -> Result<Stmt, String> {
         Type::I32 | Type::Fix16 => "store32",
         Type::I64 => "store64",
         Type::V128 => "v128_store",
-        Type::Void | Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) => {
+        Type::Void
+        | Type::Struct(_)
+        | Type::Ref(_)
+        | Type::RefMut(_)
+        | Type::Slice(_)
+        | Type::SliceMut(_) => {
             return Err(format!("cannot store non-scalar type {:?} directly", ty));
         }
     };
@@ -243,6 +258,232 @@ impl DesugarCtx {
         None
     }
 
+    fn elem_size_of(&self, ty: &Type) -> Result<u32, String> {
+        match ty {
+            Type::Struct(sn) => self
+                .structs
+                .get(sn)
+                .map(|sl| sl.size)
+                .ok_or_else(|| format!("unknown struct '{sn}'")),
+            other => scalar_size_align(other)
+                .map(|(sz, _)| sz)
+                .ok_or_else(|| format!("invalid slice element type {:?}", other)),
+        }
+    }
+
+    /// Recognize a typed slice access `s[i]` or `s[i].field` (or bare `s` when `allow_bare`).
+    /// Returns `(slice_var, elem_ty, is_mut, opt_index, opt_field)`.
+    fn match_slice_root<'a>(
+        &self,
+        e: &'a Expr,
+        env: &HashMap<String, Type>,
+        allow_bare: bool,
+    ) -> Option<(String, Type, bool, Option<&'a Expr>, Option<&'a str>)> {
+        let mut cur = e;
+        let mut field: Option<&'a str> = None;
+        if let Expr::Field(base, f) = cur {
+            field = Some(f.as_str());
+            cur = base;
+        }
+        let mut idx: Option<&'a Expr> = None;
+        if let Expr::Index(base, iexpr) = cur {
+            idx = Some(iexpr.as_ref());
+            cur = base;
+        }
+        if idx.is_none() && (!allow_bare || field.is_some()) {
+            return None;
+        }
+        if let Expr::Var(nm) = cur {
+            match env.get(nm) {
+                Some(Type::Slice(et)) => {
+                    return Some((nm.clone(), (**et).clone(), false, idx, field));
+                }
+                Some(Type::SliceMut(et)) => {
+                    return Some((nm.clone(), (**et).clone(), true, idx, field));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn build_slice_addr(
+        &mut self,
+        slice_var: &str,
+        elem_ty: &Type,
+        idx: Option<&Expr>,
+        field: Option<&str>,
+        env: &mut HashMap<String, Type>,
+        lin: &mut LinState,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Result<(Expr, Type), String> {
+        let elem_size = self.elem_size_of(elem_ty)?;
+        let mut addr = Expr::Var(slice_var.to_string());
+        if let Some(ie) = idx {
+            let di = self.desugar_expr(ie, env, lin, out_stmts)?;
+            if let Expr::Int(c) = di {
+                if c != 0 {
+                    let off = (c as i64).wrapping_mul(elem_size as i64);
+                    addr = Expr::Bin(BinOp::Add, Box::new(addr), Box::new(Expr::Int(off)));
+                }
+            } else {
+                let scaled = scale_by_stride(di, elem_size);
+                addr = Expr::Bin(BinOp::Add, Box::new(addr), Box::new(scaled));
+            }
+        }
+        let mut final_ty = elem_ty.clone();
+        if let Some(fname) = field {
+            match elem_ty {
+                Type::Struct(sn) => {
+                    let sl = self
+                        .structs
+                        .get(sn)
+                        .ok_or_else(|| format!("unknown struct '{sn}'"))?
+                        .clone();
+                    let (_, fty, foff) = sl
+                        .fields
+                        .iter()
+                        .find(|(n, _, _)| n == fname)
+                        .ok_or_else(|| format!("struct '{sn}' has no field '{fname}'"))?;
+                    if *foff != 0 {
+                        addr = Expr::Bin(BinOp::Add, Box::new(addr), Box::new(Expr::Int(*foff as i64)));
+                    }
+                    final_ty = fty.clone();
+                }
+                _ => {
+                    return Err(format!(
+                        "slice '{slice_var}' elements are {:?}, not a struct (cannot access '.{fname}')",
+                        elem_ty
+                    ));
+                }
+            }
+        }
+        Ok((addr, final_ty))
+    }
+
+    /// Lower a slice argument (`&BUF`, `&mut BUF`, `&BUF[r]`, `&s[off]`, or slice var `s`)
+    /// to an `i32` byte address and an optional aliasing key.
+    fn desugar_slice_arg(
+        &mut self,
+        aexpr: &Expr,
+        want_elem: &Type,
+        want_mut: bool,
+        callee_name: &str,
+        env: &mut HashMap<String, Type>,
+        lin: &mut LinState,
+        out_stmts: &mut Vec<Stmt>,
+    ) -> Result<(Expr, Option<String>), String> {
+        // Direct slice variable forwarding: `foo(s)`
+        if let Expr::Var(nm) = aexpr {
+            if let Some(ty) = env.get(nm).cloned() {
+                match ty {
+                    Type::Slice(et) => {
+                        if want_mut {
+                            return Err(format!(
+                                "IMMUTABLE BORROW VIOLATION in '{callee_name}': cannot pass read-only slice '&[{nm}]' as '&mut [...]'"
+                            ));
+                        }
+                        if *et != *want_elem {
+                            return Err(format!(
+                                "slice type mismatch in '{callee_name}': expected '&[{:?}]', got '&[{:?}]'",
+                                want_elem, et
+                            ));
+                        }
+                        return Ok((Expr::Var(nm.clone()), Some(nm.clone())));
+                    }
+                    Type::SliceMut(et) => {
+                        if *et != *want_elem {
+                            return Err(format!(
+                                "slice type mismatch in '{callee_name}': expected element {:?}, got {:?}",
+                                want_elem, et
+                            ));
+                        }
+                        return Ok((Expr::Var(nm.clone()), Some(nm.clone())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let inner = if want_mut {
+            match aexpr {
+                Expr::RefMut(x) => x.as_ref(),
+                _ => {
+                    return Err(format!(
+                        "function '{callee_name}' expects '&mut [...]' slice argument"
+                    ));
+                }
+            }
+        } else {
+            match aexpr {
+                Expr::Ref(x) | Expr::RefMut(x) => x.as_ref(),
+                _ => {
+                    return Err(format!(
+                        "function '{callee_name}' expects '&[...]' slice argument"
+                    ));
+                }
+            }
+        };
+
+        // Case 1: Global buffer or sub-slice `&BUF`, `&BUF[row]`, `&mut BUF[r]`
+        if let Some((bl, indices, field)) = self.is_buffer_root(inner) {
+            if field.is_some() {
+                return Err(format!(
+                    "cannot take slice of struct field in call to '{callee_name}'"
+                ));
+            }
+            if bl.elem_ty != *want_elem {
+                return Err(format!(
+                    "slice type mismatch in '{callee_name}': buffer '{}' has elements {:?}, expected {:?}",
+                    bl.name, bl.elem_ty, want_elem
+                ));
+            }
+            let bl_c = bl.clone();
+            let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
+            let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
+            // Build an aliasing key: distinguish constant leading indices like BUF[0] vs BUF[1]
+            let alias_key = if let Some(first) = idx_owned.first() {
+                if let Ok(cv) = eval_const(first, &self.consts) {
+                    format!("buf:{}[{cv}]", bl_c.name)
+                } else {
+                    format!("buf:{}", bl_c.name)
+                }
+            } else {
+                format!("buf:{}", bl_c.name)
+            };
+            let (addr, _) = self.build_buffer_addr(&bl_c, &idx_refs, None, env, lin, out_stmts)?;
+            return Ok((addr, Some(alias_key)));
+        }
+
+        // Case 2: Existing slice or sub-slice `&s`, `&s[off]`, `&mut s[off]`
+        if let Some((sv, et, is_mut, idx_opt, field)) = self.match_slice_root(inner, env, true) {
+            if field.is_some() {
+                return Err(format!(
+                    "cannot take slice of struct field in call to '{callee_name}'"
+                ));
+            }
+            if want_mut && !is_mut {
+                return Err(format!(
+                    "IMMUTABLE BORROW VIOLATION in '{callee_name}': cannot mutably reborrow read-only slice '{sv}'"
+                ));
+            }
+            if et != *want_elem {
+                return Err(format!(
+                    "slice type mismatch in '{callee_name}': slice '{sv}' has elements {:?}, expected {:?}",
+                    et, want_elem
+                ));
+            }
+            let idx_owned = idx_opt.cloned();
+            let (addr, _) =
+                self.build_slice_addr(&sv, &et, idx_owned.as_ref(), None, env, lin, out_stmts)?;
+            return Ok((addr, Some(sv)));
+        }
+
+        Err(format!(
+            "slice argument to '{callee_name}' must reference a declared buffer or slice"
+        ))
+    }
+
     fn build_buffer_addr(
         &mut self,
         bl: &BufferLayout,
@@ -341,6 +582,14 @@ impl DesugarCtx {
                             .and_then(|sl| sl.fields.iter().find(|(n, _, _)| n == f).map(|(_, t, _)| t.clone()));
                     }
                 }
+                if let Some((_, et, _, Some(_), Some(f))) = self.match_slice_root(e, env, false) {
+                    if let Type::Struct(sn) = &et {
+                        return self
+                            .structs
+                            .get(sn)
+                            .and_then(|sl| sl.fields.iter().find(|(n, _, _)| n == f).map(|(_, t, _)| t.clone()));
+                    }
+                }
                 let base_sn = match self.expr_surface_ty(base, env) {
                     Some(Type::Struct(sn)) => Some(sn),
                     Some(Type::Ref(inner)) | Some(Type::RefMut(inner)) => match *inner {
@@ -360,6 +609,9 @@ impl DesugarCtx {
             Expr::Index(_, _) => {
                 if let Some((bl, _, None)) = self.is_buffer_root(e) {
                     return Some(bl.elem_ty.clone());
+                }
+                if let Some((_, et, _, Some(_), None)) = self.match_slice_root(e, env, false) {
+                    return Some(et);
                 }
                 None
             }
@@ -397,10 +649,16 @@ impl DesugarCtx {
                     }
                 }
             },
-            Expr::IfExpr { then_blk, .. } => then_blk
+            Expr::IfExpr { then_blk, else_blk, .. } => then_blk
                 .tail
                 .as_ref()
-                .and_then(|t| self.expr_surface_ty(t, env)),
+                .and_then(|t| self.expr_surface_ty(t, env))
+                .or_else(|| {
+                    else_blk
+                        .tail
+                        .as_ref()
+                        .and_then(|t| self.expr_surface_ty(t, env))
+                }),
             Expr::EnumLit(_, _, _) | Expr::Match { .. } => None,
         }
     }
@@ -448,16 +706,36 @@ impl DesugarCtx {
                 Ok(res)
             }
             Expr::Index(_, _) => {
-                let (bl, indices, field) = self
-                    .is_buffer_root(e)
-                    .ok_or_else(|| "struct index expression must refer to a buffer".to_string())?;
-                if field.is_some() {
-                    return Err("nested struct-in-struct buffer field not supported yet".into());
-                }
-                let bl_clone = bl.clone();
-                let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
-                let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
-                let (base_addr, _) = self.build_buffer_addr(&bl_clone, &idx_refs, None, env, lin, out_stmts)?;
+                let base_addr = if let Some((bl, indices, field)) = self.is_buffer_root(e) {
+                    if field.is_some() {
+                        return Err("nested struct-in-struct buffer field not supported yet".into());
+                    }
+                    let bl_clone = bl.clone();
+                    let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
+                    let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
+                    let (addr, _) =
+                        self.build_buffer_addr(&bl_clone, &idx_refs, None, env, lin, out_stmts)?;
+                    addr
+                } else if let Some((sv, et, _, Some(idx_e), field)) =
+                    self.match_slice_root(e, env, false)
+                {
+                    if field.is_some() {
+                        return Err("nested struct-in-struct slice field not supported yet".into());
+                    }
+                    let idx_owned = idx_e.clone();
+                    let (addr, _) = self.build_slice_addr(
+                        &sv,
+                        &et,
+                        Some(&idx_owned),
+                        None,
+                        env,
+                        lin,
+                        out_stmts,
+                    )?;
+                    addr
+                } else {
+                    return Err("struct index expression must refer to a buffer or slice".into());
+                };
                 let base_tmp = self.fresh("baddr");
                 out_stmts.push(Stmt::Let {
                     name: base_tmp.clone(),
@@ -478,6 +756,84 @@ impl DesugarCtx {
                     };
                     res.push((fname.clone(), fty.clone(), load_call_for(fty, faddr)?));
                 }
+                Ok(res)
+            }
+            Expr::IfExpr { cond, then_blk, else_blk } => {
+                let dc = self.desugar_expr(cond, env, lin, out_stmts)?;
+                let tmp_prefix = self.fresh("ifres");
+                let mut res = Vec::with_capacity(sl.fields.len());
+                for (fname, fty, _) in &sl.fields {
+                    let tname = format!("{tmp_prefix}__{fname}");
+                    out_stmts.push(Stmt::Let {
+                        name: tname.clone(),
+                        ty: Some(core_ty(fty)),
+                        expr: zero_expr_for_ty(fty),
+                    });
+                    env.insert(tname.clone(), fty.clone());
+                    res.push((fname.clone(), fty.clone(), Expr::Var(tname)));
+                }
+
+                // Desugar `then` branch
+                let mut env_t = env.clone();
+                let mut lin_t = lin.clone();
+                let mut owned_t = Vec::new();
+                let mut stmts_t = Vec::new();
+                for st in &then_blk.stmts {
+                    self.desugar_stmt(st, &mut env_t, &mut lin_t, &mut owned_t, &mut stmts_t)?;
+                }
+                let then_tail = then_blk.tail.as_ref().ok_or_else(|| {
+                    format!("if-expression returning '{struct_name}' requires a tail expression in then branch")
+                })?;
+                let then_fields =
+                    self.desugar_struct_expr(then_tail, struct_name, &mut env_t, &mut lin_t, &mut stmts_t)?;
+                for (fnm, _, fexpr) in then_fields {
+                    stmts_t.push(Stmt::Assign {
+                        name: format!("{tmp_prefix}__{fnm}"),
+                        expr: fexpr,
+                    });
+                }
+                lin_t.check_no_leaked_linear(&owned_t, &self.cur_fn_name)?;
+
+                // Desugar `else` branch
+                let mut env_e = env.clone();
+                let mut lin_e = lin.clone();
+                let mut owned_e = Vec::new();
+                let mut stmts_e = Vec::new();
+                for st in &else_blk.stmts {
+                    self.desugar_stmt(st, &mut env_e, &mut lin_e, &mut owned_e, &mut stmts_e)?;
+                }
+                let else_tail = else_blk.tail.as_ref().ok_or_else(|| {
+                    format!("if-expression returning '{struct_name}' requires a tail expression in else branch")
+                })?;
+                let else_fields =
+                    self.desugar_struct_expr(else_tail, struct_name, &mut env_e, &mut lin_e, &mut stmts_e)?;
+                for (fnm, _, fexpr) in else_fields {
+                    stmts_e.push(Stmt::Assign {
+                        name: format!("{tmp_prefix}__{fnm}"),
+                        expr: fexpr,
+                    });
+                }
+                lin_e.check_no_leaked_linear(&owned_e, &self.cur_fn_name)?;
+
+                // Branches must agree on consumption of outer linear values
+                for (v, (sn, own, at)) in &lin_t.resources {
+                    if *own == Ownership::Linear {
+                        if let Some((_, _, ae)) = lin_e.resources.get(v) {
+                            if at != ae {
+                                return Err(format!(
+                                    "LINEAR BRANCH MISMATCH: linear value '{v}' ({sn}) consumed in only one branch of `if`"
+                                ));
+                            }
+                        }
+                    }
+                }
+                *lin = lin_t;
+
+                out_stmts.push(Stmt::If {
+                    cond: dc,
+                    then_blk: Block { stmts: stmts_t, tail: None },
+                    else_blk: Some(Block { stmts: stmts_e, tail: None }),
+                });
                 Ok(res)
             }
             Expr::Call(fname, args) => {
@@ -514,7 +870,7 @@ impl DesugarCtx {
             ));
         }
 
-        // Non-aliasing check across all `&mut` and `&` arguments in this call!
+        // Non-aliasing check across all `&mut` and `&` arguments in this call.
         let mut mut_borrows: HashSet<String> = HashSet::new();
         let mut imm_borrows: HashSet<String> = HashSet::new();
         for ((_, pty), aexpr) in fdef.params.iter().zip(args.iter()) {
@@ -525,13 +881,13 @@ impl DesugarCtx {
                             caller_lin.check_alive(v)?;
                             if caller_lin.readonly_vars.contains(v) {
                                 return Err(format!(
-                                    "IMMUTABLE CONTROL VIOLATION: cannot pass read-only '&{v}' as '&mut' to '{}'",
+                                    "IMMUTABLE BORROW VIOLATION: cannot pass read-only '&{v}' as '&mut' to '{}'",
                                     fdef.name
                                 ));
                             }
                             if !mut_borrows.insert(v.clone()) {
                                 return Err(format!(
-                                    "LINEAR ALIASING VIOLATION in '{}': '&mut {v}' borrowed mutably more than once (violates no-cloning)!",
+                                    "BORROW ALIASING VIOLATION in '{}': '&mut {v}' borrowed mutably more than once",
                                     fdef.name
                                 ));
                             }
@@ -539,7 +895,7 @@ impl DesugarCtx {
                             return Err(format!("'&mut' argument to '{}' must be a variable", fdef.name));
                         }
                     } else {
-                        return Err(format!("function '{}' expects '&mut' linear wire argument", fdef.name));
+                        return Err(format!("function '{}' expects '&mut' mutable borrow argument", fdef.name));
                     }
                 }
                 Type::Ref(_) => {
@@ -548,10 +904,10 @@ impl DesugarCtx {
                             caller_lin.check_alive(v)?;
                             imm_borrows.insert(v.clone());
                         } else {
-                            return Err(format!("'&' control argument to '{}' must be a variable", fdef.name));
+                            return Err(format!("'&' borrow argument to '{}' must be a variable", fdef.name));
                         }
                     } else {
-                        return Err(format!("function '{}' expects '&' control borrow argument", fdef.name));
+                        return Err(format!("function '{}' expects '&' shared borrow argument", fdef.name));
                     }
                 }
                 _ => {}
@@ -560,7 +916,7 @@ impl DesugarCtx {
         for v in &mut_borrows {
             if imm_borrows.contains(v) {
                 return Err(format!(
-                    "COHERENCE ALIASING VIOLATION in '{}': '{v}' borrowed simultaneously as control '&{v}' and '&mut {v}'!",
+                    "BORROW ALIASING VIOLATION in '{}': '{v}' borrowed simultaneously as '&{v}' and '&mut {v}'",
                     fdef.name
                 ));
             }
@@ -571,6 +927,8 @@ impl DesugarCtx {
         let mut sub_lin = LinState::default();
         let mut rename: HashMap<String, String> = HashMap::new();
         let mut owned_param_vars: Vec<String> = Vec::new();
+        let mut slice_mut_keys: HashSet<String> = HashSet::new();
+        let mut slice_imm_keys: HashSet<String> = HashSet::new();
 
         for ((pname, pty), aexpr) in fdef.params.iter().zip(args.iter()) {
             match pty {
@@ -582,7 +940,7 @@ impl DesugarCtx {
                         },
                         _ => unreachable!(),
                     };
-                    // Direct in-place alias to caller's scalarized registers! (ZERO copies!)
+                    // Direct in-place alias to caller's scalarized registers (zero copies).
                     rename.insert(pname.clone(), target_var.clone());
                     sub_env.insert(target_var.clone(), (**inner).clone());
                     if let Type::Struct(sn) = inner.as_ref() {
@@ -618,6 +976,38 @@ impl DesugarCtx {
                         }
                     }
                 }
+                Type::Slice(et) | Type::SliceMut(et) => {
+                    let want_mut = matches!(pty, Type::SliceMut(_));
+                    let (addr, alias_key) = self.desugar_slice_arg(
+                        aexpr,
+                        et,
+                        want_mut,
+                        &fdef.name,
+                        caller_env,
+                        caller_lin,
+                        out_stmts,
+                    )?;
+                    if let Some(k) = alias_key {
+                        if want_mut {
+                            if !slice_mut_keys.insert(k.clone()) {
+                                return Err(format!(
+                                    "SLICE ALIASING VIOLATION in '{}': '{k}' passed mutably more than once",
+                                    fdef.name
+                                ));
+                            }
+                        } else {
+                            slice_imm_keys.insert(k);
+                        }
+                    }
+                    let mapped = format!("{tag}__{pname}");
+                    rename.insert(pname.clone(), mapped.clone());
+                    out_stmts.push(Stmt::Let {
+                        name: mapped.clone(),
+                        ty: Some(Type::I32),
+                        expr: addr,
+                    });
+                    sub_env.insert(mapped, pty.clone());
+                }
                 Type::Struct(sn) => {
                     let mapped = format!("{tag}__{pname}");
                     rename.insert(pname.clone(), mapped.clone());
@@ -652,6 +1042,15 @@ impl DesugarCtx {
                     });
                     sub_env.insert(mapped, pty.clone());
                 }
+            }
+        }
+
+        for k in &slice_mut_keys {
+            if slice_imm_keys.contains(k) {
+                return Err(format!(
+                    "SLICE ALIASING VIOLATION in '{}': '{k}' borrowed simultaneously as '&[...]' and '&mut [...]'",
+                    fdef.name
+                ));
             }
         }
 
@@ -777,6 +1176,20 @@ impl DesugarCtx {
                     let (addr, fty) = self.build_buffer_addr(&bl_c, &idx_refs, Some(&fname_s), env, lin, out_stmts)?;
                     return load_call_for(&fty, addr);
                 }
+                if let Some((sv, et, _, Some(idx_e), Some(f))) = self.match_slice_root(e, env, false) {
+                    let idx_owned = idx_e.clone();
+                    let fname_s = f.to_string();
+                    let (addr, fty) = self.build_slice_addr(
+                        &sv,
+                        &et,
+                        Some(&idx_owned),
+                        Some(&fname_s),
+                        env,
+                        lin,
+                        out_stmts,
+                    )?;
+                    return load_call_for(&fty, addr);
+                }
                 if let Expr::Var(vname) = base.as_ref() {
                     if matches!(env.get(vname), Some(Type::Struct(_))) {
                         lin.check_alive(vname)?;
@@ -795,30 +1208,58 @@ impl DesugarCtx {
                 Err(format!("cannot access field '.{fname}' on non-struct expression"))
             }
             Expr::Index(_, _) => {
-                let (bl, indices, field) = self
-                    .is_buffer_root(e)
-                    .ok_or_else(|| "index expression '[...]' must refer to a declared buffer".to_string())?;
-                let bl_c = bl.clone();
-                let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
-                let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
-                let field_s = field.map(str::to_string);
-                let (addr, ety) = self.build_buffer_addr(&bl_c, &idx_refs, field_s.as_deref(), env, lin, out_stmts)?;
-                load_call_for(&ety, addr)
-            }
-            Expr::Call(nm, args) => {
-                if nm == "addr_of" {
-                    if args.len() != 1 {
-                        return Err("addr_of expects 1 argument (buffer or buffer element)".into());
-                    }
-                    let (bl, indices, field) = self
-                        .is_buffer_root(&args[0])
-                        .ok_or_else(|| "addr_of argument must be a declared buffer or buffer slice".to_string())?;
+                if let Some((bl, indices, field)) = self.is_buffer_root(e) {
                     let bl_c = bl.clone();
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
                     let field_s = field.map(str::to_string);
-                    let (addr, _) = self.build_buffer_addr(&bl_c, &idx_refs, field_s.as_deref(), env, lin, out_stmts)?;
-                    return Ok(addr);
+                    let (addr, ety) = self.build_buffer_addr(&bl_c, &idx_refs, field_s.as_deref(), env, lin, out_stmts)?;
+                    return load_call_for(&ety, addr);
+                }
+                if let Some((sv, et, _, Some(idx_e), field)) = self.match_slice_root(e, env, false) {
+                    let idx_owned = idx_e.clone();
+                    let field_s = field.map(str::to_string);
+                    let (addr, ety) = self.build_slice_addr(
+                        &sv,
+                        &et,
+                        Some(&idx_owned),
+                        field_s.as_deref(),
+                        env,
+                        lin,
+                        out_stmts,
+                    )?;
+                    return load_call_for(&ety, addr);
+                }
+                Err("index expression '[...]' must refer to a declared buffer or slice".into())
+            }
+            Expr::Call(nm, args) => {
+                if nm == "addr_of" {
+                    if args.len() != 1 {
+                        return Err("addr_of expects 1 argument (buffer, slice, or element)".into());
+                    }
+                    if let Some((bl, indices, field)) = self.is_buffer_root(&args[0]) {
+                        let bl_c = bl.clone();
+                        let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
+                        let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
+                        let field_s = field.map(str::to_string);
+                        let (addr, _) = self.build_buffer_addr(&bl_c, &idx_refs, field_s.as_deref(), env, lin, out_stmts)?;
+                        return Ok(addr);
+                    }
+                    if let Some((sv, et, _, idx_opt, field)) = self.match_slice_root(&args[0], env, true) {
+                        let idx_owned = idx_opt.cloned();
+                        let field_s = field.map(str::to_string);
+                        let (addr, _) = self.build_slice_addr(
+                            &sv,
+                            &et,
+                            idx_owned.as_ref(),
+                            field_s.as_deref(),
+                            env,
+                            lin,
+                            out_stmts,
+                        )?;
+                        return Ok(addr);
+                    }
+                    return Err("addr_of argument must be a declared buffer, slice, or element".into());
                 }
                 if nm == "fix16" || nm == "as_i32" {
                     if args.len() != 1 {
@@ -826,10 +1267,13 @@ impl DesugarCtx {
                     }
                     return self.desugar_expr(&args[0], env, lin, out_stmts);
                 }
-                // Check inline fn with struct or &/&mut params
+                // Check inline fn with struct, &/&mut, or slice params
                 if let Some(fdef) = self.orig_fns.get(nm).cloned() {
                     let needs_inline_expand = fdef.params.iter().any(|(_, t)| {
-                        matches!(t, Type::Struct(_) | Type::Ref(_) | Type::RefMut(_))
+                        matches!(
+                            t,
+                            Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) | Type::Slice(_) | Type::SliceMut(_)
+                        )
                     });
                     if fdef.inline_hint && needs_inline_expand {
                         if let Some(res) = self.expand_inline_call_scalar_or_void(&fdef, args, env, lin, out_stmts)? {
@@ -838,13 +1282,18 @@ impl DesugarCtx {
                         return Err(format!("void inline fn '{nm}' used in value expression"));
                     }
                 }
-                // Check non-inline fn with flattened struct params
+                // Check non-inline fn with flattened struct or slice params
                 if let Some(pshape) = self.fn_param_shapes.get(nm).cloned() {
-                    if pshape.iter().any(|(_, t)| matches!(t, Type::Struct(_))) {
+                    if pshape
+                        .iter()
+                        .any(|(_, t)| matches!(t, Type::Struct(_) | Type::Slice(_) | Type::SliceMut(_)))
+                    {
                         if args.len() != pshape.len() {
                             return Err(format!("function '{nm}' expects {} args, got {}", pshape.len(), args.len()));
                         }
                         let mut flat_args = Vec::new();
+                        let mut slice_mut_keys: HashSet<String> = HashSet::new();
+                        let mut slice_imm_keys: HashSet<String> = HashSet::new();
                         for ((_, pty), aexpr) in pshape.iter().zip(args.iter()) {
                             match pty {
                                 Type::Struct(sn) => {
@@ -853,9 +1302,40 @@ impl DesugarCtx {
                                         flat_args.push(fexpr);
                                     }
                                 }
+                                Type::Slice(et) | Type::SliceMut(et) => {
+                                    let want_mut = matches!(pty, Type::SliceMut(_));
+                                    let (addr, alias_key) = self.desugar_slice_arg(
+                                        aexpr,
+                                        et,
+                                        want_mut,
+                                        nm,
+                                        env,
+                                        lin,
+                                        out_stmts,
+                                    )?;
+                                    if let Some(k) = alias_key {
+                                        if want_mut {
+                                            if !slice_mut_keys.insert(k.clone()) {
+                                                return Err(format!(
+                                                    "SLICE ALIASING VIOLATION in '{nm}': '{k}' passed mutably more than once"
+                                                ));
+                                            }
+                                        } else {
+                                            slice_imm_keys.insert(k);
+                                        }
+                                    }
+                                    flat_args.push(addr);
+                                }
                                 _ => {
                                     flat_args.push(self.desugar_expr(aexpr, env, lin, out_stmts)?);
                                 }
+                            }
+                        }
+                        for k in &slice_mut_keys {
+                            if slice_imm_keys.contains(k) {
+                                return Err(format!(
+                                    "SLICE ALIASING VIOLATION in '{nm}': '{k}' borrowed simultaneously as '&[...]' and '&mut [...]'"
+                                ));
                             }
                         }
                         return Ok(Expr::Call(nm.clone(), flat_args));
@@ -965,7 +1445,7 @@ impl DesugarCtx {
                             lin.check_alive(vname)?;
                             if lin.readonly_vars.contains(vname) {
                                 return Err(format!(
-                                    "IMMUTABLE CONTROL VIOLATION: cannot mutate field '{vname}.{fname}' through read-only '&{vname}'"
+                                    "IMMUTABLE BORROW VIOLATION: cannot mutate field '{vname}.{fname}' through read-only '&{vname}'"
                                 ));
                             }
                             let de = self.desugar_expr(expr, env, lin, out)?;
@@ -983,6 +1463,54 @@ impl DesugarCtx {
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
                     let field_s = field.map(str::to_string);
                     let (addr, ety) = self.build_buffer_addr(&bl_c, &idx_refs, field_s.as_deref(), env, lin, out)?;
+                    if let Type::Struct(sn) = ety {
+                        let fields = self.desugar_struct_expr(expr, &sn, env, lin, out)?;
+                        let sl = self.structs.get(&sn).unwrap().clone();
+                        let btmp = self.fresh("saddr");
+                        out.push(Stmt::Let {
+                            name: btmp.clone(),
+                            ty: Some(Type::I32),
+                            expr: addr,
+                        });
+                        env.insert(btmp.clone(), Type::I32);
+                        for ((_, fty, fval), (_, _, foff)) in fields.into_iter().zip(sl.fields.iter()) {
+                            let faddr = if *foff == 0 {
+                                Expr::Var(btmp.clone())
+                            } else {
+                                Expr::Bin(
+                                    BinOp::Add,
+                                    Box::new(Expr::Var(btmp.clone())),
+                                    Box::new(Expr::Int(*foff as i64)),
+                                )
+                            };
+                            out.push(store_stmt_for(&fty, faddr, fval)?);
+                        }
+                        return Ok(());
+                    } else {
+                        let val = self.desugar_expr(expr, env, lin, out)?;
+                        out.push(store_stmt_for(&ety, addr, val)?);
+                        return Ok(());
+                    }
+                }
+                if let Some((sv, et, is_mut, Some(idx_e), field)) =
+                    self.match_slice_root(target, env, false)
+                {
+                    if !is_mut {
+                        return Err(format!(
+                            "IMMUTABLE BORROW VIOLATION: cannot write through read-only slice '&[{sv}]'"
+                        ));
+                    }
+                    let idx_owned = idx_e.clone();
+                    let field_s = field.map(str::to_string);
+                    let (addr, ety) = self.build_slice_addr(
+                        &sv,
+                        &et,
+                        Some(&idx_owned),
+                        field_s.as_deref(),
+                        env,
+                        lin,
+                        out,
+                    )?;
                     if let Type::Struct(sn) = ety {
                         let fields = self.desugar_struct_expr(expr, &sn, env, lin, out)?;
                         let sl = self.structs.get(&sn).unwrap().clone();
@@ -1035,7 +1563,7 @@ impl DesugarCtx {
                 };
                 if let Expr::Var(vname) = target {
                     if lin.readonly_vars.contains(vname) {
-                        return Err(format!("IMMUTABLE CONTROL VIOLATION: cannot mutate read-only '&{vname}'"));
+                        return Err(format!("IMMUTABLE BORROW VIOLATION: cannot mutate read-only '&{vname}'"));
                     }
                     let dr = self.desugar_expr(rhs, env, lin, out)?;
                     out.push(Stmt::Assign {
@@ -1049,7 +1577,7 @@ impl DesugarCtx {
                         if matches!(env.get(vname), Some(Type::Struct(_))) {
                             lin.check_alive(vname)?;
                             if lin.readonly_vars.contains(vname) {
-                                return Err(format!("IMMUTABLE CONTROL VIOLATION: cannot mutate '&{vname}.{fname}'"));
+                                return Err(format!("IMMUTABLE BORROW VIOLATION: cannot mutate '&{vname}.{fname}'"));
                             }
                             let flat = format!("{vname}__{fname}");
                             let dr = self.desugar_expr(rhs, env, lin, out)?;
@@ -1080,21 +1608,86 @@ impl DesugarCtx {
                     out.push(store_stmt_for(&ety, Expr::Var(atmp), new_val)?);
                     return Ok(());
                 }
+                if let Some((sv, et, is_mut, Some(idx_e), field)) =
+                    self.match_slice_root(target, env, false)
+                {
+                    if !is_mut {
+                        return Err(format!(
+                            "IMMUTABLE BORROW VIOLATION: cannot mutate read-only slice '&[{sv}]'"
+                        ));
+                    }
+                    let idx_owned = idx_e.clone();
+                    let field_s = field.map(str::to_string);
+                    let (addr, ety) = self.build_slice_addr(
+                        &sv,
+                        &et,
+                        Some(&idx_owned),
+                        field_s.as_deref(),
+                        env,
+                        lin,
+                        out,
+                    )?;
+                    let atmp = self.fresh("raddr");
+                    out.push(Stmt::Let {
+                        name: atmp.clone(),
+                        ty: Some(Type::I32),
+                        expr: addr,
+                    });
+                    env.insert(atmp.clone(), Type::I32);
+                    let cur_val = load_call_for(&ety, Expr::Var(atmp.clone()))?;
+                    let dr = self.desugar_expr(rhs, env, lin, out)?;
+                    let new_val = combine(cur_val, dr);
+                    out.push(store_stmt_for(&ety, Expr::Var(atmp), new_val)?);
+                    return Ok(());
+                }
                 Err("unsupported RevOp target".into())
             }
             Stmt::Swap { a, b } => {
-                // Swap two scalar/v128 variables or buffer elements with cached addresses!
-                if let (Some((bla, ia, fa)), Some((blb, ib, fb))) = (self.is_buffer_root(a), self.is_buffer_root(b)) {
-                    let bla_c = bla.clone();
-                    let ia_own: Vec<Expr> = ia.into_iter().cloned().collect();
-                    let ia_ref: Vec<&Expr> = ia_own.iter().collect();
-                    let fa_s = fa.map(str::to_string);
-                    let blb_c = blb.clone();
-                    let ib_own: Vec<Expr> = ib.into_iter().cloned().collect();
-                    let ib_ref: Vec<&Expr> = ib_own.iter().collect();
-                    let fb_s = fb.map(str::to_string);
-                    let (addr_a, ty_a) = self.build_buffer_addr(&bla_c, &ia_ref, fa_s.as_deref(), env, lin, out)?;
-                    let (addr_b, ty_b) = self.build_buffer_addr(&blb_c, &ib_ref, fb_s.as_deref(), env, lin, out)?;
+                // Swap two scalar/v128 variables, buffer elements, or mutable slice elements.
+                let resolve_mem_place = |ctx: &mut DesugarCtx,
+                                         p: &Expr,
+                                         env: &mut HashMap<String, Type>,
+                                         lin: &mut LinState,
+                                         out: &mut Vec<Stmt>|
+                 -> Result<Option<(Expr, Type)>, String> {
+                    if let Some((bl, idx, f)) = ctx.is_buffer_root(p) {
+                        let bl_c = bl.clone();
+                        let idx_own: Vec<Expr> = idx.into_iter().cloned().collect();
+                        let idx_ref: Vec<&Expr> = idx_own.iter().collect();
+                        let f_s = f.map(str::to_string);
+                        return Ok(Some(ctx.build_buffer_addr(
+                            &bl_c,
+                            &idx_ref,
+                            f_s.as_deref(),
+                            env,
+                            lin,
+                            out,
+                        )?));
+                    }
+                    if let Some((sv, et, is_mut, Some(idx_e), f)) = ctx.match_slice_root(p, env, false) {
+                        if !is_mut {
+                            return Err(format!(
+                                "IMMUTABLE BORROW VIOLATION: cannot swap elements of read-only slice '&[{sv}]'"
+                            ));
+                        }
+                        let idx_own = idx_e.clone();
+                        let f_s = f.map(str::to_string);
+                        return Ok(Some(ctx.build_slice_addr(
+                            &sv,
+                            &et,
+                            Some(&idx_own),
+                            f_s.as_deref(),
+                            env,
+                            lin,
+                            out,
+                        )?));
+                    }
+                    Ok(None)
+                };
+                if let (Some((addr_a, ty_a)), Some((addr_b, ty_b))) = (
+                    resolve_mem_place(self, a, env, lin, out)?,
+                    resolve_mem_place(self, b, env, lin, out)?,
+                ) {
                     let pa = self.fresh("swa");
                     let pb = self.fresh("swb");
                     let va = self.fresh("swv");
@@ -1106,6 +1699,9 @@ impl DesugarCtx {
                     return Ok(());
                 }
                 if let (Expr::Var(va), Expr::Var(vb)) = (a, b) {
+                    if lin.readonly_vars.contains(va) || lin.readonly_vars.contains(vb) {
+                        return Err("IMMUTABLE BORROW VIOLATION: cannot swap read-only '&' borrow".into());
+                    }
                     let t = env.get(va).cloned().unwrap_or(Type::I32);
                     let tmp = self.fresh("sw");
                     out.push(Stmt::Let { name: tmp.clone(), ty: Some(core_ty(&t)), expr: Expr::Var(va.clone()) });
@@ -1113,7 +1709,7 @@ impl DesugarCtx {
                     out.push(Stmt::Assign { name: vb.clone(), expr: Expr::Var(tmp) });
                     return Ok(());
                 }
-                Err("swap(a, b) requires two variables or two buffer elements".into())
+                Err("swap(a, b) requires two variables, buffer elements, or mutable slice elements".into())
             }
             Stmt::If { cond, then_blk, else_blk } => {
                 let dc = self.desugar_expr(cond, env, lin, out)?;
@@ -1196,11 +1792,14 @@ impl DesugarCtx {
                 Ok(())
             }
             Stmt::ExprStmt(e) => {
-                // Allow void inline linear-wire calls `gate(&mut q);` directly!
+                // Allow void inline calls taking structs, borrows, or slices directly.
                 if let Expr::Call(nm, args) = e {
                     if let Some(fdef) = self.orig_fns.get(nm).cloned() {
                         let needs_inline_expand = fdef.params.iter().any(|(_, t)| {
-                            matches!(t, Type::Struct(_) | Type::Ref(_) | Type::RefMut(_))
+                            matches!(
+                                t,
+                                Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) | Type::Slice(_) | Type::SliceMut(_)
+                            )
                         });
                         if fdef.inline_hint && needs_inline_expand {
                             if let Some(val_e) = self.expand_inline_call_scalar_or_void(&fdef, args, env, lin, out)? {
@@ -1358,11 +1957,13 @@ fn expand_enums(prog: &Program) -> Result<Program, String> {
             ownership: ed.ownership,
             name: ed.name.clone(),
             fields,
+            span: ed.span.clone(),
         });
     }
     let mut counter = 0usize;
     for f in &mut out.fns {
-        f.body = expand_enums_block(&f.body, &enum_map, &mut counter)?;
+        f.body = expand_enums_block(&f.body, &enum_map, &mut counter)
+            .map_err(|e| format!("{} (in fn '{}'): {e}", f.span.format_prefix(), f.name))?;
     }
     Ok(out)
 }
@@ -1693,7 +2294,8 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     let prog = &expanded;
     let mut consts: HashMap<String, (Type, i64)> = HashMap::new();
     for c in &prog.consts {
-        let v = eval_const(&c.expr, &consts)?;
+        let v = eval_const(&c.expr, &consts)
+            .map_err(|e| format!("{} (const '{}'): {e}", c.span.format_prefix(), c.name))?;
         consts.insert(c.name.clone(), (c.ty.clone(), v));
     }
 
@@ -1703,8 +2305,13 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         let mut max_align = 1u32;
         let mut fields = Vec::new();
         for (fname, fty) in &sd.fields {
-            let (sz, al) = scalar_size_align(fty)
-                .ok_or_else(|| format!("struct '{}' field '{fname}' must be scalar type", sd.name))?;
+            let (sz, al) = scalar_size_align(fty).ok_or_else(|| {
+                format!(
+                    "{}: struct '{}' field '{fname}' must be scalar type",
+                    sd.span.format_prefix(),
+                    sd.name
+                )
+            })?;
             offset = align_up(offset, al);
             fields.push((fname.clone(), fty.clone(), offset));
             offset += sz;
@@ -1728,19 +2335,34 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     for bd in &prog.buffers {
         let (elem_size, elem_align) = match &bd.elem_ty {
             Type::Struct(sn) => {
-                let sl = structs
-                    .get(sn)
-                    .ok_or_else(|| format!("buffer '{}' uses unknown struct '{sn}'", bd.name))?;
+                let sl = structs.get(sn).ok_or_else(|| {
+                    format!(
+                        "{}: buffer '{}' uses unknown struct '{sn}'",
+                        bd.span.format_prefix(),
+                        bd.name
+                    )
+                })?;
                 (sl.size, sl.align)
             }
-            other => scalar_size_align(other)
-                .ok_or_else(|| format!("buffer '{}' has invalid element type {:?}", bd.name, other))?,
+            other => scalar_size_align(other).ok_or_else(|| {
+                format!(
+                    "{}: buffer '{}' has invalid element type {:?}",
+                    bd.span.format_prefix(),
+                    bd.name,
+                    other
+                )
+            })?,
         };
         let mut dims = Vec::new();
         for de in &bd.dims {
-            let dv = eval_const(de, &consts)?;
+            let dv = eval_const(de, &consts)
+                .map_err(|e| format!("{} (buffer '{}'): {e}", bd.span.format_prefix(), bd.name))?;
             if dv <= 0 {
-                return Err(format!("buffer '{}' dimension must be positive, got {dv}", bd.name));
+                return Err(format!(
+                    "{}: buffer '{}' dimension must be positive, got {dv}",
+                    bd.span.format_prefix(),
+                    bd.name
+                ));
             }
             dims.push(dv as u32);
         }
@@ -1788,7 +2410,8 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     let mut all_fns: Vec<FnDef> = prog.fns.clone();
     for f in &prog.fns {
         if f.kind == FnKind::Reversible {
-            validate_reversible_fn(f, &rev_fn_names)?;
+            validate_reversible_fn(f, &rev_fn_names)
+                .map_err(|e| format!("{} (in fn '{}'): {e}", f.span.format_prefix(), f.name))?;
             all_fns.push(synthesize_inverse_fn(f, &rev_fn_names));
         }
     }
@@ -1816,22 +2439,26 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     let mut core_fns = Vec::new();
     for f in &all_fns {
         let has_struct_ret = matches!(f.ret, Type::Struct(_));
-        let has_struct_or_ref_param = f
-            .params
-            .iter()
-            .any(|(_, t)| matches!(t, Type::Struct(_) | Type::Ref(_) | Type::RefMut(_)));
+        let has_struct_or_ref_param = f.params.iter().any(|(_, t)| {
+            matches!(
+                t,
+                Type::Struct(_) | Type::Ref(_) | Type::RefMut(_) | Type::Slice(_) | Type::SliceMut(_)
+            )
+        });
         if f.inline_hint && (has_struct_ret || has_struct_or_ref_param) {
             continue;
         }
         if has_struct_ret {
             return Err(format!(
-                "function '{}' returning struct must be `inline fn`",
+                "{}: function '{}' returning struct must be `inline fn`",
+                f.span.format_prefix(),
                 f.name
             ));
         }
         if f.params.iter().any(|(_, t)| matches!(t, Type::Ref(_) | Type::RefMut(_))) {
             return Err(format!(
-                "function '{}' taking '&'/'&mut' borrows must be `inline fn`",
+                "{}: function '{}' taking '&'/'&mut' borrows must be `inline fn`",
+                f.span.format_prefix(),
                 f.name
             ));
         }
@@ -1844,9 +2471,13 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         for (pname, pty) in &f.params {
             match pty {
                 Type::Struct(sn) => {
-                    let sl = structs
-                        .get(sn)
-                        .ok_or_else(|| format!("unknown struct '{sn}' in fn '{}'", f.name))?;
+                    let sl = structs.get(sn).ok_or_else(|| {
+                        format!(
+                            "{}: unknown struct '{sn}' in fn '{}'",
+                            f.span.format_prefix(),
+                            f.name
+                        )
+                    })?;
                     env.insert(pname.clone(), pty.clone());
                     if f.kind != FnKind::Consume {
                         lin.register(pname, sn, sl.ownership);
@@ -1866,8 +2497,11 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
                 }
             }
         }
-        let dbody = ctx.desugar_block(&f.body, &env, &mut lin)?;
-        lin.check_no_leaked_linear(&owned_params, &f.name)?;
+        let dbody = ctx
+            .desugar_block(&f.body, &env, &mut lin)
+            .map_err(|e| format!("{} (in fn '{}'): {e}", f.span.format_prefix(), f.name))?;
+        lin.check_no_leaked_linear(&owned_params, &f.name)
+            .map_err(|e| format!("{} (in fn '{}'): {e}", f.span.format_prefix(), f.name))?;
         core_fns.push(FnDef {
             exported: f.exported,
             inline_hint: f.inline_hint,
@@ -1876,6 +2510,7 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
             params: flat_params,
             ret: core_ty(&f.ret),
             body: dbody,
+            span: f.span.clone(),
         });
     }
 
@@ -1983,5 +2618,6 @@ fn synthesize_inverse_fn(f: &FnDef, rev_fns: &HashSet<String>) -> FnDef {
         params: f.params.clone(),
         ret: f.ret.clone(),
         body: Block { stmts: rev_stmts, tail: None },
+        span: f.span.clone(),
     }
 }

@@ -41,12 +41,13 @@ inline fn feistel_step(k: i32) {
 
 export fn run_linear_demo(x: i32, mode: i32) -> i32 {
     let mut h: Handle = make_handle(10, x);
-    let mut op: Op = Op::Reset;
-    if mode == 0 {
-        op = Op::Add(7);
+    let op: Op = if mode == 0 {
+        Op::Add(7)
     } else if mode == 1 {
-        op = Op::Sub(3);
-    }
+        Op::Sub(3)
+    } else {
+        Op::Reset
+    };
     let delta: i32 = match op {
         Op::Add(v) => v,
         Op::Sub(v) => 0 - v,

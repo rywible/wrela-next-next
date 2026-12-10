@@ -73,6 +73,8 @@ pub fn is_pure_kernel_program(prog: &Program) -> bool {
                 | Type::Fix16
                 | Type::Ref(_)
                 | Type::RefMut(_)
+                | Type::Slice(_)
+                | Type::SliceMut(_)
         ) {
             return false;
         }
@@ -87,6 +89,8 @@ pub fn is_pure_kernel_program(prog: &Program) -> bool {
                     | Type::Fix16
                     | Type::Ref(_)
                     | Type::RefMut(_)
+                    | Type::Slice(_)
+                    | Type::SliceMut(_)
             )
         }) {
             return false;
