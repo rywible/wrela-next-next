@@ -718,3 +718,18 @@ fn phase3b_pure_wasm_moe_router_matches_rust_q16_bit_exact() {
     assert_eq!(rep.max_abs_lsb_diff, 0, "MoE WASM router must match Rust Q16 bit-for-bit (0 LSB diff)!");
     assert_eq!(rep.top2_route_match_pct, 100.0);
 }
+
+#[test]
+fn phase3b_local_3d_transit_blocks_locked_portals_and_crosses_open_portals() {
+    use wrela_train::phase3b_coevolution_bench::verify_local_3d_transit_solvability;
+
+    let engine = WrelaEngine::new().expect("engine");
+    let (solvable, false_passes, failures) =
+        verify_local_3d_transit_solvability(&engine).expect("verify local 3d transit");
+    eprintln!("Unseen60 local 3D transit solvable: {solvable}/60 | locked false_passes: {false_passes}");
+    for f in &failures {
+        eprintln!("  FAIL: {f}");
+    }
+    assert_eq!(false_passes, 0, "Locked doors/ice/glass must NEVER allow false passes!");
+    assert!(solvable >= 42, "Expected >=42/60 unseen worlds solvable via local 3D transit, got {solvable}/60");
+}

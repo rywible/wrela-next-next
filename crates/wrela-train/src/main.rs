@@ -728,6 +728,7 @@ fn print_phase3b_report(rep: &wrela_train::phase3b_coevolution_bench::Phase3BRep
         w.max_abs_lsb_diff, w.top2_route_match_pct, w.ticks_per_sec_1core
     );
     println!("  Phase 3B 4-panel visual dashboard saved to: {}", rep.dashboard_png);
+    println!("  Phase 3B 3D room playback filmstrip saved to: {}", rep.filmstrip_png);
 }
 
 fn main() {

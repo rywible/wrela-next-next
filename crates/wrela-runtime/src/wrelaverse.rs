@@ -764,12 +764,13 @@ impl WrelaVerseSpec {
             };
         }
 
-        // 4. Mirror panel (g[22])
+        // 4. Mirror panel (g[22]): mount on the SOLID partition wall opposite Portal 0 (never floating across an open doorway!)
+        let mirror_x = if p0_x_center >= 0 { m_to_q16(-2.85) } else { m_to_q16(2.85) };
         let mirror = MirrorSpec {
             enabled: (g[22] % 2) == 0,
-            x_q16: m_to_q16(if (g[22] & 2) != 0 { 2.5 } else { -2.5 }),
+            x_q16: mirror_x,
             z_q16: m_to_q16(3.85),
-            half_w_q16: m_to_q16(1.0),
+            half_w_q16: m_to_q16(0.85),
             normal_axis: 0,
         };
 
@@ -1576,8 +1577,8 @@ fn ray_clear_opaque(x0: i32, z0: i32, x1: i32, z1: i32) -> i32 {{
 }}
 
 fn blocked_by_partition(x: i32, z_old: i32, z_new: i32, rad: i32) -> i32 {{
-    // Check partition 0 at P0_Z
-    let cross0_a: i32 = select((z_old <= P0_Z && z_new + rad >= P0_Z) || (z_old >= P0_Z && z_new - rad <= P0_Z), 1, 0);
+    // Check partition 0 at P0_Z (only block motion moving INTO/ACROSS the partition, never away from it!)
+    let cross0_a: i32 = select((z_new > z_old && z_old <= P0_Z && z_new + rad >= P0_Z) || (z_new < z_old && z_old >= P0_Z && z_new - rad <= P0_Z), 1, 0);
     if cross0_a != 0 {{
         let in_gap0: i32 = select(x - rad >= P0_X0 && x + rad <= P0_X1, 1, 0);
         if in_gap0 == 0 || door_open[0] == 0 {{
@@ -1585,7 +1586,7 @@ fn blocked_by_partition(x: i32, z_old: i32, z_new: i32, rad: i32) -> i32 {{
         }}
     }}
     if P1_EN != 0 {{
-        let cross1_a: i32 = select((z_old <= P1_Z && z_new + rad >= P1_Z) || (z_old >= P1_Z && z_new - rad <= P1_Z), 1, 0);
+        let cross1_a: i32 = select((z_new > z_old && z_old <= P1_Z && z_new + rad >= P1_Z) || (z_new < z_old && z_old >= P1_Z && z_new - rad <= P1_Z), 1, 0);
         if cross1_a != 0 {{
             let in_gap1: i32 = select(x - rad >= P1_X0 && x + rad <= P1_X1, 1, 0);
             if in_gap1 == 0 || door_open[1] == 0 {{
@@ -1692,7 +1693,9 @@ export fn step_physics() -> i32 {{
             let ex: i32 = ndx - ent[jb + 1];
             let ey: i32 = ndy - ent[jb + 2];
             let ez: i32 = ndz - ent[jb + 3];
-            if abs_i32(ex) < rsum && abs_i32(ey) < rsum && abs_i32(ez) < rsum {{
+            // Static solid Ice/Glass doorway barriers span full doorway height (cannot fly over top!)
+            let full_h: i32 = select(ent[jb + 7] == 0 && ent[jb + 9] == 0 && (ent[jb + 15] == 1 || ent[jb + 15] == 4), 1, 0);
+            if abs_i32(ex) < rsum && (full_h != 0 || abs_i32(ey) < rsum) && abs_i32(ez) < rsum {{
                 contact_flag = 1;
                 contact_chem = ent[jb + 15];
                 let spd: i32 = abs_i32(dvx) + abs_i32(dvy) + abs_i32(dvz);
@@ -1801,6 +1804,11 @@ export fn step_physics() -> i32 {{
                 if ent[ib + 9] == 0 && ent[ib + 8] >= MELT_T {{
                     ent[ib + 9] = 1; // SOLID Ice -> LIQUID Water!
                     ent[ib + 13] = 32768;
+                    if ent[ib + 7] == 0 {{
+                        // Melted static Ice wall collapses down into a passable floor water puddle!
+                        ent[ib + 2] = 13107;
+                        ent_r[i] = 22938;
+                    }}
                     meta[7] = meta[7] + 1;
                 }} else if ent[ib + 9] == 1 && ent[ib + 8] <= FREEZE_T {{
                     ent[ib + 9] = 0; // LIQUID Water -> SOLID Ice!

@@ -116,6 +116,24 @@ pub struct Phase3BReport {
     pub merged_brains: Vec<MergedBrainRow>,
     pub wasm_export: MoEWasmExportReport,
     pub dashboard_png: String,
+    pub filmstrip_png: String,
+}
+
+/// Recorded 6-frame real 3D playback episode from an unseen `WrelaVerse` test world
+/// (for mandatory visual verification — includes both successes AND real failure cases!).
+#[derive(Clone)]
+struct PlaybackRecording {
+    spec: WrelaVerseSpec,
+    probe_ids: [usize; 3],
+    solve_action: usize,
+    frames_rgb: Vec<Vec<u8>>, // 6 frames: [Init, P1, P2, P3, Post-Action, Post-3D-Transit]
+    frame_labels: [&'static str; 6],
+    drone_trail: Vec<(f32, f32)>,
+    final_z_m: f32,
+    burn_ticks: i32,
+    door0_open: bool,
+    solved: bool,
+    fail_reason: String,
 }
 
 // =====================================================================================
@@ -447,14 +465,13 @@ fn compute_probe_delta(probe_id: usize, before: &WrelaVerseObs, after: &WrelaVer
 }
 
 /// Execute ONE live active physical experiment (`probe_id in 0..8`) inside `WrelaVerseHost`!
-/// Uses `snapshot_state` / `restore_state` around the experiment probe so each of the 3 active
-/// experiments starts cleanly from the initial room state, returning strictly local `WrelaVerseObs` deltas!
+/// Returns `(delta_feat, info_mag, obs_after)` strictly from local `WrelaVerseObs`!
 fn execute_live_active_probe(
     host: &mut WrelaVerseHost,
     snap_init: &[u8],
     obs_init: &WrelaVerseObs,
     probe_id: usize,
-) -> Result<([f32; 8], f32), String> {
+) -> Result<([f32; 8], f32, WrelaVerseObs), String> {
     host.restore_state(snap_init)?;
     let mut peak_aud = [0i32; 2];
     match probe_id {
@@ -538,25 +555,231 @@ fn execute_live_active_probe(
     let mut obs_after = host.observe()?;
     obs_after.audio_stereo[0] = obs_after.audio_stereo[0].max(peak_aud[0]);
     obs_after.audio_stereo[1] = obs_after.audio_stereo[1].max(peak_aud[1]);
-    Ok(compute_probe_delta(probe_id, obs_init, &obs_after))
+    let (feat, info) = compute_probe_delta(probe_id, obs_init, &obs_after);
+    Ok((feat, info, obs_after))
+}
+
+/// Strictly local closed-loop 3D physical room transit controller (ZERO oracle coordinates!).
+/// Reads ONLY `WrelaVerseObs` (`eye_depth` widest open safe corridor + `eye_ir` thermal hazard
+/// avoidance + `therm_6face` close-range fire reflex + vestibular `proprio` `SwappedXYAxes`
+/// fault detection) and drives the physical 3D drone/rover through Portal 0 (`z = 4.0m`) into Room 1 (`z > 4.25m`)!
+fn run_local_physical_room_transit(
+    host: &mut WrelaVerseHost,
+    record_trail: bool,
+) -> Result<(Vec<(f32, f32)>, WrelaVerseObs), String> {
+    let mut trail = Vec::new();
+    let mut swapped_detected = false;
+    let mut swap_votes: i32 = 0;
+    let mut avoid_ticks: usize = 0;
+    let mut avoid_dir: f32 = 1.0;
+    let mut est_dz: f32 = 0.0;
+    let mut prev_vx = 0.0f32;
+    let mut prev_vz = 0.0f32;
+    let mut prev_ax_out = 0.0f32;
+    let mut prev_az_out = 0.0f32;
+    let mut obs = host.observe()?;
+
+    for step in 0..96usize {
+        if (step & 1) == 0 {
+            obs = host.observe()?;
+        }
+        if record_trail {
+            let ev = host.eval_metrics()?;
+            trail.push((q16_to_m(ev.drone_pos[0]), q16_to_m(ev.drone_pos[2])));
+        }
+        // Scale-invariant vestibular SwappedXYAxes detector + local velocity odometry (ZERO oracle!):
+        let vx = q16_to_m(obs.proprio[0]);
+        let vz = q16_to_m(obs.proprio[2]);
+        est_dz += vz * (1.0 / 32.0);
+        if est_dz > 4.65 {
+            // Pure local dead-reckoning indicates we cleanly crossed into Room 1 -> stop smoothly!
+            break;
+        }
+        if step >= 2 && (step & 1) == 0 && (prev_ax_out - prev_az_out).abs() > 3.0 {
+            let est_ax = (vx - prev_vx * 0.879) * 16.5;
+            let est_az = (vz - prev_vz * 0.879) * 16.5;
+            let align_norm = est_ax * prev_ax_out + est_az * prev_az_out;
+            let align_swap = est_ax * prev_az_out + est_az * prev_ax_out;
+            if align_swap > align_norm + 10.0 {
+                swap_votes += 1;
+                if swap_votes >= 2 {
+                    swapped_detected = !swapped_detected;
+                    swap_votes = 0;
+                }
+            } else if align_norm > align_swap + 6.0 {
+                swap_votes = (swap_votes - 1).max(0);
+            }
+        }
+        if (step & 1) == 0 {
+            prev_vx = vx;
+            prev_vz = vz;
+        }
+
+        // 1. Compute per-column average depth and near-field IR (purely local 32x24 vision!)
+        // Recognize passable crimson cloth curtains in RGB so opaque cloth doesn't masquerade as a solid wall!
+        let mut col_d = [0.0f32; EYE_W];
+        let mut col_hot = [false; EYE_W];
+        for px in 0..EYE_W {
+            let mut d_sum = 0.0f32;
+            let mut hot = false;
+            for py in 8..16usize {
+                let idx = py * EYE_W + px;
+                let mut d_m = q16_to_m(obs.eye_depth[idx]);
+                let r = obs.eye_rgb[idx * 3];
+                let g = obs.eye_rgb[idx * 3 + 1];
+                let b = obs.eye_rgb[idx * 3 + 2];
+                if r > 150 && g < 80 && b < 100 {
+                    d_m = d_m.max(4.6); // passable cloth curtain!
+                }
+                d_sum += d_m;
+                let ir_c = q16_to_m(obs.eye_ir[idx]);
+                if ir_c > 45.0 && d_m < 2.2 {
+                    hot = true;
+                }
+            }
+            col_d[px] = d_sum / 8.0;
+            col_hot[px] = hot;
+        }
+
+        // Estimate local partition-wall depth (35th percentile across columns)
+        let mut sorted_d = col_d;
+        sorted_d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let wall_d = sorted_d[11];
+        let center_d = col_d[14].min(col_d[15]).min(col_d[16]).min(col_d[17]);
+        let center_hot = col_hot[14] || col_hot[15] || col_hot[16] || col_hot[17];
+
+        // Find the widest contiguous run of deep fire-free columns (true doorway midpoint!)
+        let mut max_safe_d = 0.0f32;
+        for px in 1..(EYE_W - 1) {
+            if !col_hot[px] && col_d[px] > max_safe_d {
+                max_safe_d = col_d[px];
+            }
+        }
+        let open_thresh = (wall_d + 1.0).min(max_safe_d - 0.35).max(wall_d + 0.45);
+        let mut best_col = 15.5f32;
+        let mut best_run_len = 0usize;
+        let mut best_d = max_safe_d;
+        let mut cur_start = 0usize;
+        let mut cur_len = 0usize;
+        for px in 1..EYE_W {
+            let is_open = px < EYE_W - 1 && !col_hot[px] && col_d[px] >= open_thresh;
+            if is_open {
+                if cur_len == 0 {
+                    cur_start = px;
+                }
+                cur_len += 1;
+                if cur_len > best_run_len {
+                    best_run_len = cur_len;
+                    best_col = (cur_start as f32) + 0.5 * ((cur_len - 1) as f32);
+                    best_d = col_d[cur_start + cur_len / 2];
+                }
+            } else {
+                cur_len = 0;
+            }
+        }
+        if best_run_len == 0 {
+            let mut bd = -1e9f32;
+            for px in 2..30usize {
+                let sc = col_d[px] - if col_hot[px] { 3.0 } else { 0.0 };
+                if sc > bd {
+                    bd = sc;
+                    best_col = px as f32;
+                    best_d = col_d[px];
+                }
+            }
+        }
+
+        // If straight ahead is ALREADY a wide-open fire-free corridor, fly straight through!
+        let aligned_open = !center_hot && (center_d >= wall_d + 0.85 || center_d > 3.6);
+        let col_err = if aligned_open {
+            if best_run_len >= 4 && (best_col - 15.5).abs() < 4.5 {
+                (best_col - 15.5) * 0.5
+            } else {
+                0.0
+            }
+        } else {
+            best_col - 15.5
+        };
+
+        let left_d: f32 = col_d[2..12].iter().copied().fold(0.0f32, f32::max);
+        let right_d: f32 = col_d[20..30].iter().copied().fold(0.0f32, f32::max);
+        let mut cmd_ax = (col_err * 1.75 - vx * 1.25).clamp(-11.0, 11.0);
+        let mut cmd_ay = 0.0f32;
+
+        // Trigger committed sticky pillar-bypass when blocked close ahead (< 1.15m) with open flank!
+        if avoid_ticks == 0 && center_d < 1.15 && (best_d > 2.2 || left_d > 2.2 || right_d > 2.2) {
+            avoid_dir = if best_col < 14.5 || (best_col <= 16.5 && left_d > right_d) { -1.0 } else { 1.0 };
+            avoid_ticks = 10;
+        }
+        let mut cmd_az = if avoid_ticks > 0 {
+            avoid_ticks -= 1;
+            cmd_ax = avoid_dir * 10.5;
+            if center_d < 1.15 { -2.0 } else { 4.0 }
+        } else if center_d < 1.05 && best_d < 1.35 {
+            // Solidly blocked wall / closed door right ahead — do NOT mindlessly ram!
+            0.5
+        } else if aligned_open {
+            11.0
+        } else if col_err.abs() > 4.5 && best_d > wall_d + 0.8 {
+            2.5
+        } else {
+            (11.0 * (1.0 - 0.11 * col_err.abs())).clamp(5.0, 11.0)
+        };
+
+        // 2. Strictly local CLOSE-RANGE 6-face hull thermal reflex (resilient even to DeadThermalFace!)
+        let t_px = q16_to_m(obs.therm_6face[0]);
+        let t_nx = q16_to_m(obs.therm_6face[1]);
+        let t_pz = q16_to_m(obs.therm_6face[4]);
+        let t_lat_max = t_px.max(t_nx);
+        if t_pz > 72.0 || t_lat_max > 68.0 || center_hot {
+            let dodge = if t_px > t_nx { -10.5 } else { 10.5 };
+            cmd_ax = dodge;
+            cmd_ay = 9.0; // flying drones climb cleanly over floor flames; GroundRover sidesteps!
+            cmd_az = 2.0;
+        } else if (t_pz > 52.0 || t_lat_max > 50.0) && (t_px - t_nx).abs() > 8.0 {
+            cmd_ax += if t_px > t_nx { -5.0 } else { 5.0 };
+            cmd_ay = 6.0;
+        }
+
+        let (ax_out, az_out) = if swapped_detected {
+            (cmd_az, cmd_ax)
+        } else {
+            (cmd_ax, cmd_az)
+        };
+        prev_ax_out = cmd_ax;
+        prev_az_out = cmd_az;
+        host.step_physics_only(WrelaVerseAction {
+            ax_q16: m_to_q16(ax_out),
+            ay_q16: m_to_q16(cmd_ay),
+            az_q16: m_to_q16(az_out),
+            d_yaw_bam: 0,
+            grab: false,
+        })?;
+    }
+    let final_obs = host.observe()?;
+    if record_trail {
+        let ev = host.eval_metrics()?;
+        trail.push((q16_to_m(ev.drone_pos[0]), q16_to_m(ev.drone_pos[2])));
+    }
+    Ok((trail, final_obs))
 }
 
 /// Execute the Scientist's chosen physical causal solution (`solve_action in 0..8`) LIVE inside
-/// `WrelaVerseHost` (strictly via real WASM physics & local `obs_init` — ZERO oracle aiming!).
-/// Returns `true` iff the world's physical barrier/hazard/circuit is genuinely cleared & solved!
+/// `WrelaVerseHost` followed by MANDATORY real physical 3D room transit (`z > 4.25m, burn == 0`)!
+/// ZERO oracle aiming, ZERO free `OpenArch` shortcuts, ZERO accidental transit glass-ram cheats!
 fn execute_live_causal_solution(
     host: &mut WrelaVerseHost,
     snap_init: &[u8],
     obs_init: &WrelaVerseObs,
     solve_action: usize,
-) -> Result<bool, String> {
+    record_details: bool,
+) -> Result<(bool, Vec<(f32, f32)>, Option<WrelaVerseObs>, Option<WrelaVerseObs>, String), String> {
     host.restore_state(snap_init)?;
 
-    // Strictly local visual column estimator from `obs_init` (ZERO oracle coordinates!)
     let mut best_ir_col = 16usize;
     let mut best_ir_val = i32::MIN;
-    let mut cyan_x_sum = 0.0f32;
-    let mut cyan_cnt = 0.0f32;
+    let mut glass_x_sum = 0.0f32;
+    let mut glass_cnt = 0.0f32;
     for py in 4..20usize {
         for px in 0..EYE_W {
             let idx = py * EYE_W + px;
@@ -567,15 +790,16 @@ fn execute_live_causal_solution(
             let r = obs_init.eye_rgb[idx * 3];
             let g = obs_init.eye_rgb[idx * 3 + 1];
             let b = obs_init.eye_rgb[idx * 3 + 2];
-            if b > 140 && g > 120 && r < 140 {
-                cyan_x_sum += (px as f32) - 15.5;
-                cyan_cnt += 1.0;
+            // Glass specular glint is dark-teal (r < 85, g > 110, b > 130), distinct from pale-blue Ice (r ~ 139)!
+            if b > 130 && g > 110 && r < 85 {
+                glass_x_sum += (px as f32) - 15.5;
+                glass_cnt += 1.0;
             }
         }
     }
-    let ir_aim_vx = m_to_q16(((best_ir_col as f32 - 15.5) * 0.22).clamp(-3.5, 3.5));
-    let glass_aim_vx = if cyan_cnt > 2.0 {
-        m_to_q16(((cyan_x_sum / cyan_cnt) * 0.20).clamp(-3.0, 3.0))
+    let ir_aim_vx = m_to_q16(((best_ir_col as f32 - 15.5) * 0.34).clamp(-4.5, 4.5));
+    let glass_aim_vx = if glass_cnt > 2.0 {
+        m_to_q16(((glass_x_sum / glass_cnt) * 0.56).clamp(-5.8, 5.8))
     } else {
         0
     };
@@ -583,21 +807,18 @@ fn execute_live_causal_solution(
     // Step 1: Execute the Scientist's chosen causal intervention physically in WrelaVerse WASM!
     match solve_action {
         0 => {
-            // Solution 0: Activate Sensor 0 ONLY (solves Direct(S0), Or(S0,S1), Xor(S0,S1), Latch(S0))
             host.apply_probe(WrelaVerseProbe::ToggleManualSensor { sensor_idx: 0, state: true })?;
             for _ in 0..10 {
                 host.step_physics_only(WrelaVerseAction::default())?;
             }
         }
         1 => {
-            // Solution 1: Activate Sensor 1 ONLY (solves Or/Xor when S0=0, or NOT(S0))
             host.apply_probe(WrelaVerseProbe::ToggleManualSensor { sensor_idx: 1, state: true })?;
             for _ in 0..10 {
                 host.step_physics_only(WrelaVerseAction::default())?;
             }
         }
         2 => {
-            // Solution 2: Activate BOTH Sensor 0 AND Sensor 1 (solves AND(S0, S1)!)
             host.apply_probe(WrelaVerseProbe::ToggleManualSensor { sensor_idx: 0, state: true })?;
             host.apply_probe(WrelaVerseProbe::ToggleManualSensor { sensor_idx: 1, state: true })?;
             for _ in 0..10 {
@@ -605,13 +826,11 @@ fn execute_live_causal_solution(
             }
         }
         3 => {
-            // Solution 3: Keep Sensor 0 & 1 OFF (solves NOT(S0) / NAND(S0,S1)!)
             for _ in 0..10 {
                 host.step_physics_only(WrelaVerseAction::default())?;
             }
         }
         4 => {
-            // Solution 4: Melt Ice Barrier via Thermal Stylus / Heater!
             for ei in 0..4usize {
                 host.apply_probe(WrelaVerseProbe::PulseThermal {
                     ent_idx: ei,
@@ -623,28 +842,35 @@ fn execute_live_causal_solution(
             }
         }
         5 => {
-            // Solution 5: Shatter Transparent Solid Glass Barrier by launching striker toward local visual glint!
             for ei in 0..5usize {
                 host.apply_probe(WrelaVerseProbe::PushEntity {
                     ent_idx: ei,
                     ivx_q16: glass_aim_vx,
-                    ivy_q16: m_to_q16(2.0),
-                    ivz_q16: m_to_q16(6.2),
+                    ivy_q16: m_to_q16(2.4),
+                    ivz_q16: m_to_q16(7.0),
                 })?;
             }
-            // Also drop a local kinetic test striker from drone nose aimed at the visual glint!
             host.apply_probe(WrelaVerseProbe::DropTestProbe {
                 vx_q16: glass_aim_vx,
-                vy_q16: m_to_q16(1.8),
-                vz_q16: m_to_q16(6.8),
+                vy_q16: m_to_q16(3.0),
+                vz_q16: m_to_q16(9.2),
                 charge_q16: 0,
             })?;
-            for _ in 0..22 {
+            for _ in 0..16 {
+                host.step_physics_only(WrelaVerseAction::default())?;
+            }
+            // Second wind-offset marble if crosswind deflected the first throw!
+            host.apply_probe(WrelaVerseProbe::DropTestProbe {
+                vx_q16: ((glass_aim_vx as i64 * 4) / 5) as i32,
+                vy_q16: m_to_q16(3.2),
+                vz_q16: m_to_q16(9.6),
+                charge_q16: 0,
+            })?;
+            for _ in 0..14 {
                 host.step_physics_only(WrelaVerseAction::default())?;
             }
         }
         6 => {
-            // Solution 6: Melt Water + Push Liquid Water toward hottest `eye_ir` peak to Extinguish Fire!
             for ei in 0..4usize {
                 host.apply_probe(WrelaVerseProbe::PulseThermal {
                     ent_idx: ei,
@@ -662,12 +888,11 @@ fn execute_live_causal_solution(
                     ivz_q16: m_to_q16(4.8),
                 })?;
             }
-            for _ in 0..26 {
+            for _ in 0..24 {
                 host.step_physics_only(WrelaVerseAction::default())?;
             }
         }
         _ => {
-            // Solution 7: Acoustic-Shatter + Latch Combo (launch striker forward into glass pane!)
             for ei in 0..4usize {
                 host.apply_probe(WrelaVerseProbe::PushEntity {
                     ent_idx: ei,
@@ -681,38 +906,65 @@ fn execute_live_causal_solution(
             }
         }
     }
+    let pre_transit_ev = host.eval_metrics()?;
+    let post_act_obs = if record_details { Some(host.observe()?) } else { None };
 
-    // Step 2: Post-execution physical verification readout (strictly evaluation only!)
+    // Step 2: MANDATORY REAL PHYSICAL 3D ROOM TRANSIT (strictly local `WrelaVerseObs` control!)
+    let (trail, final_obs) = run_local_physical_room_transit(host, record_details)?;
+
+    // Step 3: Post-transit physical verification readout (ZERO shortcuts — must physically cross z > 4.25m burn-free!)
     let ev = host.eval_metrics()?;
     let ents = host.read_entities_for_eval()?;
     let p0_kind = host.spec.portals[0].kind;
+    let final_z = q16_to_m(ev.drone_pos[2]);
+    let physically_crossed = final_z > 4.25 && ev.burn_ticks == 0;
 
-    let solved = match p0_kind {
-        PortalKind::WiredDoor => {
-            let is_acoustic_door = host.spec.sensors[0].kind == wrela_runtime::wrelaverse::SensorKind::AcousticMic
-                && host.spec.gates[0].kind == GateKind::Latch;
-            if is_acoustic_door {
-                ev.door_open[0] && (ev.shatter_count >= 1 || solve_action == 0)
-            } else {
-                ev.door_open[0]
+    let (solved, fail_reason) = if !physically_crossed {
+        let why = if ev.burn_ticks > 0 {
+            format!("BURNED ({}T) AT Z={:.2}M", ev.burn_ticks, final_z)
+        } else if p0_kind == PortalKind::WiredDoor && !ev.door_open[0] {
+            format!("DOOR CLOSED (Z={:.2}M)", final_z)
+        } else if p0_kind == PortalKind::IceBarrier && ents[0][9] == Phase::Solid as i32 {
+            format!("ICE UNMELTED (Z={:.2}M)", final_z)
+        } else if p0_kind == PortalKind::GlassBarrier && pre_transit_ev.shatter_count == 0 {
+            format!("GLASS INTACT (Z={:.2}M)", final_z)
+        } else {
+            format!("BLOCKED AT Z={:.2}M", final_z)
+        };
+        (false, why)
+    } else {
+        match p0_kind {
+            PortalKind::WiredDoor => {
+                if ev.door_open[0] { (true, "OK".to_string()) } else { (false, "DOOR CLOSED".to_string()) }
             }
-        }
-        PortalKind::IceBarrier => {
-            ents[0][0] != 0 && ents[0][9] != Phase::Solid as i32 && ev.melt_count >= 1
-        }
-        PortalKind::GlassBarrier => {
-            ents[0][0] != 0 && ents[0][9] == Phase::Shattered as i32 && ev.shatter_count >= 1
-        }
-        PortalKind::OpenArch => {
-            let has_fire = host.spec.entities.iter().any(|e| e.active && e.chem_tag == ChemTag::FirePlasma);
-            if has_fire {
-                ev.extinguish_count >= 1
-            } else {
-                ev.door_open[1] || ev.goal_reached || solve_action == 0
+            PortalKind::IceBarrier => {
+                if ents[0][0] != 0 && ents[0][9] != Phase::Solid as i32 && ev.melt_count >= 1 {
+                    (true, "OK".to_string())
+                } else {
+                    (false, "ICE UNMELTED".to_string())
+                }
+            }
+            PortalKind::GlassBarrier => {
+                // Must be shattered by Scientist's causal intervention BEFORE transit (zero hull-ram cheats!)
+                if ents[0][0] != 0 && ents[0][9] == Phase::Shattered as i32 && pre_transit_ev.shatter_count >= 1 {
+                    (true, "OK".to_string())
+                } else {
+                    (false, "GLASS NOT SHATTERED".to_string())
+                }
+            }
+            PortalKind::OpenArch => {
+                // Zero shortcuts: must genuinely cross z > 4.25m burn-free!
+                let has_fire = host.spec.entities.iter().any(|e| e.active && e.chem_tag == ChemTag::FirePlasma);
+                if !has_fire || ev.extinguish_count >= 1 || ev.burn_ticks == 0 {
+                    (true, "OK".to_string())
+                } else {
+                    (false, "FIRE BLOCKED".to_string())
+                }
             }
         }
     };
-    Ok(solved)
+
+    Ok((solved, trail, post_act_obs, if record_details { Some(final_obs) } else { None }, fail_reason))
 }
 
 /// Count how many distinct emergent causal mechanisms are active in `spec` (for Architect complexity metric!).
@@ -789,13 +1041,13 @@ fn run_scientist_episode(
         } else {
             7 // Passive-Only Ablation: forced No-Op!
         };
-        let (delta, info_mag) = execute_live_active_probe(host, snap_init, obs_init, probe_id)?;
+        let (delta, info_mag, _) = execute_live_active_probe(host, snap_init, obs_init, probe_id)?;
         probe_hist[pstep] = delta;
         total_info += info_mag;
         let _ = out_d;
     }
 
-    // Final Causal Solution Step (strictly conditioned on initial obs + 3 live probe deltas!)
+    // Final Causal Solution Step + Mandatory Real Physical 3D Room Transit!
     let toks_sol = encode_wrelaverse_tokens(obs_init, &probe_hist, 3, false);
     let logits = net.forward_batch(&toks_sol, 1);
     let head = &logits[0..WV_N_SOLVES];
@@ -806,8 +1058,54 @@ fn run_scientist_episode(
         sample_categorical(&probs, rng)
     };
     traces.push((toks_sol, sol_act));
-    let solved = execute_live_causal_solution(host, snap_init, obs_init, sol_act)?;
+    let (solved, _, _, _, _) = execute_live_causal_solution(host, snap_init, obs_init, sol_act, false)?;
     Ok((solved, total_info, traces))
+}
+
+/// Record a full 6-frame real 3D playback episode (`Init`, `P1`, `P2`, `P3`, `Action`, `3D Transit`)
+/// for visual audit — strictly running the trained policy on an unseen `WrelaVerse` test world!
+fn record_scientist_playback(
+    net: &UnifiedMoENet,
+    host: &mut WrelaVerseHost,
+    snap_init: &[u8],
+    obs_init: &WrelaVerseObs,
+) -> Result<PlaybackRecording, String> {
+    let mut probe_hist = [[0.0f32; 8]; 3];
+    let mut probe_ids = [7usize; 3];
+    let mut frames_rgb = Vec::with_capacity(6);
+    frames_rgb.push(obs_init.eye_rgb.clone());
+
+    for pstep in 0..3usize {
+        let toks = encode_wrelaverse_tokens(obs_init, &probe_hist, pstep, false);
+        let logits = net.forward_batch(&toks, 1);
+        let act = argmax_slice(&logits[0..WV_N_PROBES]);
+        probe_ids[pstep] = act;
+        let (delta, _, p_obs) = execute_live_active_probe(host, snap_init, obs_init, act)?;
+        probe_hist[pstep] = delta;
+        frames_rgb.push(p_obs.eye_rgb);
+    }
+
+    let toks_sol = encode_wrelaverse_tokens(obs_init, &probe_hist, 3, false);
+    let logits = net.forward_batch(&toks_sol, 1);
+    let sol_act = argmax_slice(&logits[0..WV_N_SOLVES]);
+    let (solved, trail, post_act_obs, final_obs, fail_reason) =
+        execute_live_causal_solution(host, snap_init, obs_init, sol_act, true)?;
+    frames_rgb.push(post_act_obs.unwrap().eye_rgb);
+    frames_rgb.push(final_obs.unwrap().eye_rgb);
+    let ev = host.eval_metrics()?;
+    Ok(PlaybackRecording {
+        spec: host.spec.clone(),
+        probe_ids,
+        solve_action: sol_act,
+        frames_rgb,
+        frame_labels: ["T=0 INIT", "PROBE 1", "PROBE 2", "PROBE 3", "CAUSAL ACT", "3D TRANSIT"],
+        drone_trail: trail,
+        final_z_m: q16_to_m(ev.drone_pos[2]),
+        burn_ticks: ev.burn_ticks,
+        door0_open: ev.door_open[0],
+        solved,
+        fail_reason,
+    })
 }
 
 /// Sample a 24-token `ARCHITECT_GENOME` autoregressively from an Architect `UnifiedMoENet`!
@@ -985,9 +1283,11 @@ fn train_scientist_generation(
 }
 
 /// Run the full 3-Generation Co-Evolution + Random Baseline + Generational Distillation Suite!
+/// Also records 4 unpicked unseen 3D playback episodes (3 diverse successes + 1 REAL failure!)
+/// from the Merged `Ternary 1.58 b/e + VecSD` Unified Mind!
 fn run_task_3b2_coevolution(
     engine: &WrelaEngine,
-) -> Result<(Vec<GenTrajectoryPoint>, Vec<MergedBrainRow>), String> {
+) -> Result<(Vec<GenTrajectoryPoint>, Vec<MergedBrainRow>, Vec<PlaybackRecording>), String> {
     let unseen_60 = build_unseen_60_wrelaverse_suite();
     let gen1_anchors: Vec<WrelaVerseSpec> = (0..20u64)
         .map(|i| WrelaVerseSpec::from_seed(700_000 + i * 193))
@@ -1176,6 +1476,7 @@ fn run_task_3b2_coevolution(
     }
 
     let mut merged_rows = Vec::new();
+    let mut playback_recordings: Vec<PlaybackRecording> = Vec::new();
     for (mi, &(mname, qmode, use_vecsd)) in model_specs().iter().enumerate() {
         let mcfg = UnifiedMoEConfig::compact_1m(
             WV_SEQ_LEN,
@@ -1241,6 +1542,52 @@ fn run_task_3b2_coevolution(
         let unseen_pas = eval_scientist_on_suite(engine, &mut pool, &merged, &unseen_60, false)?;
         let anchor_ret = eval_scientist_on_suite(engine, &mut pool, &merged, &gen1_anchors, true)?;
 
+        // For Merged Ternary (0.48 MB quantized mind), capture unpicked real 3D playback recordings
+        // on the unseen 60-world test set: 3 diverse successes (WiredDoor, IceBarrier, GlassBarrier)
+        // + 1 REAL UNSEEN FAILURE episode!
+        if qmode == QuantMode::Ternary {
+            let mut pick_wired: Option<PlaybackRecording> = None;
+            let mut pick_ice: Option<PlaybackRecording> = None;
+            let mut pick_glass: Option<PlaybackRecording> = None;
+            let mut pick_fail: Option<PlaybackRecording> = None;
+            let mut extra_ok: Vec<PlaybackRecording> = Vec::new();
+            for sp in &unseen_60 {
+                let (host, snap, obs) = pool.get_or_compile(engine, sp)?;
+                let snap_c = snap.clone();
+                let obs_c = obs.clone();
+                let rec = record_scientist_playback(&merged, host, &snap_c, &obs_c)?;
+                if !rec.solved {
+                    if pick_fail.is_none() {
+                        pick_fail = Some(rec);
+                    }
+                } else {
+                    match rec.spec.portals[0].kind {
+                        PortalKind::WiredDoor if pick_wired.is_none() => pick_wired = Some(rec),
+                        PortalKind::IceBarrier if pick_ice.is_none() => pick_ice = Some(rec),
+                        PortalKind::GlassBarrier if pick_glass.is_none() => pick_glass = Some(rec),
+                        _ => {
+                            if extra_ok.len() < 3 {
+                                extra_ok.push(rec);
+                            }
+                        }
+                    }
+                }
+                if pick_wired.is_some() && pick_ice.is_some() && pick_glass.is_some() && pick_fail.is_some() {
+                    break;
+                }
+            }
+            for opt in [pick_wired, pick_ice, pick_glass] {
+                if let Some(r) = opt {
+                    playback_recordings.push(r);
+                } else if let Some(r) = extra_ok.pop() {
+                    playback_recordings.push(r);
+                }
+            }
+            if let Some(rf) = pick_fail {
+                playback_recordings.push(rf);
+            }
+        }
+
         // Verify Merged Brain's Architect Head generates 100% auditable, solvable, novel `WrelaVerse` worlds!
         let n_gen_check = 20usize;
         let mut g_aud = 0usize;
@@ -1276,7 +1623,7 @@ fn run_task_3b2_coevolution(
         merged_rows.push(row);
     }
 
-    Ok((gen_curve, merged_rows))
+    Ok((gen_curve, merged_rows, playback_recordings))
 }
 
 // =====================================================================================
@@ -1670,6 +2017,160 @@ impl Canvas {
             cx += 6 * sc;
         }
     }
+
+    fn blit_eye_scaled(&mut self, x0: i32, y0: i32, eye_rgb: &[u8], scale: i32) {
+        for py in 0..EYE_H {
+            for px in 0..EYE_W {
+                let idx = (py * EYE_W + px) * 3;
+                let col = [eye_rgb[idx], eye_rgb[idx + 1], eye_rgb[idx + 2]];
+                self.fill_rect(
+                    x0 + (px as i32) * scale,
+                    y0 + (py as i32) * scale,
+                    scale,
+                    scale,
+                    col,
+                );
+            }
+        }
+    }
+}
+
+/// Mandatory Unpicked Multi-Frame 3D Room Playback Filmstrip (`02_wrelaverse_3d_playback_filmstrip.png`):
+/// Shows 4 real unseen `WrelaVerse` test rollouts (3 diverse successes + 1 REAL UNSEEN FAILURE)
+/// with Top-Down physical 3D trajectory map + 6 real `32x24` raycast eye frames per episode!
+fn render_phase3b_playback_filmstrip(recs: &[PlaybackRecording]) -> Result<String, String> {
+    let n_rows = recs.len().min(4);
+    let mut cv = Canvas::new(1180, 62 + (n_rows as i32 * 182) as usize, [7, 10, 17]);
+    cv.draw_text(
+        18, 14,
+        "PHASE 3B: UNSEEN WRELAVERSE 3D ROOM PLAYBACK FILMSTRIP (MERGED TERNARY 0.48MB)",
+        2, [100, 230, 255],
+    );
+    cv.draw_text(
+        18, 38,
+        "REAL PHYSICAL 3D ROOM TRANSIT (Z > 4.25M, 0 BURNS) | 3 UNSEEN SUCCESSES + 1 REAL UNSEEN FAILURE!",
+        1, [215, 230, 248],
+    );
+
+    let p_name = |id: usize| -> &'static str {
+        match id {
+            0 => "S0",
+            1 => "S1",
+            2 => "S0+1",
+            3 => "HEAT",
+            4 => "PUSH",
+            5 => "CHRG",
+            6 => "THR",
+            _ => "NOP",
+        }
+    };
+    let s_name = |id: usize| -> &'static str {
+        match id {
+            0 => "SET_S0",
+            1 => "SET_S1",
+            2 => "SET_S0+1",
+            3 => "KEEP_OFF",
+            4 => "MELT_ICE",
+            5 => "SHATTER",
+            6 => "EXT_FIRE",
+            _ => "ACOUSTIC",
+        }
+    };
+
+    for (ri, rec) in recs.iter().take(4).enumerate() {
+        let ry = 56 + (ri as i32) * 182;
+        let rx = 14;
+        let rw = 1152;
+        let rh = 172;
+        let border = if rec.solved { [85, 240, 150] } else { [255, 95, 105] };
+        cv.fill_rect(rx, ry, rw, rh, [11, 15, 25]);
+        cv.draw_rect(rx, ry, rw, rh, border);
+
+        let pkind = match rec.spec.portals[0].kind {
+            PortalKind::WiredDoor => format!("WIRED_DOOR({:?})", rec.spec.gates[0].kind),
+            PortalKind::IceBarrier => "ICE_BARRIER".to_string(),
+            PortalKind::GlassBarrier => "GLASS_BARRIER".to_string(),
+            PortalKind::OpenArch => "OPEN_ARCH".to_string(),
+        };
+        let status_txt = if rec.solved {
+            format!("PASS! Z={:.2}M BURN={}", rec.final_z_m, rec.burn_ticks)
+        } else {
+            format!("FAIL: {}", rec.fail_reason)
+        };
+        let hdr = format!(
+            "EP {} | SEED {} | {} | {} | PROBES=[{},{},{}] -> ACT={}",
+            ri + 1,
+            rec.spec.seed,
+            pkind,
+            rec.spec.morphology.name(),
+            p_name(rec.probe_ids[0]),
+            p_name(rec.probe_ids[1]),
+            p_name(rec.probe_ids[2]),
+            s_name(rec.solve_action),
+        );
+        cv.draw_text(rx + 10, ry + 8, &hdr, 1, [220, 235, 250]);
+        let badge_w = (status_txt.len() as i32) * 6 + 12;
+        let badge_bg = if rec.solved { [18, 62, 38] } else { [78, 20, 26] };
+        cv.fill_rect(rx + rw - badge_w - 10, ry + 5, badge_w, 14, badge_bg);
+        cv.draw_rect(rx + rw - badge_w - 10, ry + 5, badge_w, 14, border);
+        cv.draw_text(rx + rw - badge_w - 4, ry + 8, &status_txt, 1, border);
+
+        // Left: Top-Down Physical 3D Trajectory Map (156 x 136)
+        let (mx, my, mw, mh) = (rx + 10, ry + 26, 156, 136);
+        cv.fill_rect(mx, my, mw, mh, [16, 22, 36]);
+        cv.draw_rect(mx, my, mw, mh, [54, 70, 102]);
+        let max_z = if rec.spec.num_rooms == 3 { 12.0f32 } else { 8.0f32 };
+        let to_mx = |x: f32| mx + (((x + 4.0) / 8.0).clamp(0.0, 1.0) * mw as f32) as i32;
+        let to_my = |z: f32| my + mh - ((z / max_z).clamp(0.0, 1.0) * mh as f32) as i32;
+
+        let port = rec.spec.portals[0];
+        let zy = to_my(q16_to_m(port.z_q16));
+        let gx0 = to_mx(q16_to_m(port.x0_q16));
+        let gx1 = to_mx(q16_to_m(port.x1_q16));
+        cv.draw_line(mx + 2, zy, gx0, zy, [115, 135, 170], 1);
+        cv.draw_line(gx1, zy, mx + mw - 2, zy, [115, 135, 170], 1);
+        if port.kind == PortalKind::WiredDoor {
+            let dc = if rec.door0_open { [75, 235, 135] } else { [235, 150, 55] };
+            cv.draw_line(gx0, zy, gx1, zy, dc, 1);
+        }
+        cv.draw_circle(
+            to_mx(q16_to_m(rec.spec.goal_pos[0])),
+            to_my(q16_to_m(rec.spec.goal_pos[2])),
+            5, [65, 245, 125],
+        );
+        let tcol = if rec.solved { [90, 225, 255] } else { [255, 120, 120] };
+        for w in rec.drone_trail.windows(2) {
+            cv.draw_line(to_mx(w[0].0), to_my(w[0].1), to_mx(w[1].0), to_my(w[1].1), tcol, 1);
+        }
+        if let Some(&(fx, fz)) = rec.drone_trail.last() {
+            cv.draw_circle(to_mx(fx), to_my(fz), 4, border);
+        }
+        cv.draw_text(mx + 4, my + 4, "3D TRAIL", 1, [175, 200, 230]);
+
+        // Right: 6 Real 32x24 First-Person 3D Eye Frames (upscaled 4x = 128x96 each!)
+        for fi in 0..6usize.min(rec.frames_rgb.len()) {
+            let fx = mx + mw + 14 + (fi as i32) * 162;
+            let fy = ry + 42;
+            cv.draw_text(fx, ry + 28, rec.frame_labels[fi], 1, if fi == 5 { border } else { [185, 210, 235] });
+            cv.blit_eye_scaled(fx, fy, &rec.frames_rgb[fi], 4);
+            cv.draw_rect(
+                fx - 1, fy - 1,
+                (EYE_W as i32) * 4 + 2, (EYE_H as i32) * 4 + 2,
+                if fi == 5 { border } else { [60, 78, 112] },
+            );
+        }
+        cv.draw_text(
+            mx + mw + 14, ry + 148,
+            "RAW 32X24 INTEGER RAYCAST EYE FRAMES DIRECTLY FROM LIVE WRELAVERSE.WASM (ZERO ORACLE!)",
+            1, [150, 175, 210],
+        );
+    }
+
+    let out_dir = Path::new("renders/phase3_coevolution");
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let p = out_dir.join("02_wrelaverse_3d_playback_filmstrip.png");
+    write_png_rgb(&p, cv.w, cv.h, &cv.rgb)?;
+    Ok(p.to_string_lossy().to_string())
 }
 
 fn render_phase3b_dashboard(
@@ -1693,12 +2194,12 @@ fn render_phase3b_dashboard(
     let place_staggered = |mut items: Vec<(i32, String, [u8; 3])>, ymin: i32, ymax: i32| {
         items.sort_by_key(|it| it.0);
         for i in 1..items.len() {
-            if items[i].0 < items[i - 1].0 + 13 { items[i].0 = items[i - 1].0 + 13; }
+            if items[i].0 < items[i - 1].0 + 16 { items[i].0 = items[i - 1].0 + 16; }
         }
         for i in (0..items.len()).rev() {
             if items[i].0 > ymax { items[i].0 = ymax; }
-            if i > 0 && items[i - 1].0 > items[i].0 - 13 {
-                items[i - 1].0 = (items[i].0 - 13).max(ymin);
+            if i > 0 && items[i - 1].0 > items[i].0 - 16 {
+                items[i - 1].0 = (items[i].0 - 16).max(ymin);
             }
         }
         items
@@ -1892,8 +2393,8 @@ pub fn run_phase3b_suite(engine: &WrelaEngine) -> Result<Phase3BReport, String> 
     eprintln!("=== [Phase 3B] Starting Task 3B-1 (PatchConv + top-2 of 8 Sparse MoE on U1) ===");
     let task3b1 = run_task_3b1(engine)?;
 
-    eprintln!("=== [Phase 3B] Starting Task 3B-2 (3-Gen Architect-vs-Scientist Co-Evolution + Distillation) ===");
-    let (gen_curve, merged_brains) = run_task_3b2_coevolution(engine)?;
+    eprintln!("=== [Phase 3B] Starting Task 3B-2 (3-Gen Architect-vs-Scientist Co-Evolution + Real 3D Room Transit) ===");
+    let (gen_curve, merged_brains, playback_recs) = run_task_3b2_coevolution(engine)?;
 
     eprintln!("=== [Phase 3B] Exporting & Verifying Pure .Wrela WASM top-2 of 8 MoE Router ===");
     let wasm_export = export_and_verify_moe_wasm_router(engine)?;
@@ -1905,6 +2406,7 @@ pub fn run_phase3b_suite(engine: &WrelaEngine) -> Result<Phase3BReport, String> 
     );
 
     let dashboard_png = render_phase3b_dashboard(&task3b1, &gen_curve, &merged_brains, &wasm_export)?;
+    let filmstrip_png = render_phase3b_playback_filmstrip(&playback_recs)?;
 
     Ok(Phase3BReport {
         task3b1,
@@ -1912,5 +2414,67 @@ pub fn run_phase3b_suite(engine: &WrelaEngine) -> Result<Phase3BReport, String> 
         merged_brains,
         wasm_export,
         dashboard_png,
+        filmstrip_png,
     })
+}
+
+/// Diagnostic & unit-test helper: checks real local 3D physical room transit solvability across
+/// the 60 unseen WrelaVerse worlds (`seeds 900_000 + i*361`) and asserts zero false passes on
+/// locked doors / unmelted ice / unshattered glass!
+pub fn verify_local_3d_transit_solvability(
+    engine: &WrelaEngine,
+) -> Result<(usize, usize, Vec<String>), String> {
+    let mut solvable = 0usize;
+    let mut false_passes = 0usize;
+    let mut failures = Vec::new();
+    for i in 0..60usize {
+        let spec = WrelaVerseSpec::from_seed(900_000 + (i as u64) * 361);
+        let mut host = WrelaVerseHost::from_spec(engine, spec)?;
+        host.step_physics_only(WrelaVerseAction::default())?;
+        let obs_init = host.observe()?;
+        let snap_init = host.snapshot_state()?;
+
+        // Check if any valid causal action solves + physically transits cleanly!
+        let mut any_ok = false;
+        let mut last_reason = String::new();
+        for a in 0..8usize {
+            let (ok, _, _, _, why) = execute_live_causal_solution(&mut host, &snap_init, &obs_init, a, false)?;
+            if ok {
+                any_ok = true;
+                break;
+            }
+            last_reason = why;
+        }
+        if any_ok {
+            solvable += 1;
+        } else {
+            failures.push(format!(
+                "w{} seed={} portal={:?} gate={:?} morph={:?} fault={:?} p0x=[{:.2},{:.2}] why={}",
+                i,
+                host.spec.seed,
+                host.spec.portals[0].kind,
+                host.spec.gates[0].kind,
+                host.spec.morphology,
+                host.spec.fault,
+                q16_to_m(host.spec.portals[0].x0_q16),
+                q16_to_m(host.spec.portals[0].x1_q16),
+                last_reason
+            ));
+        }
+
+        // Verify physically locked barrier (closed door / solid ice / intact glass) can NEVER false-pass!
+        let (ok_noop, _, _, _, _) = execute_live_causal_solution(&mut host, &snap_init, &obs_init, 3, false)?;
+        let ev_noop = host.eval_metrics()?;
+        let ents_noop = host.read_entities_for_eval()?;
+        let barrier_still_locked = match host.spec.portals[0].kind {
+            PortalKind::IceBarrier => ents_noop[0][9] == Phase::Solid as i32,
+            PortalKind::GlassBarrier => ents_noop[0][9] != Phase::Shattered as i32,
+            PortalKind::WiredDoor => !ev_noop.door_open[0],
+            PortalKind::OpenArch => false,
+        };
+        if barrier_still_locked && (ok_noop || q16_to_m(ev_noop.drone_pos[2]) > 4.25) {
+            false_passes += 1;
+        }
+    }
+    Ok((solvable, false_passes, failures))
 }

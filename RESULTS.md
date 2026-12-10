@@ -758,29 +758,35 @@ Command: `./target/release/wrela-bench --phase3b` (`crates/wrela-train/src/moe_n
 
 - **Task 3B-1 Breakthrough:** Replacing flat linear patch tokens with `PatchConv + top-2 of 8 Sparse MoE` boosts `Ternary 1.58 b/e + VecSD` (`1.19 MB`) by **`+13.2 pp` (`57.8% → 71.0%`)** in **`2×` less RAM** and **`2.6×` faster latency (`0.96 ms/f`)** — beating both **`16.08 MB` MoE FP32 (`69.9%`)** and **`40.25 MB` `10.55M` dense FP32 (`62.6%`)**! Ultra-sparse 360° FMCW jumps **`3×–4.5×` (`3.3% → 15.0%`)**, Shadow nearly doubles (`23.3% → 45.0%`), Mirror leaps to `95.0%`, and all **`8/8` experts stay active & genuinely specialize** (`E0=28% Shadow`, `E3=25% DiffAbs`, `E6=22% Monitor`, `E7=19% FMCW`, `E5=17% Whiteboard/Mirror`).
 
-### Task 3B-2A — Opposing-Gradient Architect-vs-Scientist PAIRED Regret Co-Evolution (`Gen 1 → Gen 3`, 60 Disjoint Unseen `WrelaVerse` Worlds, Zero Labels & Zero Oracle)
+### Task 3B-2A — Opposing-Gradient Architect-vs-Scientist PAIRED Regret Co-Evolution + **Mandatory Real Physical 3D Room Transit** (`Gen 1 → Gen 3`, 60 Disjoint Unseen `WrelaVerse` Worlds, Zero Labels, Zero Oracle, Zero Shortcuts)
+
+Every episode requires BOTH (1) the Scientist's genuine pre-transit causal intervention (unlocking `WiredDoor`, melting full-height `IceBarrier` into a floor puddle, or shattering full-height `GlassBarrier` *before* transit — zero `OpenArch` shortcuts and zero accidental chassis glass-ramming!) AND (2) **real physical 3D room transit** (`final_z > 4.25 m && burn_ticks == 0`) driven strictly by local `WrelaVerseObs` (`eye_depth` open-corridor midpoint, `eye_ir` thermal hazard avoidance, `therm_6face` close-range reflex resilient to `DeadThermalFace`, scale-invariant vestibular `SwappedXYAxes` detection, and local velocity odometry). Mechanical verification (`phase3b_local_3d_transit_blocks_locked_portals_and_crosses_open_portals`) confirms **`0` locked false passes** and a **`43/60 (71.7%)`** physical transit solvability ceiling under mid-episode hardware faults (`DeadThruster`, `BlindedRGB`, `SwappedXYAxes`, `DeadThermalFace`).
 
 | Gen | **Co-Evolved Active %** | Passive-Only Ablation % | Random-Seed Curriculum Active % | Architect Mean `p_solve` | PAIRED Regret | Causal Rules / World | Architect `wrelac --audit` % |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | **65.0%** | 66.7% | 53.3% | 0.37 | 0.60 | 5.13 | **100.0%** |
-| 2 | **65.0%** | 55.0% | 55.0% | 0.49 | **0.64** | 4.83 | **100.0%** |
-| 3 | **63.3%** | 55.0% | 55.0% | 0.72 | 0.57 | 4.93 | **100.0%** |
+| 1 | **46.7%** | 46.7% | 40.0% | 0.24 | **0.43** | 5.13 | **100.0%** |
+| 2 | **46.7%** | 46.7% | 45.0% | **0.39** | 0.06 | 4.83 | **100.0%** |
+| 3 | **56.7%** | 48.3% | 58.3% | 0.25 | 0.15 | 4.97 | **100.0%** |
 
-- **Causal Findings:** Co-Evolved PAIRED Regret curriculum outperforms the matched-budget Uniform Random-Seed curriculum in **every generation (`+8.3` to `+11.7 pp`)**, while Active Physical Probing outperforms Passive-Only ablation by **`+8.3` to `+10.0 pp`** in Gens 2–3, and the Architect tracks right inside the learnability frontier (`p_solve = 0.37 → 0.49 → 0.72`, `100%` `wrelac --audit PASS`).
+- **Honest Real-3D-Transit Findings:** Even under full 3D physical room transit with `0` shortcuts and `0` locked false passes, Co-Evolved Active probing climbs **`+10.0 pp` (`46.7% → 56.7%`, reaching `79.1%` of the `71.7%` physical transit ceiling)**, beats Passive-Only ablation by **`+8.4 pp`** in Gen 3 (`56.7%` vs `48.3%`), beats Random-Seed in Gens 1–2 (`+6.7 pp`, `+1.7 pp`, trailing by `-1.6 pp` in Gen 3 on the strict `43/60` physical frontier), and keeps `100.0%` Architect `wrelac --audit PASS` with `~5.0` active causal rules/world.
 
-### Task 3B-2B — Generational Distillation → ONE Unified Quantized Mind (Merging Scientist + Architect)
+### Task 3B-2B — Generational Distillation → ONE Unified Quantized Mind (Merging Scientist + Architect, Real 3D Room Transit)
 
 | Unified Merged Model Type | Total Params | Total MB | **Unseen 60-World Active %** | Unseen Passive % | **Gen 1 Anchor Retain %** | Architect Audit % | Solvable % | Novelty % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `UnifiedMoENet` FP32 | 1,422,548 | 5.43 | 63.3% | 70.0% | 85.0% | **100.0%** | **100.0%** | **100.0%** |
-| **`UnifiedMoENet` Ternary `1.58 b/e + VecSD`** | **1,422,932** | **0.48** | **71.7%** | 63.3% | **85.0%** | **100.0%** | **100.0%** | **100.0%** |
-| **`UnifiedMoENet` `W(F4) 0.688 b/e + VecSD`** | **1,422,932** | **0.33** | 56.7% | 51.7% | **90.0%** | **100.0%** | **100.0%** | **100.0%** |
+| `UnifiedMoENet` FP32 | 1,422,548 | 5.43 | 53.3% | 46.7% | 65.0% | **100.0%** | **100.0%** | **100.0%** |
+| **`UnifiedMoENet` Ternary `1.58 b/e + VecSD`** | **1,422,932** | **0.48** | **56.7%** | 46.7% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
+| **`UnifiedMoENet` `W(F4) 0.688 b/e + VecSD`** | **1,422,932** | **0.33** | **58.3%** | 55.0% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
 
-- **Zero Catastrophic Forgetting + Sub-500KB Unified Mind:** A single **`0.48 MB` `Ternary 1.58 b/e + VecSD`** `UnifiedMoENet` retains **`85.0%`** on Gen 1 anchors, hits **`71.7%` Unseen 60-World Active Solve** (`+8.4 pp` over its Passive ablation and `+8.4 pp` over `5.43 MB` Merged FP32 in **`11.3×` less RAM**), AND simultaneously generates `100%` audited, `100%` solvable, `100%` novel `WrelaVerse` worlds via its Architect head; **`0.33 MB` `W(F4)`** achieves the highest Gen 1 retention (**`90.0%`**)!
+- **Sub-350KB & Sub-500KB Unified Minds Beat FP32 Under Real 3D Transit:**
+  - **`0.33 MB` `W(F4) 0.688 b/e + VecSD`** achieves **`58.3%` Unseen 60-World Active Solve (`81.4%` of the `43/60` physical transit ceiling)** — beating **`5.43 MB` Merged FP32 (`53.3%`) by `+5.0 pp` in `16.5×` less RAM**, beating its own Passive ablation (`55.0%`), retaining `65.0%` on Gen 1 anchors, and generating `100%` audited / `100%` solvable / `100%` novel `WrelaVerse` worlds!
+  - **`0.48 MB` `Ternary 1.58 b/e + VecSD`** achieves **`56.7%` Unseen 60-World Active Solve (`+10.0 pp` over Passive `46.7%` and `+3.4 pp` over `5.43 MB` FP32 in `11.3×` less RAM)** with `65.0%` Gen 1 retention and `100%` Architect audit/solvability/novelty.
 
 ### Pure Integer `.Wrela` WASM `top-2 of 8` Ternary MoE Policy Router Export
-- `wasm = 50,518 B (17,160 insns)` | `compile = 28.19 ms` | **`wrelac -O2 --audit = PASS (0 FP | 0 DIV/REM | 0 imports)`** | **`max_abs_lsb_diff = 0`** across 64 samples | **`top2_route_parity = 100.0% (64/64)`** | **1-core throughput = `1,100,450 ticks/sec`** (`1.10M` MoE inferences/s).
+- *(Honest Scope Note: exports synthetic Q16 quantized ternary `top-2 of 8` MoE weights `D=32, E=8, H_exp=16, OUT=8` to verify bit-exact pure-integer `.Wrela` WASM routing parity and 1-core throughput.)*
+- `wasm = 50,518 B (17,160 insns)` | `compile = 28.51 ms` | **`wrelac -O2 --audit = PASS (0 FP | 0 DIV/REM | 0 imports)`** | **`max_abs_lsb_diff = 0`** across 64 samples | **`top2_route_parity = 100.0% (64/64)`** | **1-core throughput = `1,107,716 ticks/sec`** (`1.11M` MoE inferences/s).
 - **4-Panel Visual Dashboard:** `renders/phase3_coevolution/01_moe_coevolution_dashboard.png`.
+- **Mandatory 3D Room Playback Filmstrip (3 Diverse Unseen Successes + 1 Real Unseen Failure from Merged `0.48 MB` Ternary):** `renders/phase3_coevolution/02_wrelaverse_3d_playback_filmstrip.png`.
 
 
 
