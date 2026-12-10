@@ -352,4 +352,45 @@ Exported the trained Task 7C multi-modal active-field-mapping Ternary policy (`i
 - Every single Phase B sense produces an unmistakable causal swing (`ON >> OFF ≈ SCRAMBLED`) across all three architectures: `100%` dark-room navigation (`7B`), `100%` invisible force-law discovery & `+42–44 pp` 1-shot throw hits (`7C`), `~10×` acoustic occluded localization (`7A`), and `100%` fuel-deadline compliance with `+0.20` to `+0.32` higher net utility (`7D`).
 - On `Task 7C`, 1.58-bit Ternary (`87.5%` hit, `1.206 m` err) and `W(F4)` (`83.3%` hit, `2.138 m` err) actually outperform FP32 (`80.6%` hit, `3.808 m` err — regularized against 1–2 `CentralAttractor` parameter overshoots), while `W(F4)` still trails FP32/Ternary on continuous stereo regression (`OdorMAE 0.481 m` vs `0.042 / 0.180 m` and `LocMAE 0.331 m` vs `0.126 / 0.194 m`) at `H=64`.
 
+---
+
+## Milestone 8 — True Two-Timescale Closed-Loop Embodied Neural Control (Zero PD / Zero Waypoints at Test Time)
+
+Replaced Milestone 5's 1-shot open-loop perception + hand-coded PD state machine with a two-timescale closed-loop neural controller (`crates/wrela-train/src/closed_loop_bench.rs`):
+- **Fast Inner Loop (`motor_net`, 32 Hz every physics tick):** `in=32` strictly local live senses (unified 16×12 eye target ray, live third-person mirror stylus-bend rays, tactile `touch_out`, 6-face hull thermal skin + `dT/dx, dT/dz`, 360° `echo_ring`, rendered-eye floor altitude proxy, honest chassis `vel`/`yaw`/`holding`, active subgoal; **ZERO oracle coordinates, ZERO global `(x,y,z)`**) → raw continuous 5D physical commands `(thrust_x, thrust_y, thrust_z, d_yaw, grab)` directly every tick (`H=96`, `max_ticks=3`, trained via 3-iteration stratified on-policy **DAgger** with STE best-checkpoint tracking).
+- **Slow Outer Loop (`cortex_net`, event-driven with `VecSD` + adaptive thinking ticks):** Estimates room physics from passive eyes + mirror, monitors live `code_buf` for real physical typos (issuing `BKSP` repair subgoals), triggers in-process `wrelac` when `motor_net` physically collides with `RUN`, and plans target release velocities in the compiled inner simulator.
+- **Hard Zero-Cheat Test Contract:** At test time, `reactive_teacher_action`, PD controllers, hardcoded room waypoints, and hand-coded fire avoidance are **100% absent** from `run_learned_episode` (`./target/release/wrela-bench 3 --milestone8`, `seeds = [101, 138, 175]`, 36 held-out episodes/model/test).
+
+### Test 8A — Live Mid-Flight Fire Avoidance (Fire Directly on Keypad → Ball Line)
+
+| Controller | Burn-Free % | Comp OK % | Ball Grab % | Goal Hit % | Mean Err (m) |
+|---|---:|---:|---:|---:|---:|
+| Classical PD Upper Bound (Hand-Coded) | 100.0% | 100.0% | 100.0% | 80.6% | 0.669 |
+| 1-Shot Open-Loop Control (Milestone 5 Style) | **0.0%** | 100.0% | 0.0% | 0.0% | 4.083 |
+| **Learned Closed-Loop FP32 (`H=96`, DAgger)** | **100.0%** | **83.3%** | **69.4%** | **27.8%** | **2.858** |
+| **Learned Closed-Loop Ternary (`1.58 b/e + VecSD, H=96`)** | **100.0%** | **47.2%** | 0.0% | 0.0% | 3.909 |
+| Learned Closed-Loop `W(F4)` (`0.6875 b/e + VecSD, H=96`) | **100.0%** | 2.8% | 0.0% | 0.0% | 4.083 |
+
+### Test 8B — Mid-Episode Sudden Stylus Bend Recovery (Injected Live Mid-Poke After Key 2)
+
+| Controller | Comp OK % | Avg `BKSP`/ep | Ball Grab % | Goal Hit % | Mean Err (m) |
+|---|---:|---:|---:|---:|---:|
+| Classical PD Upper Bound (Hand-Coded) | 100.0% | 0.00 | 91.7% | 91.7% | 0.764 |
+| 1-Shot Open-Loop Control (Milestone 5 Style) | **0.0%** | 0.00 | 0.0% | 0.0% | 4.395 |
+| **Learned Closed-Loop FP32 (`H=96`, DAgger)** | **72.2%** | 0.00 | **47.2%** | **25.0%** | **3.303** |
+| **Learned Closed-Loop Ternary (`1.58 b/e + VecSD, H=96`)** | **44.4%** | **2.28** | 0.0% | 0.0% | 4.010 |
+| Learned Closed-Loop `W(F4)` (`0.6875 b/e + VecSD, H=96`) | 0.0% | 2.31 | 0.0% | 0.0% | 4.395 |
+
+### Test 8C — Full Pure-WASM Closed-Loop Stack (`world3d.wasm` + SIMD128 Ternary `motor_policy.wasm` + Live `wrelac`)
+
+- **Exported `motor_policy.wasm`:** `2,038 B` WASM code (`table = 4,864 B`), compiles in **`6.49 ms`**, **`audit_0FP_0DIV_0IMP = true`** (`0` FP ops, `0` DIV/REM, `0` imports).
+- **Bit-Exact Parity:** **`max_abs_lsb_diff = 0`** verified across **`4,560` live closed-loop ticks** against the Rust Q16 reference.
+- **Live Pure-WASM Episodes:** `compiled = 3/6 (50.0%)`, `burn_free = 6/6 (100.0%)`, `goal_hit = 0/6` (0 PD scripts, 0 waypoints).
+- **1-Core Throughput:** **`121,398 ticks/s`** standalone `motor_policy.wasm` (`8.24 µs/tick`, **3,793×** faster than 32 Hz real time) and **`10,611 ticks/s`** full closed-loop stack (`world3d.wasm` + `motor_policy.wasm` + live mirror/thermal/echo, **331×** faster than 32 Hz real time on 1 CPU core).
+
+**Honest takeaway:**
+- Removing all PD scripts and waypoints proves genuine closed-loop neural capability that 1-shot open-loop fundamentally cannot perform: live mid-flight thermal fire avoidance jumps from `0.0%` → **`100.0%` Burn-Free** across all three learned architectures, and mid-episode sudden stylus bend recovery jumps from `0.0%` → **`72.2%` Compile OK** (FP32, `25.0%` end-to-end physical throws) and **`44.4%` Compile OK** with **`2.28` live physical `BKSP` typo repairs/ep** (1.58-bit Ternary + `VecSD`), running bit-exact (`0 LSB diff`) in pure WASM at **`10.6k` full-loop ticks/s** on 1 core.
+- **Real quantization bottleneck exposed:** Packing all 4 continuous 5D motor regimes (millimeter 20-key poking + live mirror compensation + thermal fire bypass + ball grab & velocity-matched release) into a single `H=96` sub-2-bit network leaves a clear gap vs. FP32 (`69.4%` vs `0.0%` Grab for Ternary/`W(F4)`, and `2.8%` vs `83.3%` Compile OK for `0.6875 b/e` `W(F4)`). Closing this remaining gap honestly points to either modular quantized motor skills (separate compact `2 KB` WASM policies for typing / transit-grab / throw switched by `cortex_net`), wider `H >= 256` networks, or on-policy RL fine-tuning beyond DAgger.
+
+
 

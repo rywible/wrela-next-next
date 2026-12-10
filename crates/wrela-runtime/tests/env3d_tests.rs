@@ -668,3 +668,38 @@ fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
     assert_eq!(o_off.echo_ring, [0; 16]);
     assert_eq!(o_off.audio, [0; 8]);
 }
+
+#[test]
+fn inject_drone_perturbation_mutates_live_mirror_rays_without_reset() {
+    use wrela_runtime::env3d::{
+        extract_drone_mirror_nub_features, DroneAction, DronePerturbation,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::On).unwrap();
+    let (o0, dp0) = host
+        .reset_drone(
+            EpisodeConfig::default(),
+            PerturbationConfig::default(),
+            DronePerturbation::default(),
+        )
+        .unwrap();
+    let m0 = extract_drone_mirror_nub_features(&o0);
+    assert_eq!(m0[3], 1.0, "mirror must see drone chassis and stylus tip");
+
+    // Suddenly bend the stylus +0.26m X, +0.20m Y mid-episode without resetting!
+    host.inject_drone_perturbation(DronePerturbation {
+        nub_offset_x_q16: 17039, // +0.26 m
+        nub_offset_y_q16: 13107, // +0.20 m
+        thruster_bias_x_q16: 0,
+    })
+    .unwrap();
+    let (o1, dp1, _) = host.step_drone(&engine, DroneAction::default()).unwrap();
+    let m1 = extract_drone_mirror_nub_features(&o1);
+    assert_eq!(m1[3], 1.0);
+    assert!(
+        (m1[0] - m0[0]).abs() > 0.10 || (m1[1] - m0[1]).abs() > 0.10,
+        "live mirror nub ray offset must immediately shift after mid-episode stylus bend: m0={m0:?}, m1={m1:?}"
+    );
+    assert_eq!(dp1.code_len, dp0.code_len, "mid-episode bend must not reset state");
+}

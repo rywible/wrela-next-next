@@ -1286,6 +1286,22 @@ impl World3DHost {
         })
     }
 
+    /// Inject a sudden physical stylus-nub bend or thruster bias LIVE mid-episode
+    /// without resetting drone pose, ball physics, or `code_buf`.
+    pub fn inject_drone_perturbation(
+        &mut self,
+        drone_perturb: DronePerturbation,
+    ) -> Result<(), String> {
+        self.drone_perturb = drone_perturb;
+        let dpcfg = [
+            drone_perturb.nub_offset_x_q16,
+            drone_perturb.nub_offset_y_q16,
+            drone_perturb.thruster_bias_x_q16,
+            self.monitor_status,
+        ];
+        self.cart.write_i32_buffer("drone_perturb", &dpcfg)
+    }
+
     /// Read the exact tokens currently in `state buffer code_buf[0..code_len]` that were
     /// physically typed via 3D stylus-keycap AABB collisions.
     pub fn read_physical_code_buf(&self) -> Result<Vec<i32>, String> {

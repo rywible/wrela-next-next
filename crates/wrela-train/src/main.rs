@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use wrela_runtime::WrelaEngine;
 use wrela_train::benchmarks::run_full_suite;
+use wrela_train::closed_loop_bench::run_milestone8_benchmark;
 use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
@@ -252,6 +253,52 @@ fn print_milestone7_report(rep: &wrela_train::sensory_b_bench::Milestone7Report)
     );
 }
 
+fn print_milestone8_report(rep: &wrela_train::closed_loop_bench::Milestone8Report) {
+    println!("\n--- Milestone 8A: Live Mid-Flight Fire Avoidance (Zero PD / Zero Waypoints at Test Time) ---");
+    println!(
+        "{:<54} | {:>9} | {:>8} | {:>7} | {:>7} | {:>8}",
+        "Controller", "BurnFree%", "CompOK%", "Grab%", "Hit %", "Err (m)"
+    );
+    println!("{}", "-".repeat(108));
+    for r in &rep.test8a {
+        println!(
+            "{:<54} | {:>8.1}% | {:>7.1}% | {:>6.1}% | {:>6.1}% | {:>8.3}",
+            r.controller, r.burn_free_pct, r.compile_ok_pct, r.ball_grab_pct, r.goal_hit_pct, r.mean_err_m
+        );
+    }
+
+    println!("\n--- Milestone 8B: Mid-Episode Sudden Stylus Bend Recovery (Injected After Key 2) ---");
+    println!(
+        "{:<54} | {:>8} | {:>7} | {:>7} | {:>7} | {:>8}",
+        "Controller", "CompOK%", "BKSP/e", "Grab%", "Hit %", "Err (m)"
+    );
+    println!("{}", "-".repeat(106));
+    for r in &rep.test8b {
+        println!(
+            "{:<54} | {:>7.1}% | {:>7.2} | {:>6.1}% | {:>6.1}% | {:>8.3}",
+            r.controller, r.compile_ok_pct, r.avg_bksp_repairs, r.ball_grab_pct, r.goal_hit_pct, r.mean_err_m
+        );
+    }
+
+    let c = &rep.test8c;
+    println!("\n--- Milestone 8C: Full Pure-WASM Closed-Loop Stack (world3d.wasm + motor_policy.wasm + wrelac) ---");
+    println!(
+        "  motor_policy.wasm={} B | table={} B | compile={:.2} ms | audit_0FP_0DIV_0IMP={} | max_abs_lsb_diff={} (over {} live ticks)",
+        c.motor_wasm_bytes, c.motor_table_bytes, c.motor_compile_ms, c.audit_0fp_0div_0imp, c.max_abs_lsb_diff, c.wasm_ticks_checked
+    );
+    println!(
+        "  live episodes: compiled={}/{} | burn_free={}/{} | goal_hit={}/{} | full_loop={:.0} ticks/s | motor_wasm_only={:.0} ticks/s (1 core)",
+        c.wasm_episodes_compiled,
+        c.wasm_episodes_total,
+        c.wasm_episodes_burn_free,
+        c.wasm_episodes_total,
+        c.wasm_episodes_hit,
+        c.wasm_episodes_total,
+        c.full_loop_ticks_per_sec,
+        c.motor_wasm_ticks_per_sec
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -261,6 +308,7 @@ fn main() {
     let embodied_only = args.iter().any(|a| a == "--embodied");
     let milestone6_only = args.iter().any(|a| a == "--milestone6");
     let milestone7_only = args.iter().any(|a| a == "--milestone7");
+    let milestone8_only = args.iter().any(|a| a == "--milestone8");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
         .iter()
@@ -270,7 +318,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -323,6 +371,13 @@ fn main() {
                 process::exit(1);
             });
             print_milestone7_report(&m7);
+        }
+        if milestone8_only {
+            let m8 = run_milestone8_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_milestone8_report(&m8);
         }
         println!("\nSelected suite wall time: {:.2} s", t0.elapsed().as_secs_f64());
         return;

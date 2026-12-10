@@ -261,3 +261,49 @@ fn brier_and_ece_calibration_metrics_are_exact() {
     let (b2, e2) = compute_brier_and_ece(&constant_half);
     assert!((b2 - 0.25).abs() < 1e-6 && e2.abs() < 1e-6);
 }
+
+#[test]
+fn closed_loop_motor_encoder_and_action_decoder_are_strictly_local_and_bounded() {
+    use wrela_runtime::env3d::{
+        extract_drone_mirror_nub_features, CurtainMode, DronePerturbation, EpisodeConfig,
+        ObjectPropsConfig, PerturbationConfig, World3DHost,
+    };
+    use wrela_train::closed_loop_bench::{
+        decode_motor_action, encode_motor_obs, MotorSubgoal, MOTOR_IN_DIM,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::On).unwrap();
+    let ep = EpisodeConfig {
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 0,
+            fire_z_q16: 131072,
+            fire_power_q16: 655_360,
+            fire_radius_q16: 44_564,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let (o0, dp0) = host
+        .reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    let mf0 = extract_drone_mirror_nub_features(&o0);
+    let f0 = encode_motor_obs(
+        &o0,
+        &dp0,
+        MotorSubgoal::PressKey {
+            target_kid: 12,
+            retract: false,
+        },
+        &mf0,
+    );
+    assert_eq!(f0.len(), MOTOR_IN_DIM);
+    assert!(f0.iter().all(|v| v.is_finite()), "motor obs must be finite");
+    assert!(f0[10] > 0.0, "live thermal center must reflect nearby fire");
+
+    let act = decode_motor_action(&[5.0, -5.0, 0.5, 3.0, 0.9]);
+    assert_eq!(act.thrust_x_q16, (32.0 * 65536.0) as i32);
+    assert_eq!(act.thrust_y_q16, (-32.0 * 65536.0) as i32);
+    assert_eq!(act.d_yaw_bam, 4096);
+    assert!(act.grab);
+}
