@@ -24,15 +24,17 @@ early stopping cuts ticks by 22% (`6.00 → 4.66`) with a measurable RMSE trade-
 |---|---:|---:|---:|---:|
 | No Inner Sim — FP32 Direct Policy | 75.6% | 0.4640 | 0.00 | 0 |
 | No Inner Sim — W(F4) Direct Policy | 81.1% | 0.4310 | 0.00 | 0 |
-| Fixed Miscalibrated Inner `.Wrela` Sim (Calib OFF) | 67.8% | 0.5794 | 2.70 | 1,572,214 |
-| **Calibrated Inner `.Wrela` Sim (FP32 Calibrator)** | **97.8%** | **0.2658** | 2.70 | 1,572,214 |
-| **Calibrated Inner `.Wrela` Sim (Ternary 1.58 b/e + CoW)** | **93.3%** | **0.2982** | 2.70 | 1,572,214 |
-| Calibrated Inner `.Wrela` Sim (W(F4) 0.6875 b/e + CoW) | 76.7% | 0.4612 | 2.70 | 1,572,214 |
+| Fixed Miscalibrated Inner `.Wrela` Sim (Calib OFF) | 67.8% | 0.5794 | 2.64 | 1,572,214 |
+| **Calibrated Inner `.Wrela` Sim (FP32 Calibrator)** | **97.8%** | **0.2658** | 2.64 | 1,572,214 |
+| **Calibrated Inner `.Wrela` Sim (Ternary 1.58 b/e + CoW)** | **93.3%** | **0.3055** | 2.64 | 1,572,214 |
+| Calibrated Inner `.Wrela` Sim (W(F4) 0.6875 b/e + CoW) | 76.7% | 0.4601 | 2.64 | 1,572,214 |
 
 **Honest takeaway:**
 - **Inner Sim ON + Calibration ON** jumps 1-shot accuracy from **67.8%** (miscalibrated sim) and
   **75.6%** (direct FP32 policy) to **97.8%** (FP32 calibrator) and **93.3%** (Ternary 1.58 b/e +
-  Weyl-rounded CoW overlay), compiling each edited `.Wrela` inner simulator in-process in **2.70 ms**.
+  Weyl-rounded CoW overlay — updated strictly from raycast-only post-shot `eye_depth`/`eye_mat`
+  observations, zero `host_eval_metrics()` access!), compiling each edited `.Wrela` inner simulator
+  in-process in **2.64 ms**.
 - A **fixed miscalibrated simulator (67.8%) performs worse than no simulator at all (75.6%)** —
   confirming that calibration, not merely having a simulator, drives the gain.
 
@@ -49,79 +51,79 @@ inner `.Wrela` simulator untouched **83.3%** of the time (`95.8%` hit rate), whi
 systematic physics shifts (`EpistRMS = 1.390` vs `0.621`) and triggering inner-sim edits **83.3%**
 of the time.
 
-## Stage 4 — Metacognition ("Pulling Back the Curtain") on Self-Perturbations
+## Stage 4 — Metacognition ("Pulling Back the Curtain") on Self-Perturbations (Strict Indirect Telemetry)
 
 Hidden self-perturbations per episode: `motor_yaw_bias ∈ [-3600, +3600]` BAM (`±20°`),
 `cam_yaw_offset ∈ [-2400, +2400]` BAM (`±13°`), `motor_speed_scale ∈ [0.78×, 1.22×]`,
 and `tick_budget_override ∈ {2, 3, 6, 8}`.
 
+**Zero scalar shortcut leaks:** `CurtainTelemetry` exposes **NO** ground-truth perturbation or
+physics scalars (`motor_yaw_bias`, `cam_yaw_offset`, `speed_scale`, `gravity`, `wind`, `restitution`
+removed). Curtain ON exposes **only** indirect host telemetry: the 16×12 third-person mirror camera
+rays (rendering the agent body, aim turret beacon with elevation encoding launcher charge, and eye
+camera visor beacon), `tick_budget_remaining`, `outer_tick`, `outer_state_hash`, and raycast-derived
+sim residual.
+
 | Model | Curtain | 1-Shot Hit % | Mean Err (m) | Avg Ticks | Budget OK % |
 |---|---|---:|---:|---:|---:|
-| FP32 Baseline (44→32→6) | **ON** | **83.3%** | **0.4046** | 4.40 | **100.0%** |
-| FP32 Baseline (44→32→6) | OFF | 37.8% | 0.9815 | 6.00 | 56.7% |
-| FP32 Baseline (44→32→6) | SCRAMBLED | 22.2% | 1.3779 | 6.00 | 56.7% |
-| **WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive)** | **ON** | **86.7%** | **0.4042** | 4.40 | **100.0%** |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive) | OFF | 40.0% | 0.9438 | 5.93 | 56.7% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive) | SCRAMBLED | 31.1% | 1.1517 | 5.94 | 56.7% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | **ON** | **66.7%** | **0.6366** | 4.37 | **100.0%** |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | OFF | 35.6% | 1.0359 | 5.98 | 56.7% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | SCRAMBLED | 27.8% | 1.1752 | 5.98 | 56.7% |
+| FP32 Baseline (44→32→6) | **ON** | **70.0%** | **0.5728** | 4.40 | **100.0%** |
+| FP32 Baseline (44→32→6) | OFF | 38.9% | 1.0981 | 6.00 | 56.7% |
+| FP32 Baseline (44→32→6) | SCRAMBLED | 22.2% | 1.5004 | 4.93 | 60.0% |
+| **WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive)** | **ON** | **74.4%** | **0.5476** | 4.40 | **100.0%** |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive) | OFF | 40.0% | 0.9929 | 5.99 | 56.7% |
+| WrelaCustom Ternary (1.58 b/e + VecSD + Adaptive) | SCRAMBLED | 28.9% | 1.4376 | 4.93 | 60.0% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | **ON** | **43.3%** | **0.9125** | 4.38 | **100.0%** |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | OFF | 26.7% | 1.1325 | 6.00 | 56.7% |
+| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adaptive) | SCRAMBLED | 24.4% | 1.4022 | 4.91 | 60.0% |
 
-**Honest takeaway:** Turning the Curtain **OFF** or **SCRAMBLED** collapses performance by
-**45–61 percentage points** on FP32 and Ternary (and **31–39 points** on `W(F4)`), and drops
-tick-budget compliance from **100.0% → 56.7%**. Notably, `WrelaCustom Ternary (1.58 b/e + VecSD)`
-matches/slightly edges the FP32 baseline (`86.7%` vs `83.3%`, `0.4042 m` vs `0.4046 m`) at 20× lower
-weight bit-width.
+**Honest takeaway:** Even with **zero** ground-truth scalar shortcuts — inferring motor yaw drift,
+launcher charge scale, and camera offset strictly from 16×12 third-person mirror rays — Curtain ON
+lifts 1-shot accuracy by **+31.1 to +34.4 percentage points** over OFF (`70.0% vs 38.9%` FP32;
+`74.4% vs 40.0%` Ternary) and **+45.5 to +47.8 pp** over SCRAMBLED, while raising tick-budget
+compliance from `56.7% → 100.0%`. At narrow width `H=32`, `W(F4)` drops honestly to `43.3%` once
+scalar shortcuts are removed (motivating the width-scaling study below).
 
 ## Milestone 4B — Frozen Integer `.Wrela` Policy Export & Bit-Exact Parity
 
 - **Exported model:** `W(F4) (0.6875 b/e)` trained Stage 4 policy (`44 → 32 → 6`, weight-tied
   recurrent ticks + bounded `VecSD` + `div_const` adaptive stopping).
-- **Compiled WASM binary:** `16,775 bytes` (`7,445 insns`), **`audit_0FP_0DIV_0IMP = true`**.
+- **Compiled WASM binary:** `16,773 bytes` (`7,440 insns`), **`audit_0FP_0DIV_0IMP = true`**.
 - **Parity across 30 held-out perturbed test episodes in Wasmtime:**
   - `max_abs_lsb_diff = 0` (**100% bit-exact Q16 integer parity**)
   - `tick_matches = 30 / 30`
 
-## Follow-Up Experiment — Asymmetric Risk-Averse Decision / Abstention Benchmark
+## Follow-Up Experiment — Asymmetric Risk-Averse Decision / Abstention Benchmark (Continuous Noise Sweep + Calibration)
 
 Strictly symmetric weight codebooks (`FP32`, `Ternary {-1,0,+1}`, `W(F4) 0.6875 b/e`); the `-2.0`
-loss aversion lives strictly in the decision/reward objective:
-- **Real-room irreversible hit:** `+1.0`
-- **Real-room irreversible miss:** `-2.0` (positive EV iff calibrated confidence $p > 2/3$)
-- **Inner `.Wrela` simulation rollout / calibration probe:** `-0.05`
-- **Abstain (`UNCERTAIN`):** `0.0`
+loss aversion lives strictly in the decision/reward objective (`+1` hit / `-2` miss / `-0.05` inner
+sim / `0` abstain; positive EV iff $p > 2/3$). Hardened **continuous noise sweep** $u \in [0, 1]$
+(`sensor_noise_q ∈ [0, 2200]`, `wind_gust_q ∈ [0, ±25.2 m/s²]`, `cam_jitter ∈ [0°, ±8.8°]`) smoothly
+spanning true hit rate from `95%` down through the $p = 2/3$ Bayes boundary (`65–68%`) to `45–61%`,
+plus overlapping `Epistemic Shift (u ≤ 0.35)` and exact **Brier score** & **10-bin ECE**:
 
-Paired A/B on identical held-out episodes & identical trained weights (`./target/release/wrela-bench 3 --risk-only`, `seeds = [101, 138, 175]`, disjoint train/test seeds, zero oracle leaks):
-
-| Model | Decision Mode | Regime | Net Utility | Selective Acc % | False Commit % | Abstain % | Inner Sim Use % |
-|---|---|---|---:|---:|---:|---:|---:|
-| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.349` | 79.2% | 20.8% | 0.0% | 52.8% |
-| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.601` | 47.2% | 52.8% | 0.0% | 34.7% |
-| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `+0.513` | 84.7% | 15.3% | 0.0% | 56.9% |
-| FP32 Baseline (32.0 b/e) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`+0.087`** | 70.4% | 29.6% | 0.0% | 48.1% |
-| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.496` | 84.5% | 15.3% | 1.4% | 63.9% |
-| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.090` | 60.0% | 16.7% | 58.3% | 13.9% |
-| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `+0.513` | 84.7% | 15.3% | 0.0% | 58.3% |
-| FP32 Baseline (32.0 b/e) | Risk-Averse (`+1/-2/-0.05/0`) | **ALL REGIMES (Mean)** | **`+0.306`** | **80.3%** | **15.7%** | 19.9% | 45.4% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.599` | 87.5% | 12.5% | 0.0% | 51.4% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.482` | 51.4% | 48.6% | 0.0% | 47.2% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `+0.474` | 83.3% | 16.7% | 0.0% | 51.4% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`+0.197`** | 74.1% | 25.9% | 0.0% | 50.0% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.609` | 88.6% | 11.1% | 2.8% | 59.7% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.020` | 64.3% | 6.9% | 80.6% | 12.5% |
-| WrelaCustom Ternary (1.58 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `+0.475` | 85.7% | 12.5% | 12.5% | 50.0% |
-| **WrelaCustom Ternary (1.58 b/e + VecSD + Adapt)** | **Risk-Averse (`+1/-2/-0.05/0`)** | **ALL REGIMES (Mean)** | **`+0.355`** | **85.0%** | **10.2%** | 31.9% | 40.7% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Clean Nominal | `+0.311` | 77.8% | 22.2% | 0.0% | 44.4% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | High Aleatoric Noise | `-0.435` | 52.8% | 47.2% | 0.0% | 36.1% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | Epistemic Physics Shift | `-0.354` | 55.6% | 44.4% | 0.0% | 41.7% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Neutral (`+1/0`) | **ALL REGIMES (Mean)** | **`-0.159`** | 62.0% | 38.0% | 0.0% | 40.7% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Clean Nominal | `+0.126` | 75.0% | 13.9% | 44.4% | 26.4% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | High Aleatoric Noise | `-0.128` | 41.7% | 9.7% | 83.3% | 6.9% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | Epistemic Physics Shift | `-0.083` | 62.2% | 19.4% | 48.6% | 26.4% |
-| WrelaCustom W(F4) (0.6875 b/e + VecSD + Adapt) | Risk-Averse (`+1/-2/-0.05/0`) | **ALL REGIMES (Mean)** | **`-0.028`** | 65.2% | **14.4%** | 58.8% | 19.9% |
+| Model | Decision Mode | Stratum | NetUtil | SelAcc% | FComm% | Abst% | Sim% | pHit% | Brier | ECE |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| FP32 (32.0 b/e) | Risk-Neutral | Sweep Low `[0.00–0.20]` | `+0.674` | 90.0% | 10.0% | 0.0% | 51.7% | 93.3% | 0.103 | 0.084 |
+| FP32 (32.0 b/e) | Risk-Neutral | Boundary `[0.45–0.70]` | `-0.074` | 65.0% | 35.0% | 0.0% | 48.3% | 65.0% | 0.206 | 0.106 |
+| FP32 (32.0 b/e) | Risk-Neutral | Sweep High `[0.70–1.00]` | `-0.267` | 58.3% | 41.7% | 0.0% | 33.3% | 51.7% | 0.300 | 0.220 |
+| FP32 (32.0 b/e) | Risk-Neutral | **ALL CONTINUOUS (Mean)** | **`+0.146`** | 72.3% | 27.7% | 0.0% | 48.3% | 74.7% | 0.230 | 0.155 |
+| FP32 (32.0 b/e) | Risk-Averse | Sweep Low `[0.00–0.20]` | `+0.668` | 91.2% | 8.3% | 5.0% | 63.3% | 93.3% | 0.103 | 0.084 |
+| FP32 (32.0 b/e) | Risk-Averse | Boundary `[0.45–0.70]` | **`+0.165`** | 75.0% | 18.3% | 26.7% | 36.7% | 65.0% | 0.206 | 0.106 |
+| FP32 (32.0 b/e) | Risk-Averse | Sweep High `[0.70–1.00]` | `-0.026` | 65.5% | 16.7% | 51.7% | 18.3% | 51.7% | 0.300 | 0.220 |
+| FP32 (32.0 b/e) | Risk-Averse | **ALL CONTINUOUS (Mean)** | **`+0.169`** | 75.0% | 19.0% | 24.0% | 42.0% | 74.7% | 0.230 | 0.155 |
+| Ternary (1.58 b/e) | Risk-Neutral | Sweep Low `[0.00–0.20]` | `+0.731` | 91.7% | 8.3% | 0.0% | 38.3% | 95.0% | 0.091 | 0.078 |
+| Ternary (1.58 b/e) | Risk-Neutral | Boundary `[0.45–0.70]` | `+0.032` | 68.3% | 31.7% | 0.0% | 36.7% | 68.3% | 0.204 | 0.101 |
+| Ternary (1.58 b/e) | Risk-Neutral | Sweep High `[0.70–1.00]` | `-0.119` | 63.3% | 36.7% | 0.0% | 38.3% | 61.7% | 0.245 | 0.133 |
+| Ternary (1.58 b/e) | Risk-Neutral | **ALL CONTINUOUS (Mean)** | **`+0.119`** | 71.3% | 28.7% | 0.0% | 42.7% | 73.0% | **0.200** | **0.067** |
+| Ternary (1.58 b/e) | Risk-Averse | Sweep Low `[0.00–0.20]` | `+0.697` | 94.2% | 5.0% | 13.3% | 40.0% | 95.0% | 0.091 | 0.078 |
+| Ternary (1.58 b/e) | Risk-Averse | Boundary `[0.45–0.70]` | **`+0.232`** | **79.5%** | 13.3% | 35.0% | 35.0% | 68.3% | 0.204 | 0.101 |
+| Ternary (1.58 b/e) | Risk-Averse | Sweep High `[0.70–1.00]` | **`+0.137`** | 76.7% | 11.7% | 50.0% | 25.0% | 61.7% | 0.245 | 0.133 |
+| **Ternary (1.58 b/e)** | **Risk-Averse** | **ALL CONTINUOUS (Mean)** | **`+0.244`** | **79.3%** | **14.3%** | 30.7% | 38.0% | 73.0% | **0.200** | **0.067** |
+| W(F4) (0.6875 b/e) | Risk-Neutral | **ALL CONTINUOUS (Mean)** | `-0.159` | 62.0% | 38.0% | 0.0% | 37.7% | 60.3% | 0.235 | **0.062** |
+| W(F4) (0.6875 b/e) | Risk-Averse | **ALL CONTINUOUS (Mean)** | **`-0.029`** | 66.1% | 20.7% | 39.0% | 37.0% | 60.3% | 0.235 | **0.062** |
 
 **Honest takeaways:**
-- Risk-averse abstention raises overall net utility across **all three architectures**: FP32 (`+0.087 → +0.306`, **3.5×**), Ternary (`+0.197 → +0.355`, highest overall), and `W(F4)` (`-0.159 → -0.028`, cutting losses by 82%).
-- Under irreducible `High Aleatoric Noise` (true $p_{\text{hit}} \approx 47\text{–}53\% < 2/3$), Risk-Neutral suffers severe negative utility (`-0.601` / `-0.482` / `-0.435`), whereas Risk-Averse detects ray-space jitter, abstains `58–83%` of the time, avoids wasted inner-sim calls (`47.2% → 12.5%` on Ternary), and cuts catastrophic false commits from `47–53%` down to `6.9–16.7%`.
-- Under recoverable `Clean Nominal` & `Epistemic Physics Shift` regimes, Risk-Averse increases inner `.Wrela` verification (`52.8% → 63.9%` on FP32 Clean; `51.4% → 59.7%` on Ternary Clean), raising selective commit accuracy to **80.3% (FP32)** and **85.0% (Ternary)**.
+- On the hardened continuous noise sweep (zero 30× cliff), **Ternary (1.58 b/e)** achieves the **best probability calibration** (`Brier = 0.200`, `ECE = 0.067` vs. FP32 `Brier = 0.230`, `ECE = 0.155`) and highest net utility (`+0.244` vs. `+0.119` Risk-Neutral, **2.05× higher**), turning the hardest Bayes-boundary band `[0.45–0.70]` from `+0.032 → +0.232` and `Sweep High` from `-0.119 → +0.137` while halving false commits (`28.7% → 14.3%`).
+- FP32's weaker calibration (`ECE = 0.155`, `0.299` under Epistemic Shift) explains why its Risk-Averse lift is more modest (`+0.146 → +0.169`), though it still flips the Bayes boundary from `-0.074 → +0.165` and slashes `Sweep High` losses from `-0.267 → -0.026`.
+- `W(F4)` is remarkably well-calibrated (`ECE = 0.062`) and cuts losses by **82%** (`-0.159 → -0.029`), confirming calibration holds even at `0.6875 b/e` when `H=32` policy accuracy lags.
 

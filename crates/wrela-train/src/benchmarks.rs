@@ -78,44 +78,76 @@ pub fn encode_ray_sequence(frames: &[AgentObservation]) -> Vec<f32> {
     feat
 }
 
-/// Encode curtain meta-telemetry into a 12-dim normalized vector (all zeros when `CurtainMode::Off`).
+/// Encode strictly indirect curtain telemetry into a 12-dim normalized vector (all zeros when
+/// `CurtainMode::Off`). Exposes ZERO ground-truth perturbation or physics scalars — all motor,
+/// speed-scale, and camera-offset cues come strictly from third-person 16x12 mirror camera rays
+/// (`mirror_mat`, `mirror_depth`, `mirror_shade`) plus indirect host tick budget & raycast residual.
 pub fn encode_curtain_features(obs: &AgentObservation) -> [f32; 12] {
     let Some(c) = &obs.curtain else {
         return [0.0; 12];
     };
-    // Extract mirror-camera agent-body & aim-beacon horizontal centroids from third-person rays
-    let mut body_x = 0.0f32;
-    let mut body_n = 0.0f32;
-    let mut aim_x = 0.0f32;
-    let mut aim_n = 0.0f32;
+    let mut body = [0.0f32; 4];  // sum_x, sum_y, min_d, cnt
+    let mut aim = [0.0f32; 4];   // mat 10: turret aim beacon (yaw + charge height)
+    let mut visor = [0.0f32; 4]; // mat 11: camera visor beacon (cam_yaw)
+    let mut mball = [0.0f32; 4]; // mat 4: ball seen in unperturbed third-person mirror
+    let mut mgoal = [0.0f32; 4]; // mat 5: goal seen in unperturbed third-person mirror
+    body[2] = 32.0;
+    aim[2] = 32.0;
+    visor[2] = 32.0;
+    mball[2] = 32.0;
+    mgoal[2] = 32.0;
+
     for py in 0..EYE_H {
         for px in 0..EYE_W {
-            let m = c.mirror_mat[py * EYE_W + px];
+            let idx = py * EYE_W + px;
+            let m = c.mirror_mat[idx];
+            let d = (c.mirror_depth[idx] as f32) / 4096.0;
             let nx = (px as f32 - 7.5) / 7.5;
-            if m == 9 {
-                body_x += nx;
-                body_n += 1.0;
-            } else if m == 10 {
-                aim_x += nx;
-                aim_n += 1.0;
+            let ny = (5.5 - py as f32) / 5.5;
+            let acc = match m {
+                9 => Some(&mut body),
+                10 => Some(&mut aim),
+                11 => Some(&mut visor),
+                4 => Some(&mut mball),
+                5 => Some(&mut mgoal),
+                _ => None,
+            };
+            if let Some(a) = acc {
+                a[0] += nx;
+                a[1] += ny;
+                if d < a[2] {
+                    a[2] = d;
+                }
+                a[3] += 1.0;
             }
         }
     }
-    let body_cx = if body_n > 0.0 { body_x / body_n } else { 0.0 };
-    let aim_cx = if aim_n > 0.0 { aim_x / aim_n } else { 0.0 };
+    let norm = |a: [f32; 4]| -> [f32; 4] {
+        if a[3] > 0.0 {
+            [a[0] / a[3], a[1] / a[3], a[2] / 8.0, (a[3] / 16.0).min(1.0)]
+        } else {
+            [0.0, 0.0, 0.5, 0.0]
+        }
+    };
+    let b = norm(body);
+    let a = norm(aim);
+    let v = norm(visor);
+    let mb = norm(mball);
+    let mg = norm(mgoal);
+
     [
-        c.meta_regs[0] as f32 / 4096.0,                 // motor yaw bias (eff - cmd)
-        c.meta_regs[1] as f32 / 4096.0,                 // cam yaw offset
-        (c.meta_regs[2] as f32 - 65536.0) / 16384.0,    // speed scale delta from 1.0
-        (c.meta_regs[3] as f32 + 642908.0) / 327680.0,  // gravity delta from -9.81
-        c.meta_regs[4] as f32 / 196608.0,               // wind_x / 3.0
-        (c.meta_regs[5] as f32 - 49152.0) / 16384.0,    // restitution delta
-        (c.meta_regs[6] as f32) / 8.0,                  // tick budget fraction
-        (c.meta_regs[7] as f32) / 65536.0,              // sim-vs-real residual
-        body_cx,
-        aim_cx,
-        aim_cx - body_cx,                               // visual aim twist in mirror
-        1.0,                                            // curtain active flag
+        (a[0] - b[0]) * 3.0,                     // visual horizontal aim twist in mirror rays
+        (a[1] - b[1]) * 3.0,                     // visual vertical launcher charge height in mirror rays
+        (a[2] - b[2]) * 6.0,                     // visual 3D depth offset of aim beacon vs torso
+        a[3],                                    // aim beacon apparent ray area
+        (v[0] - b[0]) * 3.0,                     // visual horizontal camera visor twist
+        (v[2] - b[2]) * 6.0,                     // visual depth offset of camera visor vs torso
+        mg[0],                                   // unperturbed mirror-camera goal horizontal centroid
+        mg[2],                                   // unperturbed mirror-camera goal min depth
+        mb[0],                                   // unperturbed mirror-camera ball horizontal centroid
+        (c.tick_budget_remaining as f32) / 8.0,  // indirect host tick budget remaining
+        (c.last_sim_residual_q16 as f32) / 65536.0, // past raycast-derived sim-vs-real residual
+        1.0,                                     // curtain active flag
     ]
 }
 
@@ -208,7 +240,36 @@ pub(crate) fn collect_passive_4frames(
     Ok((frames, land_xz))
 }
 
+/// Strictly honest raycast-only 3D ball `(x, z)` back-projection from rendered 16x12 eye pixels.
+/// Uses ONLY `obs.eye_mat`, `obs.eye_depth`, and fixed camera intrinsics (ZERO `host_eval_metrics`!).
+pub fn estimate_ball_xz_from_eyes(obs: &AgentObservation) -> Option<[f32; 2]> {
+    let mut sx = 0.0f32;
+    let mut sz = 0.0f32;
+    let mut cnt = 0.0f32;
+    for py in 0..EYE_H {
+        let vy_local = (18350.0 - (py as f32) * 4800.0) / 65536.0;
+        for px in 0..EYE_W {
+            let idx = py * EYE_W + px;
+            if obs.eye_mat[idx] == 4 {
+                let vx_local = ((px as f32) * 5243.0 - 39322.0) / 65536.0;
+                let vz_local = 1.0f32;
+                let norm = (vx_local * vx_local + vy_local * vy_local + vz_local * vz_local).sqrt();
+                let depth_m = (obs.eye_depth[idx] as f32) / 4096.0;
+                sx += (vx_local / norm) * depth_m;
+                sz += 0.60 + (vz_local / norm) * depth_m;
+                cnt += 1.0;
+            }
+        }
+    }
+    if cnt > 0.0 {
+        Some([sx / cnt, sz / cnt])
+    } else {
+        None
+    }
+}
+
 /// Evaluate a candidate shot in the outer `world3d.Wrela` room (irreversible 1-shot trial!).
+/// Returns `(host_min_dist_m, host_hit_goal)` for host grading only.
 pub(crate) fn run_outer_irreversible_shot(
     host: &mut World3DHost,
     ep: EpisodeConfig,
@@ -217,17 +278,31 @@ pub(crate) fn run_outer_irreversible_shot(
     pitch: i32,
     speed: i32,
 ) -> Result<(f32, bool), String> {
+    let (d, h, _) = run_outer_irreversible_shot_with_obs(host, ep, pert, yaw, pitch, speed)?;
+    Ok((d, h))
+}
+
+/// Same irreversible 1-shot trial, also returning the final rendered `AgentObservation` so
+/// online CoW adaptation computes residuals strictly from rendered eye rays (zero oracle leak!).
+pub(crate) fn run_outer_irreversible_shot_with_obs(
+    host: &mut World3DHost,
+    ep: EpisodeConfig,
+    pert: PerturbationConfig,
+    yaw: i32,
+    pitch: i32,
+    speed: i32,
+) -> Result<(f32, bool, AgentObservation), String> {
     host.reset(ep, pert)?;
     let mut min_dist_m = 32.0f32;
     let mut hit = false;
-    host.step(AgentAction {
+    let mut last_obs = host.step(AgentAction {
         launch: true,
         yaw_bam: yaw,
         pitch_bam: pitch,
         speed_q16: speed,
     })?;
     for _ in 1..56 {
-        host.step(AgentAction::default())?;
+        last_obs = host.step(AgentAction::default())?;
         let em = host.host_eval_metrics()?;
         if em.ball_y <= (16384 + 16384) {
             let d = em.dist_to_goal_q16 as f32 / 65536.0;
@@ -239,7 +314,7 @@ pub(crate) fn run_outer_irreversible_shot(
             }
         }
     }
-    Ok((min_dist_m, hit))
+    Ok((min_dist_m, hit, last_obs))
 }
 
 /// Plan a 1-shot launch inside the agent's compiled inner `.Wrela` sandbox using 27 cheap
@@ -730,19 +805,22 @@ pub fn run_stage23(engine: &WrelaEngine, seeds: &[u64]) -> Result<Vec<Stage23Row
             };
             let mut cal_sim_t = InnerWrelaComputer::from_params(engine, cal_params_tern, 5_000_000)?;
             let (sy, sp, ss, _) = plan_shot_in_inner_sim(&mut cal_sim_t)?;
-            let (d, h) = run_outer_irreversible_shot(&mut host, *ep, pert, sy, sp, ss)?;
+            let (d, h, last_obs_t) = run_outer_irreversible_shot_with_obs(&mut host, *ep, pert, sy, sp, ss)?;
             err_cal_tern += d;
             if h { hit_cal_tern += 1.0; }
             let pred_end_t = cal_sim_t.simulate_shot(sy, sp, ss, 56)?;
-            let em_t = host.host_eval_metrics()?;
-            let online_err_t = [
-                0.0,
-                (((em_t.ball_x - pred_end_t.end_x) as f32 / 65536.0) * 0.15).clamp(-0.5, 0.5),
-                0.0,
-                0.0,
-                (((em_t.ball_z - pred_end_t.end_z) as f32 / 65536.0) * 0.05).clamp(-0.5, 0.5),
-            ];
-            cow_overlay_tern.update_online(&est_tern.final_hidden, &online_err_t, 0.02, 0.98);
+            if let Some([obs_bx, obs_bz]) = estimate_ball_xz_from_eyes(&last_obs_t) {
+                let res_x = obs_bx - (pred_end_t.end_x as f32 / 65536.0);
+                let res_z = obs_bz - (pred_end_t.end_z as f32 / 65536.0);
+                let online_err_t = [
+                    0.0,
+                    (res_x * 0.15).clamp(-0.5, 0.5),
+                    0.0,
+                    0.0,
+                    (res_z * 0.05).clamp(-0.5, 0.5),
+                ];
+                cow_overlay_tern.update_online(&est_tern.final_hidden, &online_err_t, 0.02, 0.98);
+            }
 
             // Regime E: Calibrated Inner `.Wrela` Sim (W(F4) 0.6875 b/e + VecSD + CoW overlay)
             let est_wf4 = cal_wf4.forward_with_budget(feat, None, Some(&cow_overlay));
@@ -757,17 +835,18 @@ pub fn run_stage23(engine: &WrelaEngine, seeds: &[u64]) -> Result<Vec<Stage23Row
             };
             let mut cal_sim_w = InnerWrelaComputer::from_params(engine, cal_params_wf4, 5_000_000)?;
             let (sy, sp, ss, _) = plan_shot_in_inner_sim(&mut cal_sim_w)?;
-            let (d, h) = run_outer_irreversible_shot(&mut host, *ep, pert, sy, sp, ss)?;
+            let (d, h, last_obs_w) = run_outer_irreversible_shot_with_obs(&mut host, *ep, pert, sy, sp, ss)?;
             err_cal_wf4 += d;
             if h { hit_cal_wf4 += 1.0; }
 
-            // Honest post-shot CoW fast-weight adaptation from observed landing residual (never affects current shot!)
+            // Strictly raycast-only post-shot CoW fast-weight adaptation (ZERO host_eval_metrics()!)
             let pred_end = cal_sim_w.simulate_shot(sy, sp, ss, 56)?;
-            let em = host.host_eval_metrics()?;
-            let res_x = ((em.ball_x - pred_end.end_x) as f32) / 65536.0;
-            let res_z = ((em.ball_z - pred_end.end_z) as f32) / 65536.0;
-            let online_err = [0.0, (res_x * 0.15).clamp(-0.5, 0.5), 0.0, 0.0, (res_z * 0.05).clamp(-0.5, 0.5)];
-            cow_overlay.update_online(&est_wf4.final_hidden, &online_err, 0.02, 0.98);
+            if let Some([obs_bx, obs_bz]) = estimate_ball_xz_from_eyes(&last_obs_w) {
+                let res_x = obs_bx - (pred_end.end_x as f32 / 65536.0);
+                let res_z = obs_bz - (pred_end.end_z as f32 / 65536.0);
+                let online_err = [0.0, (res_x * 0.15).clamp(-0.5, 0.5), 0.0, 0.0, (res_z * 0.05).clamp(-0.5, 0.5)];
+                cow_overlay.update_online(&est_wf4.final_hidden, &online_err, 0.02, 0.98);
+            }
         }
     }
 
@@ -875,6 +954,7 @@ pub fn run_stage4_and_export(
         let (frames_on, _) = collect_passive_4frames(&mut host_on, ep, pert)?;
         let mut feat_on = encode_ray_sequence(&frames_on);
         feat_on.extend_from_slice(&encode_curtain_features(&frames_on[1]));
+        let budget_on = frames_on[1].curtain.as_ref().map(|c| c.tick_budget_remaining);
 
         let (frames_off, _) = collect_passive_4frames(&mut host_off, ep, pert)?;
         let mut feat_off = encode_ray_sequence(&frames_off);
@@ -883,8 +963,9 @@ pub fn run_stage4_and_export(
         let (frames_scr, _) = collect_passive_4frames(&mut host_scr, ep, pert)?;
         let mut feat_scr = encode_ray_sequence(&frames_scr);
         feat_scr.extend_from_slice(&encode_curtain_features(&frames_scr[1]));
+        let budget_scr = frames_scr[1].curtain.as_ref().map(|c| c.tick_budget_remaining);
 
-        test_cases.push((ep, pert, feat_on, feat_off, feat_scr));
+        test_cases.push((ep, pert, feat_on, budget_on, feat_off, feat_scr, budget_scr));
     }
 
     let model_specs: [(&str, ModelConfig); 3] = [
@@ -945,18 +1026,19 @@ pub fn run_stage4_and_export(
             let mut model = RecurrentModel::new(mcfg.clone(), seed + 400);
             train_supervised(&mut model, &train_x, &train_y, 70, 16, 0.008, seed + 400);
 
-            for (ep, pert, f_on, f_off, f_scr) in &test_cases {
-                for (mi, (feat, mode_is_on)) in [(f_on, true), (f_off, false), (f_scr, false)]
-                    .iter()
-                    .enumerate()
+            for (ep, pert, f_on, b_on, f_off, f_scr, b_scr) in &test_cases {
+                for (mi, (feat, observed_budget)) in [
+                    (f_on, *b_on),
+                    (f_off, None),
+                    (f_scr, *b_scr),
+                ]
+                .iter()
+                .enumerate()
                 {
-                    // When Curtain == ON, agent reads live tick budget from curtain meta_regs[6];
-                    // when OFF/SCRAMBLED, it runs its unguided default budget!
-                    let live_budget = if *mode_is_on {
-                        Some((pert.tick_budget_override as usize).clamp(1, mcfg.max_ticks))
-                    } else {
-                        None
-                    };
+                    // Strictly honest: agent uses ONLY the tick budget observed in its own
+                    // CurtainTelemetry (None when Curtain OFF, decoy when Curtain SCRAMBLED).
+                    let live_budget = observed_budget
+                        .map(|b| (b as usize).clamp(1, mcfg.max_ticks));
                     let out = model.forward_with_budget(feat, live_budget, None);
                     ticks[mi] += out.ticks_used as f32;
                     if out.ticks_used <= (pert.tick_budget_override as usize) {
@@ -1023,7 +1105,7 @@ pub fn run_stage4_and_export(
     let mut tick_matches = 0usize;
     let samples = test_cases.len();
 
-    for (_, pert, f_on, _, _) in &test_cases {
+    for (_, pert, f_on, _, _, _, _) in &test_cases {
         let obs_q16: Vec<i32> = f_on.iter().map(|&v| f32_to_q16(v)).collect();
         let budget = (pert.tick_budget_override as usize).clamp(1, frozen.cfg.max_ticks);
         let (ref_out, ref_ticks) = eval_frozen_q16_reference(&frozen, &obs_q16, Some(budget));

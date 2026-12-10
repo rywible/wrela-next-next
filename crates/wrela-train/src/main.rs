@@ -6,15 +6,15 @@ use wrela_train::benchmarks::run_full_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 
 fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
-    println!("\n--- Asymmetric Risk-Averse Decision / Abstention Benchmark (+1 Hit / -2 Miss / -0.05 Sim / 0 Abstain) ---");
+    println!("\n--- Asymmetric Risk-Averse Decision / Abstention Benchmark (+1 Hit / -2 Miss / -0.05 Sim / 0 Abstain, Continuous Sweep) ---");
     println!(
-        "{:<46} | {:<26} | {:<23} | {:>8} | {:>7} | {:>7} | {:>7} | {:>7}",
-        "Model", "Decision Mode", "Regime", "NetUtil", "SelAcc%", "FComm%", "Abst%", "SimUse%"
+        "{:<46} | {:<26} | {:<25} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>6} | {:>6} | {:>5}",
+        "Model", "Decision Mode", "Stratum", "NetUtil", "SelAcc%", "FComm%", "Abst%", "Sim%", "pHit%", "Brier", "ECE"
     );
-    println!("{}", "-".repeat(148));
+    println!("{}", "-".repeat(178));
     for r in &rep.rows {
         println!(
-            "{:<46} | {:<26} | {:<23} | {:>+8.3} | {:>6.1}% | {:>6.1}% | {:>6.1}% | {:>6.1}%",
+            "{:<46} | {:<26} | {:<25} | {:>+7.3} | {:>6.1}% | {:>6.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>6.3} | {:>5.3}",
             r.model_name,
             r.policy_mode,
             r.regime,
@@ -22,7 +22,10 @@ fn print_risk_report(rep: &wrela_train::risk_bench::RiskBenchReport) {
             r.selective_acc_pct,
             r.false_commit_rate_pct,
             r.abstain_rate_pct,
-            r.inner_sim_use_pct
+            r.inner_sim_use_pct,
+            r.emp_sim_hit_pct,
+            r.brier_score,
+            r.ece
         );
     }
 }

@@ -499,7 +499,8 @@ fn trace_ray(
         best_shade = 220;
     }
 
-    // 8. External mirror only: render agent's own body & true aim turret indicator!
+    // 8. External mirror only: render agent's own body, aim turret beacon (yaw + charge height),
+    //    and eye-camera visor beacon (cam_yaw) visually in 3D! Zero scalar shortcut leaks.
     if show_agent_body != 0 {
         let ta: i32 = ray_aabb_t(
             rox, roy, roz, idx, idy, idz,
@@ -510,22 +511,43 @@ fn trace_ray(
             best_mat = 9; // Agent body
             best_shade = 200;
         }
-        // Aim pointer sphere 0.6 m in front of agent along effective aim yaw!
+        // Aim turret beacon 1.05 m in front of agent along effective aim yaw;
+        // vertical elevation visibly reflects launcher power/speed scale!
         let eff_yaw: i32 = world_state[27];
-        let ax: i32 = q16_mul(39322, q14_to_q16(sin_c1_q14(eff_yaw)));
-        let az: i32 = AGENT_Z + q16_mul(39322, q14_to_q16(cos_c1_q14(eff_yaw)));
+        let spd_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
+        let ax: i32 = q16_mul(68813, q14_to_q16(sin_c1_q14(eff_yaw)));
+        let ay: i32 = max(26214, min(147456, 65536 + q16_mul(spd_scale - ONE, 131072)));
+        let az: i32 = AGENT_Z + q16_mul(68813, q14_to_q16(cos_c1_q14(eff_yaw)));
         let ocx: i32 = rox - ax;
-        let ocy: i32 = roy - 65536;
+        let ocy: i32 = roy - ay;
         let ocz: i32 = roz - az;
         let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
-        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 2048;
+        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 5138;
         let disc: i64 = ((b * b) >> 16) - c;
         if disc >= 0 {
             let t_aim: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
             if t_aim > 1024 && t_aim < best_t {
                 best_t = t_aim;
-                best_mat = 10; // Agent effective aim beacon (reveals motor bias in mirror!)
+                best_mat = 10; // Agent effective aim turret beacon
                 best_shade = 250;
+            }
+        }
+        // Eye-camera visor beacon 0.85 m in front of agent head along effective camera yaw!
+        let cam_yaw_vis: i32 = world_state[20] + perturb_cfg[1];
+        let vx_b: i32 = q16_mul(55706, q14_to_q16(sin_c1_q14(cam_yaw_vis)));
+        let vz_b: i32 = AGENT_Z + q16_mul(55706, q14_to_q16(cos_c1_q14(cam_yaw_vis)));
+        let vcx: i32 = rox - vx_b;
+        let vcy: i32 = roy - 111411; // 1.70 m head height
+        let vcz: i32 = roz - vz_b;
+        let vb: i64 = (i64(vcx) * i64(dx) + i64(vcy) * i64(dy) + i64(vcz) * i64(dz)) >> 16;
+        let vc: i64 = ((i64(vcx) * i64(vcx) + i64(vcy) * i64(vcy) + i64(vcz) * i64(vcz)) >> 16) - 3775;
+        let vdisc: i64 = ((vb * vb) >> 16) - vc;
+        if vdisc >= 0 {
+            let t_vis: i32 = i32((0 - vb) - isqrt64_exact(vdisc << 16));
+            if t_vis > 1024 && t_vis < best_t {
+                best_t = t_vis;
+                best_mat = 11; // Agent camera visor beacon
+                best_shade = 235;
             }
         }
     }
@@ -663,7 +685,7 @@ export fn render_mirror() -> i32 {
                 1,
                 &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
             );
-            if mat == 9 || mat == 10 {
+            if mat == 9 || mat == 10 || mat == 11 {
                 agent_rays += 1;
             }
             px += 1;

@@ -132,7 +132,8 @@ fn curtain_modes_causally_reflect_or_hide_self_perturbations() {
     let o_off = h_off.reset(ep, pert).unwrap();
     assert!(o_off.curtain.is_none());
 
-    // 2. Curtain ON -> exposes live mirror camera (seeing agent body) + exact causal outer meta_regs
+    // 2. Curtain ON -> exposes strictly indirect telemetry: third-person mirror rays +
+    //    tick_budget_remaining + outer_tick + outer_state_hash (ZERO ground-truth physics/perturbation scalars!)
     let mut h_on = World3DHost::new(&engine, CurtainMode::On).unwrap();
     h_on.reset(ep, pert).unwrap();
     let o_on = h_on
@@ -146,18 +147,39 @@ fn curtain_modes_causally_reflect_or_hide_self_perturbations() {
     let curt = o_on.curtain.expect("curtain must be present when ON");
     assert_eq!(curt.mirror_depth.len(), 192);
     assert!(
-        curt.mirror_mat.iter().any(|&m| m == 9 || m == 10),
-        "third-person mirror must see agent body or aim beacon"
+        curt.mirror_mat.iter().any(|&m| m == 9),
+        "third-person mirror must see agent body"
     );
-    assert_eq!(curt.meta_regs[0], 3200, "curtain must reflect true motor bias");
-    assert_eq!(curt.meta_regs[1], -2400, "curtain must reflect true cam offset");
-    assert_eq!(curt.meta_regs[2], 55706, "curtain must reflect true speed scale");
-    assert_eq!(curt.meta_regs[6], 3, "curtain must reflect tick budget crunch");
+    assert!(
+        curt.mirror_mat.iter().any(|&m| m == 10),
+        "third-person mirror must see aim turret beacon"
+    );
+    assert_eq!(curt.tick_budget_remaining, 3, "curtain must reflect tick budget crunch");
+    assert_eq!(curt.outer_tick, 1, "curtain must reflect outer tick");
 
-    // 3. Curtain SCRAMBLED -> present, same shape, but decorrelated from true perturbation
+    // Verify motor yaw drift visibly changes the third-person mirror rays (no scalar shortcut!)
+    let mut pert_flip = pert;
+    pert_flip.motor_yaw_bias_bam = -3200;
+    h_on.reset(ep, pert_flip).unwrap();
+    let o_flip = h_on
+        .step(AgentAction {
+            launch: false,
+            yaw_bam: 500,
+            pitch_bam: 0,
+            speed_q16: 0,
+        })
+        .unwrap();
+    let curt_flip = o_flip.curtain.unwrap();
+    assert_ne!(
+        curt_flip.mirror_mat, curt.mirror_mat,
+        "changing motor yaw bias must visibly shift the 3D aim beacon in mirror rays"
+    );
+
+    // 3. Curtain SCRAMBLED -> present, same shape, but decorrelated from true telemetry
     let mut h_scr = World3DHost::new(&engine, CurtainMode::Scrambled).unwrap();
     let o_scr = h_scr.reset(ep, pert).unwrap();
     let scr = o_scr.curtain.expect("scrambled curtain must be present");
     assert_eq!(scr.mirror_depth.len(), 192);
-    assert_ne!(scr.meta_regs, curt.meta_regs);
+    assert_ne!(scr.mirror_mat, curt.mirror_mat);
+    assert_ne!(scr.outer_state_hash, curt.outer_state_hash);
 }

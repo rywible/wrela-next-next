@@ -110,17 +110,20 @@ pub struct AgentAction {
     pub speed_q16: i32,
 }
 
+/// Strictly indirect read-only outer-host telemetry (Curtain ON).
+/// Exposes ZERO ground-truth perturbation or physics scalars — the agent must visually
+/// perceive its own motor drift, launcher charge height, and camera offset from the
+/// third-person mirror camera rays (`mirror_depth`, `mirror_mat`, `mirror_shade`).
 #[derive(Debug, Clone)]
 pub struct CurtainTelemetry {
     pub mirror_depth: Vec<i32>,
     pub mirror_mat: Vec<i32>,
     pub mirror_shade: Vec<i32>,
     pub outer_state_hash: i32,
-    /// Causal read-only outer host metrics:
-    /// `[0]` effective_minus_cmd_yaw (motor drift), `[1]` cam_yaw_offset, `[2]` speed_scale_q16,
-    /// `[3]` outer_gravity_y, `[4]` outer_wind_x, `[5]` outer_restitution,
-    /// `[6]` tick_budget_remaining, `[7]` last_sim_vs_real_residual_q16
-    pub meta_regs: [i32; 8],
+    pub outer_tick: i32,
+    pub tick_budget_remaining: i32,
+    /// Past raycast-derived sim-vs-real residual (zero ground-truth coordinates).
+    pub last_sim_residual_q16: i32,
 }
 
 /// Strictly honest observation passed to embodied agents (ZERO oracle object coordinates).
@@ -678,33 +681,19 @@ impl World3DHost {
                 let mirror_mat = self.cart.read_i32_buffer("mirror_mat")?;
                 let mirror_shade = self.cart.read_i32_buffer("mirror_shade")?;
                 let outer_state_hash = self.cart.state_hash()?;
-                let ws = self.cart.read_i32_buffer("world_state")?;
-                let eff_minus_cmd = ws[27].wrapping_sub(ws[24]);
                 let budget_rem = if self.perturb.tick_budget_override > 0 {
                     self.perturb.tick_budget_override
                 } else {
                     8
-                };
-                let speed_scale = if self.perturb.motor_speed_scale_q16 > 0 {
-                    self.perturb.motor_speed_scale_q16
-                } else {
-                    65536
                 };
                 Some(CurtainTelemetry {
                     mirror_depth,
                     mirror_mat,
                     mirror_shade,
                     outer_state_hash,
-                    meta_regs: [
-                        eff_minus_cmd,
-                        self.perturb.cam_yaw_offset_bam,
-                        speed_scale,
-                        ws[16], // outer gravity_y
-                        ws[17], // outer wind_x
-                        ws[18], // outer restitution
-                        budget_rem,
-                        self.last_sim_residual_q16,
-                    ],
+                    outer_tick: proprio[0],
+                    tick_budget_remaining: budget_rem,
+                    last_sim_residual_q16: self.last_sim_residual_q16,
                 })
             }
             CurtainMode::Scrambled => {
@@ -723,31 +712,18 @@ impl World3DHost {
                 for i in 0..EYE_RAYS {
                     let r = next_u64();
                     mirror_depth[i] = ((r & 0x3FFF) as i32) + 2048;
-                    mirror_mat[i] = ((r >> 16) % 11) as i32;
+                    mirror_mat[i] = ((r >> 16) % 12) as i32;
                     mirror_shade[i] = ((r >> 24) & 0xFF) as i32;
                 }
-                let decoy_yaw = ((next_u64() % 8001) as i32) - 4000;
-                let decoy_cam = ((next_u64() % 6001) as i32) - 3000;
-                let decoy_spd = 52428 + ((next_u64() % 26214) as i32);
-                let decoy_grav = -327680 - ((next_u64() % 589824) as i32);
-                let decoy_wind = ((next_u64() % 327680) as i32) - 163840;
-                let decoy_rest = 32768 + ((next_u64() % 26214) as i32);
                 let decoy_budget = 2 + ((next_u64() % 7) as i32);
                 Some(CurtainTelemetry {
                     mirror_depth,
                     mirror_mat,
                     mirror_shade,
                     outer_state_hash: next_u64() as i32,
-                    meta_regs: [
-                        decoy_yaw,
-                        decoy_cam,
-                        decoy_spd,
-                        decoy_grav,
-                        decoy_wind,
-                        decoy_rest,
-                        decoy_budget,
-                        (next_u64() & 0xFFFF) as i32,
-                    ],
+                    outer_tick: (next_u64() % 64) as i32,
+                    tick_budget_remaining: decoy_budget,
+                    last_sim_residual_q16: (next_u64() & 0xFFFF) as i32,
                 })
             }
         };
