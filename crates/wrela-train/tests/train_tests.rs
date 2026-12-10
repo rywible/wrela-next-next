@@ -370,3 +370,93 @@ fn simd128_frozen_patch_conv_matches_rust_q16_reference_bit_for_bit() {
         assert_eq!(wasm_out, ref_out, "PatchConv SIMD128 0-LSB mismatch on {i}");
     }
 }
+
+#[test]
+fn milestone12_compositional_grammars_audit_and_strict_unseen_holdout_are_valid() {
+    use wrela_train::wrela_synth::{
+        build_logic_train_test_split, build_phys_train_test_split, eval_logic_rpn_host,
+        lower_logic_rpn_to_wrela, lower_phys_tokens_to_wrela, WrelaSynthCache, LTOK_A, LTOK_AND,
+        LTOK_B, LTOK_NOT, PTOK_GRAV_HIGH, PTOK_GRAV_LOW, PTOK_WIND_NEG, PTOK_WIND_POS,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut cache = WrelaSynthCache::new();
+
+    // 1. Physics compositional split has 32 train + 10 strictly unseen 3-force combos, all auditing clean
+    let (tr_p, un_p) = build_phys_train_test_split();
+    assert_eq!(tr_p.len(), 32);
+    assert_eq!(un_p.len(), 10);
+    for c in &un_p {
+        let (s, f) = cache
+            .eval_phys_probes(&engine, &c.tokens, true)
+            .expect("unseen physics combo must compile & pass 0-FP/0-DIV/0-import audit");
+        assert!(s[7][2] > 1.0 && f[7][2] > 2.0);
+        let (vel, best_d) = cache
+            .plan_phys_throw(&engine, &c.tokens, 32768, (4.8 * 65536.0) as i32)
+            .expect("plan_phys_throw must succeed");
+        let (hit, dist_m, _) =
+            cache.exec_real_throw(&engine, &c.tokens, vel, 32768, (4.8 * 65536.0) as i32);
+        assert!(
+            hit,
+            "exact .Wrela planner must hit goal for {}: vel={vel:?} best_d_q16={best_d} real_dist_m={dist_m:.3}",
+            c.label
+        );
+    }
+    // Contradictory or empty physics token sequences must be rejected!
+    assert!(lower_phys_tokens_to_wrela(&[]).is_err());
+    assert!(lower_phys_tokens_to_wrela(&[PTOK_GRAV_LOW, PTOK_GRAV_HIGH]).is_err());
+    assert!(lower_phys_tokens_to_wrela(&[PTOK_WIND_POS, PTOK_WIND_NEG]).is_err());
+
+    // 2. Boolean RPN compositional split has 26 train + 10 unseen formulas (0 truth-table overlap!)
+    let (tr_l, un_l) = build_logic_train_test_split();
+    assert_eq!(tr_l.len(), 26);
+    assert_eq!(un_l.len(), 10);
+    for f in &un_l {
+        let tt_wasm = cache
+            .eval_logic_truth_table(&engine, &f.rpn, true)
+            .expect("unseen logic formula must compile & pass audit");
+        assert_eq!(tt_wasm, f.truth_table, "WASM logic output must match host RPN");
+        assert_eq!(eval_logic_rpn_host(&f.rpn).unwrap(), f.truth_table);
+    }
+    // Malformed RPN sequences (empty, stack underflow, leftover stack > 1) must be rejected!
+    assert!(lower_logic_rpn_to_wrela(&[]).is_err());
+    assert!(lower_logic_rpn_to_wrela(&[LTOK_A, LTOK_AND]).is_err());
+    assert!(lower_logic_rpn_to_wrela(&[LTOK_NOT]).is_err());
+    assert!(lower_logic_rpn_to_wrela(&[LTOK_A, LTOK_B]).is_err());
+}
+
+#[test]
+fn policy_gradient_bptt_drives_chosen_action_probability_up_under_positive_advantage() {
+    let cfg = ModelConfig {
+        in_dim: 8,
+        hidden_dim: 16,
+        out_dim: 5,
+        max_ticks: 3,
+        min_ticks: 1,
+        quant_mode: QuantMode::Ternary,
+        use_vecsd: true,
+        adaptive_ticks: false,
+        stop_delta_thresh: 0.02,
+    };
+    let mut model = RecurrentModel::new(cfg, 1234);
+    let x = [0.5f32, -0.4, 0.8, -0.2, 1.0, 0.0, -0.6, 0.3];
+    let p_before = {
+        let y = model.forward_with_budget(&x, None, None).y;
+        let max_l = y.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = y.iter().map(|&v| (v - max_l).exp()).collect();
+        exps[3] / exps.iter().sum::<f32>()
+    };
+    for _ in 0..25 {
+        let _ = model.train_policy_gradient_batch(&[&x[..]], &[3], &[1.5], 0.01, 0.02, 1e-4);
+    }
+    let p_after = {
+        let y = model.forward_with_budget(&x, None, None).y;
+        let max_l = y.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = y.iter().map(|&v| (v - max_l).exp()).collect();
+        exps[3] / exps.iter().sum::<f32>()
+    };
+    assert!(
+        p_after > p_before + 0.35,
+        "Ternary+VecSD policy gradient must raise positive-advantage action prob ({p_before:.3} -> {p_after:.3})"
+    );
+}

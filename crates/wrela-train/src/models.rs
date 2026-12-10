@@ -246,7 +246,7 @@ impl RecurrentModel {
         }
     }
 
-    fn effective_weights(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    pub fn effective_weights(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let h = self.cfg.hidden_dim;
         let (_, wi) = quantize_matrix(&self.w_in.data, h, self.cfg.in_dim, self.cfg.quant_mode);
         let (_, wr) = quantize_matrix(&self.w_rec.data, h, h, self.cfg.quant_mode);
@@ -555,5 +555,255 @@ impl RecurrentModel {
         }
 
         total_loss * inv_bs
+    }
+
+    /// Exact analytical Softmax Policy-Gradient + Entropy Regularization step through BPTT + STE.
+    ///
+    /// Objective per sample `i`:
+    ///   `L_i = -advantage_i * log softmax(y_i)[action_i] - entropy_coef * H(softmax(y_i))`
+    ///
+    /// - When `advantage_i = +1.0` and `entropy_coef = 0.0`, this is exact supervised cross-entropy.
+    /// - When `advantage_i = (R_i - mean(R)) / (std(R) + eps)` from online GRPO rollouts, this is
+    ///   exact group-relative policy optimization through FP32, Ternary (`1.58 b/e`), or `W(F4)` STE!
+    /// Returns `(mean_loss, mean_entropy)`.
+    pub fn train_policy_gradient_batch(
+        &mut self,
+        xs: &[&[f32]],
+        actions: &[usize],
+        advantages: &[f32],
+        entropy_coef: f32,
+        lr: f32,
+        weight_decay: f32,
+    ) -> (f32, f32) {
+        assert_eq!(xs.len(), actions.len());
+        assert_eq!(xs.len(), advantages.len());
+        if xs.is_empty() {
+            return (0.0, 0.0);
+        }
+        let bs = xs.len();
+        let h = self.cfg.hidden_dim;
+        let d_in = self.cfg.in_dim;
+        let d_out = self.cfg.out_dim;
+        let max_t = self.cfg.max_ticks;
+        let use_tanh = self.cfg.quant_mode == QuantMode::Fp32 && !self.cfg.use_vecsd;
+
+        let (wi, wr, wo) = self.effective_weights();
+        let inv_bs = 1.0 / (bs as f32);
+        let b_in_ref = &self.b_in.data;
+        let b_out_ref = &self.b_out.data;
+        let g_sd_ref = &self.g_sd.data;
+        let use_vecsd = self.cfg.use_vecsd;
+
+        let compute_sample_grad = |x: &[f32], act: usize, adv: f32| -> (
+            f32,
+            f32,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+        ) {
+            let mut s_wi = vec![0.0f32; h * d_in];
+            let mut s_bi = vec![0.0f32; h];
+            let mut s_wr = vec![0.0f32; h * h];
+            let mut s_wo = vec![0.0f32; d_out * h];
+            let mut s_bo = vec![0.0f32; d_out];
+            let mut s_sd = vec![0.0f32; h];
+
+            let mut in_proj = vec![0.0f32; h];
+            for r in 0..h {
+                let mut sum = b_in_ref[r];
+                let row = &wi[r * d_in..(r + 1) * d_in];
+                for c in 0..d_in {
+                    sum += row[c] * x[c];
+                }
+                in_proj[r] = sum;
+            }
+
+            let mut hs: Vec<Vec<f32>> = Vec::with_capacity(max_t + 1);
+            let mut pres: Vec<Vec<f32>> = Vec::with_capacity(max_t);
+            hs.push(vec![0.0f32; h]);
+
+            for t in 0..max_t {
+                let mut pre = vec![0.0f32; h];
+                let mut nxt = vec![0.0f32; h];
+                let h_cur = &hs[t];
+                for r in 0..h {
+                    let mut u = in_proj[r];
+                    let row = &wr[r * h..(r + 1) * h];
+                    for c in 0..h {
+                        u += row[c] * h_cur[c];
+                    }
+                    if use_vecsd && t > 0 {
+                        let sd = (h_cur[r] - hs[t - 1][r]).clamp(-1.0, 1.0);
+                        u += g_sd_ref[r].clamp(-1.0, 1.0) * sd;
+                    }
+                    pre[r] = u;
+                    nxt[r] = if use_tanh { u.tanh() } else { hard_tanh(u) };
+                }
+                pres.push(pre);
+                hs.push(nxt);
+            }
+
+            let h_final = &hs[max_t];
+            let mut logits = vec![0.0f32; d_out];
+            let mut max_l = f32::NEG_INFINITY;
+            for r in 0..d_out {
+                let mut pred = b_out_ref[r];
+                let row = &wo[r * h..(r + 1) * h];
+                for c in 0..h {
+                    pred += row[c] * h_final[c];
+                }
+                logits[r] = pred;
+                if pred > max_l {
+                    max_l = pred;
+                }
+            }
+
+            let mut sum_exp = 0.0f32;
+            let mut probs = vec![0.0f32; d_out];
+            for r in 0..d_out {
+                let e = (logits[r] - max_l).exp();
+                probs[r] = e;
+                sum_exp += e;
+            }
+            let log_z = max_l + sum_exp.ln();
+            let mut ent = 0.0f32;
+            let mut log_p = vec![0.0f32; d_out];
+            for r in 0..d_out {
+                probs[r] /= sum_exp;
+                log_p[r] = logits[r] - log_z;
+                ent -= probs[r] * log_p[r];
+            }
+            let s_loss = -adv * log_p[act] - entropy_coef * ent;
+
+            let mut dy = vec![0.0f32; d_out];
+            for r in 0..d_out {
+                let ind = if r == act { 1.0 } else { 0.0 };
+                let g_pg = adv * (probs[r] - ind);
+                let g_ent = entropy_coef * probs[r] * (log_p[r] + ent);
+                dy[r] = (g_pg + g_ent) * inv_bs;
+                s_bo[r] += dy[r];
+                let gw_row = &mut s_wo[r * h..(r + 1) * h];
+                for c in 0..h {
+                    gw_row[c] += dy[r] * h_final[c];
+                }
+            }
+
+            let mut dh_cur = vec![0.0f32; h];
+            for r in 0..d_out {
+                let row = &wo[r * h..(r + 1) * h];
+                for c in 0..h {
+                    dh_cur[c] += dy[r] * row[c];
+                }
+            }
+            let mut dh_prev_extra = vec![0.0f32; h];
+            let mut d_in_proj = vec![0.0f32; h];
+
+            for t in (0..max_t).rev() {
+                let pre = &pres[t];
+                let h_in = &hs[t];
+                let mut du = vec![0.0f32; h];
+                for r in 0..h {
+                    let act_d = if use_tanh {
+                        let a = hs[t + 1][r];
+                        1.0 - a * a
+                    } else {
+                        hard_tanh_deriv(pre[r])
+                    };
+                    du[r] = dh_cur[r] * act_d;
+                    d_in_proj[r] += du[r];
+                }
+
+                let mut dh_next = dh_prev_extra;
+                dh_prev_extra = vec![0.0f32; h];
+
+                for r in 0..h {
+                    let dur = du[r];
+                    if dur == 0.0 {
+                        continue;
+                    }
+                    let gwr_row = &mut s_wr[r * h..(r + 1) * h];
+                    let wr_row = &wr[r * h..(r + 1) * h];
+                    for c in 0..h {
+                        gwr_row[c] += dur * h_in[c];
+                        dh_next[c] += dur * wr_row[c];
+                    }
+                    if use_vecsd && t > 0 {
+                        let diff = h_in[r] - hs[t - 1][r];
+                        let sd = diff.clamp(-1.0, 1.0);
+                        s_sd[r] += dur * sd;
+                        if diff > -1.0 && diff < 1.0 {
+                            let gain = g_sd_ref[r].clamp(-1.0, 1.0);
+                            dh_next[r] += dur * gain;
+                            dh_prev_extra[r] -= dur * gain;
+                        }
+                    }
+                }
+                dh_cur = dh_next;
+            }
+
+            for r in 0..h {
+                let d = d_in_proj[r];
+                s_bi[r] += d;
+                let gwi_row = &mut s_wi[r * d_in..(r + 1) * d_in];
+                for c in 0..d_in {
+                    gwi_row[c] += d * x[c];
+                }
+            }
+            (s_loss, ent, s_wi, s_bi, s_wr, s_wo, s_bo, s_sd)
+        };
+
+        let mut g_wi = vec![0.0f32; h * d_in];
+        let mut g_bi = vec![0.0f32; h];
+        let mut g_wr = vec![0.0f32; h * h];
+        let mut g_wo = vec![0.0f32; d_out * h];
+        let mut g_bo = vec![0.0f32; d_out];
+        let mut g_sd = vec![0.0f32; h];
+        let mut total_loss = 0.0f32;
+        let mut total_ent = 0.0f32;
+
+        if h >= 64 && bs >= 8 {
+            let per_sample: Vec<_> = (0..bs)
+                .into_par_iter()
+                .map(|i| compute_sample_grad(xs[i], actions[i], advantages[i]))
+                .collect();
+            for (sl, se, swi, sbi, swr, swo, sbo, ssd) in per_sample {
+                total_loss += sl;
+                total_ent += se;
+                for i in 0..g_wi.len() { g_wi[i] += swi[i]; }
+                for i in 0..g_bi.len() { g_bi[i] += sbi[i]; }
+                for i in 0..g_wr.len() { g_wr[i] += swr[i]; }
+                for i in 0..g_wo.len() { g_wo[i] += swo[i]; }
+                for i in 0..g_bo.len() { g_bo[i] += sbo[i]; }
+                for i in 0..g_sd.len() { g_sd[i] += ssd[i]; }
+            }
+        } else {
+            for i in 0..bs {
+                let (sl, se, swi, sbi, swr, swo, sbo, ssd) =
+                    compute_sample_grad(xs[i], actions[i], advantages[i]);
+                total_loss += sl;
+                total_ent += se;
+                for j in 0..g_wi.len() { g_wi[j] += swi[j]; }
+                for j in 0..g_bi.len() { g_bi[j] += sbi[j]; }
+                for j in 0..g_wr.len() { g_wr[j] += swr[j]; }
+                for j in 0..g_wo.len() { g_wo[j] += swo[j]; }
+                for j in 0..g_bo.len() { g_bo[j] += sbo[j]; }
+                for j in 0..g_sd.len() { g_sd[j] += ssd[j]; }
+            }
+        }
+
+        self.step_count += 1;
+        self.w_in.step(&g_wi, lr, self.step_count, weight_decay);
+        self.b_in.step(&g_bi, lr, self.step_count, 0.0);
+        self.w_rec.step(&g_wr, lr, self.step_count, weight_decay);
+        self.w_out.step(&g_wo, lr, self.step_count, weight_decay);
+        self.b_out.step(&g_bo, lr, self.step_count, 0.0);
+        if self.cfg.use_vecsd {
+            self.g_sd.step(&g_sd, lr, self.step_count, 0.0);
+        }
+
+        (total_loss * inv_bs, total_ent * inv_bs)
     }
 }

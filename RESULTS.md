@@ -571,6 +571,49 @@ All models evaluate 3 real compiled `.Wrela` inner-sim tiers (`Tier 0` Minimal B
   - `renders/m11_rich_world/02_diffusion_around_wall.png` — side-by-side `16×4×16` integer `diff_heat` and `diff_smell` `y=0` heatmaps wrapping through the open LEFT doorway around the 0-flux impermeable gray wall, with pitch-dark cyan drone flight trajectory.
   - `renders/m11_rich_world/03_switches_and_door.png` — `48×32` fovea comparison of `A=1, B=0` (orange sliding door physically blocking ball under `A AND B`) vs `A=1, B=1` (door slides open, red ball rolls into green goal cup).
 
+---
+
+## Milestone 12 (Final Capstone) — Compositional `.Wrela` Synthesis + Zero-Label Online GRPO + Grounded Formal Logic + Self-Hosting WASM
+
+Built a pure-Rust autoregressive compositional `.Wrela` program synthesizer (`crates/wrela-train/src/wrela_synth.rs`) and Zero-Label Online GRPO trainer (`crates/wrela-train/src/milestone12_bench.rs` + exact analytical Softmax Policy-Gradient BPTT + STE in `RecurrentModel::train_policy_gradient_batch`) with **ZERO fixed 1-of-K law templates** and **ZERO supervised physics or formula labels** in the GRPO loops (`./target/release/wrela-bench 3 --milestone12`, 3 seeds):
+1. **Type-Level Zero-Label Isolation:**
+   - **Task 12A (`ZeroLabelPhysEpisode`):** GRPO receives ONLY noisy passive slow & fast visual probe trajectories (`D_obs = 16`, counter-based `fmix32` jitter) and a black-box `execute_throw(env_id, vel) -> bool` outcome — ZERO physics parameters, ZERO force IDs, ZERO target token strings! Every emitted token sequence is lowered to freestanding `.Wrela` code, compiled & mechanically audited live via `wrelac::compile_in_memory(..., run_audit: true)` (`0 FP / 0 DIV / 0 imports`), and executed in Wasmtime.
+   - **Strict Compositional Holdout (`32` train / `10` UNSEEN 3-force combinations):** All 9 atomic force primitives (`GRAV_LOW/STD/HIGH`, `WIND_POS/NEG`, `MAGNUS_POS/NEG`, `QUAD_DRAG`, `UPDRAFT`) appear in training, while 10 exact 3-force combinations are strictly held out (`assert!` zero overlap).
+   - **Task 12B (`ZeroLabelLogicEpisode`):** GRPO receives ONLY 6-of-8 physically probed switch rows (`observed_outcomes[i] = None` on the 2 unprobed rows!) and a time-invariant recursive RPN stack-automaton state (`obs`, partial `stack[-1]` residual, and empirical 2×2 `(stack[-2], stack[-1]) -> obs` contingency table strictly over the 6 observed rows) — ZERO target RPN formula strings and ZERO peeking at the 2 unprobed rows!
+   - **Strict Logic Holdout (`26` train / `10` UNSEEN `{A, B, C}` formulas):** Asserted 36 distinct truth tables (`0` overlap between train and unseen test!).
+
+### Task 12A — Zero-Shot Compositional `.Wrela` Physics Synthesis on 10 UNSEEN 3-Force Combinations (`+1` Hit / `-2` Miss or Fail / `0` Abstain, 3 Seeds = 90 Unseen Episodes)
+
+| Method | Compile+Audit OK % | Sensory Surprise MAE (m) | Exact Multi-Force % | 1-Shot Goal Hit % | Net Utility |
+|---|---:|---:|---:|---:|---:|
+| Fixed Single-Law Template (Baseline) | 100.0% | 0.463 | 0.0% | 44.4% | -0.667 |
+| **Zero-Label GRPO (FP32 Recurrent)** | **100.0%** | **0.050** | **74.4%** | **93.3%** | **+0.844** |
+| **Zero-Label GRPO (Ternary `1.58 b/e + VecSD`)** | **100.0%** | **0.109** | **63.3%** | **82.2%** | **+0.800** |
+| **Zero-Label GRPO (`W(F4) 0.688 b/e + VecSD`)** | **93.3%** | **0.236** | **30.0%** | **74.4%** | **+0.522** |
+| Supervised Oracle Ref (FP32 Recurrent) | 100.0% | 0.034 | 81.1% | 98.9% | +0.967 |
+| Supervised Oracle Ref (Ternary `1.58 b/e + VecSD`) | 100.0% | 0.095 | 65.6% | 86.7% | +0.844 |
+
+- **Self-Hosting Pure SIMD128 `.Wrela` WASM Export (1.58-bit Ternary Zero-Label GRPO Synthesizer):**
+  - **`2,032 B`** WASM code | **`2,848 B`** packed 2-bit tables | **`5.14 ms`** compile | **`audit_0FP_0DIV_0IMP = true`**
+  - **`max_abs_lsb_diff = 0`** across all `111` autoregressive token decoding steps (`SeqMatch = 100.0%`, `SynthCompOK = 100.0%` live uncached `wrelac --audit` pass on the synthesized `.Wrela` physics programs, `UnseenHit = 80.0%`)
+  - **1-Core Throughput:** **`288,199 tokens/s`** (`3.47 µs/token` — a compiled `.Wrela` WASM brain autoregressively synthesizing brand-new `.Wrela` WASM physics programs!).
+
+### Task 12B — Zero-Shot Grounded 3-Switch `{A, B, C}` Boolean Logic Synthesis on 10 UNSEEN Formulas (Zero-Label GRPO ONLY, 6-of-8 Probed, 3 Seeds = 60 Unseen Episodes)
+
+| Model | Decode Mode (Unmasked) | Compile+Audit OK % | Obs 6-Row Fit % | Unprobed 2-Row Acc % | Full 8/8 TT Exact % | Physical `world3d` Door Solve % |
+|---|---|---:|---:|---:|---:|---:|
+| FP32 Recurrent | Greedy Pass@1 | 86.7% | 73.3% | 41.7% | 6.7% | 71.7% |
+| **FP32 Recurrent** | **Self-Verified K=64** | **100.0%** | **88.3%** | **54.2%** | **11.7%** | **81.7%** |
+| Ternary `1.58 b/e + VecSD` | Greedy Pass@1 | 95.0% | 77.5% | 51.7% | 5.0% | 81.7% |
+| **Ternary `1.58 b/e + VecSD`** | **Self-Verified K=64** | **100.0%** | **88.9%** | **56.7%** | **18.3%** | **88.3%** |
+| `W(F4) 0.688 b/e + VecSD` | Greedy Pass@1 | 91.7% | 76.4% | 43.3% | 6.7% | 75.0% |
+| **`W(F4) 0.688 b/e + VecSD`** | **Self-Verified K=64** | **100.0%** | **90.0%** | **51.7%** | **16.7%** | **85.0%** |
+
+- **Visual Verification Stills (`renders/m12_capstone/`):**
+  - `renders/m12_capstone/01_zero_label_grpo_curves.png` — Zero-Label Online GRPO learning curves on the 10 UNSEEN 3-force worlds (`0% -> 80–96%` Unseen Goal Hit, Sensory Surprise MAE dropping `1.50 m -> 0.05 m` across FP32, Ternary `1.58 b/e`, and `W(F4) 0.688 b/e`) alongside an actual `wrelac --audit PASS` synthesized `.Wrela` physics program (`GRAV_LOW + WIND_POS + QUAD_DRAG`).
+  - `renders/m12_capstone/02_compositional_zeroshot_demos.png` — Left: top-down XZ trajectory on unseen `GRAV_LOW+WIND_POS+QUAD_DRAG` where Fixed Single-Law Template misses while Zero-Label GRPO's synthesized `.Wrela` sim hits dead-center; Right: unseen 3-switch formula `((A XOR B) AND C)` independently synthesized as commutative `((B XOR A) AND C)` (`8/8 EXACT` incl. both `UNPROBED` rows), lowered to `.Wrela` `door_open(a,b,c)`, and physically opening the `world3d.wasm` sliding door for a goal hit (`48×32` fovea).
+
+
 
 
 

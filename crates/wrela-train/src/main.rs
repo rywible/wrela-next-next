@@ -8,6 +8,7 @@ use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::milestone10_bench::run_milestone10_suite;
 use wrela_train::milestone11_bench::run_milestone11_suite;
+use wrela_train::milestone12_bench::run_milestone12_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
@@ -461,6 +462,66 @@ fn print_milestone11_report(rep: &wrela_train::milestone11_bench::Milestone11Rep
     println!("  visual verification stills saved to: renders/m11_rich_world/01_multibody_magnus_billiards.png, 02_diffusion_around_wall.png, 03_switches_and_door.png");
 }
 
+fn print_milestone12_report(rep: &wrela_train::milestone12_bench::Milestone12Report, n_seeds: usize) {
+    println!(
+        "\n=== MILESTONE 12 (CAPSTONE): COMPOSITIONAL .WRELA SYNTHESIS + ZERO-LABEL ONLINE GRPO + GROUNDED LOGIC ({n_seeds} SEEDS) ==="
+    );
+    println!("\n--- Task 12A: Zero-Shot Compositional .Wrela Physics Synthesis on 10 UNSEEN 3-Force Combinations (+1 Hit / -2 Miss or Fail / 0 Abstain) ---");
+    println!(
+        "{:<44} | {:>9} | {:>8} | {:>8} | {:>7} | {:>8}",
+        "Method", "CompOK %", "SurpMAE", "Exact %", "Hit %", "NetUtil"
+    );
+    println!("{}", "-".repeat(98));
+    for r in &rep.task12a_rows {
+        println!(
+            "{:<44} | {:>8.1}% | {:>7.3}m | {:>7.1}% | {:>6.1}% | {:>+8.3}",
+            r.method,
+            r.compile_audit_ok_pct,
+            r.surprise_mae_m,
+            r.exact_multiforce_pct,
+            r.goal_hit_pct,
+            r.net_utility
+        );
+    }
+    let w = &rep.self_host_wasm;
+    println!(
+        "  Self-Hosting Pure SIMD128 WASM (1.58-bit Ternary GRPO Synthesizer): wasm={} B | tables={} B | compile={:.2} ms | audit={} | steps={} | max_lsb={} | SeqMatch={:.1}% | SynthCompOK={:.1}% | UnseenHit={:.1}% | 1-core={:.0} tokens/s",
+        w.wasm_bytes,
+        w.table_bytes,
+        w.compile_ms,
+        w.audit_0fp_0div_0imp,
+        w.decode_steps_checked,
+        w.max_abs_lsb_diff,
+        w.exact_seq_match_pct,
+        w.synth_compile_audit_pct,
+        w.unseen_goal_hit_pct,
+        w.tokens_per_sec_1core
+    );
+
+    println!("\n--- Task 12B: Zero-Shot Grounded 3-Switch {{A,B,C}} Boolean Logic Synthesis on 10 UNSEEN Formulas (Zero-Label GRPO ONLY, 6-of-8 Probed) ---");
+    println!(
+        "{:<24} | {:<18} | {:>9} | {:>8} | {:>9} | {:>8} | {:>9}",
+        "Model", "Decode Mode", "CompOK %", "Obs6 %", "Unprb2 %", "TT8/8 %", "DoorSlv%"
+    );
+    println!("{}", "-".repeat(100));
+    for r in &rep.task12b_rows {
+        println!(
+            "{:<24} | {:<18} | {:>8.1}% | {:>7.1}% | {:>8.1}% | {:>7.1}% | {:>8.1}%",
+            r.model_name,
+            r.decode_mode,
+            r.compile_audit_ok_pct,
+            r.obs_probe_fit_pct,
+            r.unprobed_row_acc_pct,
+            r.full_tt_exact_pct,
+            r.phys_door_solve_pct
+        );
+    }
+    println!(
+        "  visual verification stills saved to: {}",
+        rep.visual_paths.join(", ")
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -474,6 +535,7 @@ fn main() {
     let milestone9_only = args.iter().any(|a| a == "--milestone9");
     let milestone10_only = args.iter().any(|a| a == "--milestone10");
     let milestone11_only = args.iter().any(|a| a == "--milestone11");
+    let milestone12_only = args.iter().any(|a| a == "--milestone12");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -484,7 +546,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -565,6 +627,10 @@ fn main() {
                 process::exit(1);
             });
             print_milestone11_report(&m11);
+        }
+        if milestone12_only {
+            let m12 = run_milestone12_suite(&engine, n_seeds);
+            print_milestone12_report(&m12, n_seeds);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {
