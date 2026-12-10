@@ -12,6 +12,7 @@ use wrela_train::milestone12_bench::run_milestone12_suite;
 use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::phase2_scale_bench::run_phase2a_suite;
 use wrela_train::phase2b_grpo_bench::run_phase2b_suite;
+use wrela_train::phase3a_wrelaverse_bench::run_phase3a_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -643,6 +644,34 @@ fn print_phase2b_report(rep: &wrela_train::phase2b_grpo_bench::Phase2BReport) {
     println!("  Phase 2B scaling & Pareto dashboard saved to: {}", rep.dashboard_png);
 }
 
+fn print_phase3a_report(rep: &wrela_train::phase3a_wrelaverse_bench::Phase3AReport) {
+    println!("\n=== PHASE 3A: WRELAVERSE OPEN-ENDED COMPOSITIONAL PHYSICS COMPILER ({} UNIVERSES) ===", rep.num_universes);
+    println!(
+        "  Audit Pass (0 FP / 0 DIV / 0 imports): {:.1}% | Structurally Solvable: {:.1}%",
+        rep.audit_pass_pct, rep.solvable_pct
+    );
+    println!(
+        "  Compile Latency: median={:.2} ms | P95={:.2} ms | WASM Size: median={} B (max {} B, median {} insns)",
+        rep.median_compile_ms, rep.p95_compile_ms, rep.median_wasm_bytes, rep.max_wasm_bytes, rep.median_wasm_insns
+    );
+    println!(
+        "  Pure-WASM Physics Throughput (Unmetered Wasmtime): 1-core={:.0} ticks/s | {}-core={:.0} ticks/s",
+        rep.ticks_per_sec_1core, rep.num_threads, rep.ticks_per_sec_multicore
+    );
+    let c = &rep.coverage;
+    println!("  Causal-Feature Coverage across {} procedural universes:", rep.num_universes);
+    println!(
+        "    3-Room={:.1}% | Fire={:.1}% | Water/Ice={:.1}% | Glass={:.1}% | MagCharge={:.1}% | Mirror={:.1}% | Curtain={:.1}%",
+        c.pct_3room, c.pct_fire, c.pct_water_ice, c.pct_glass_barrier, c.pct_charge_pair, c.pct_mirror, c.pct_curtain
+    );
+    println!(
+        "    WiredDoor={:.1}% | Heater/Lamp={:.1}% | Mid-Ep Fault={:.1}% | Morphs(Quad={}, Cargo={}, Micro={}, Rover={})",
+        c.pct_wired_door, c.pct_heater_or_lamp, c.pct_fault_active,
+        c.morph_counts[0], c.morph_counts[1], c.morph_counts[2], c.morph_counts[3]
+    );
+    println!("  4-Panel WrelaVerse visual showcase saved to: {}", rep.showcase_png);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -659,6 +688,7 @@ fn main() {
     let milestone12_only = args.iter().any(|a| a == "--milestone12");
     let phase2a_only = args.iter().any(|a| a == "--phase2a");
     let phase2b_only = args.iter().any(|a| a == "--phase2b");
+    let phase3a_only = args.iter().any(|a| a == "--phase3a");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -669,7 +699,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || phase2b_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || phase2b_only || phase3a_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -768,6 +798,13 @@ fn main() {
                 process::exit(1);
             });
             print_phase2b_report(&p2b);
+        }
+        if phase3a_only {
+            let p3a = run_phase3a_suite(&engine).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_phase3a_report(&p3a);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

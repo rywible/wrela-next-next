@@ -21,6 +21,7 @@ pub mod milestone9_bench;
 pub mod models;
 pub mod phase2_scale_bench;
 pub mod phase2b_grpo_bench;
+pub mod phase3a_wrelaverse_bench;
 pub mod quant;
 pub mod risk_bench;
 pub mod scaling_bench;

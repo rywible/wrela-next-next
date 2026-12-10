@@ -2,6 +2,7 @@
 //! and `-O0` vs `-O2` differential verifier for `.Wrela`.
 
 pub mod env3d;
+pub mod wrelaverse;
 
 use std::collections::HashMap;
 use std::path::Path;

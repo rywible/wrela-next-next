@@ -714,6 +714,31 @@ Command: `./target/release/wrela-bench --phase2b` (pure Rust + Apple M4 AMX batc
   - **Combined Master Zero-Label GRPO Pareto Frontier (`avg(U2 DoorSolve, U2 Exact8/8, U3 SVHit)`):** `Large W(F4)` **`67.8%` (`1.05 MB`)** > `Large Ternary` **`65.8%` (`2.17 MB`)** > `Large FP32` **`63.9%` (`40.11 MB`)**.
 - **Visual Scaling & Pareto Dashboard (with live `wrelac --audit PASS` 4-force & 3-switch `.Wrela` code from `Large W(F4)`):** `renders/phase2_scale/02_scaling_laws_grpo_pareto.png`.
 
+---
+
+## Phase 3A: `WrelaVerse` Open-Ended Compositional Physics Compiler (`--phase3a`, 200 Procedural Universes)
+
+Command: `./target/release/wrela-bench --phase3a` (`crates/wrela-runtime/src/wrelaverse.rs` + `crates/wrela-train/src/phase3a_wrelaverse_bench.rs`).
+Compiles any procedural `WrelaVerseSpec` (from `from_seed(u64)` or 24-token Architect Genome `from_genome(&[usize])`) into a freestanding, pure-integer `.Wrela` WebAssembly cartridge verified live by `wrelac -O2 --audit` (`0 FP, 0 DIV/REM, 0 external imports`), implementing all 8 local integer conservation/causal rules (universal force fields, local thermal conduction, emergent Ice↔Water↔Steam+Extinguish Fire phase transitions, Glass impulse fracture + stereo acoustic spike, `0 DIV` Newton-Raphson electrostatic/magnetic charge forces, decoupled transparent Glass / opaque Curtain / 1-bounce Mirror optics, arbitrary Sensors→Gates(incl. stateful RS-Latch)→Actuators circuit DAGs, 4 morphologies incl. floor-locked `GroundRover`, and 4 mid-episode sensor/actuator faults) plus strict-locality multi-modal sensing (`32×24` RGB/depth/IR eye, 16-ray 360° echo ring, 6-face thermal skin, tactile, stereo audio & smell, honest proprioception) and an Active Experiment/Probe API.
+
+| Metric | Measured Result (200 Procedural Universes, Apple M4) |
+|---|---|
+| `wrelac -O2 --audit` Compliance (`0 FP / 0 DIV / 0 imports`) | **200 / 200 (100.0%)** |
+| Structural Solvability Check (`verify_wrelaverse_spec`) | **200 / 200 (100.0%)** |
+| Compile Latency (`emit_wrelaverse_wrela` + `wrelac -O2 --audit`) | **9.86 ms median** (`10.78 ms` P95) |
+| Compiled Freestanding `.wasm` Cartridge Size | **16,105 B median** (`16,678 B` max, `7,461` median insns) |
+| Pure-WASM `step_physics()` Throughput (1-Core, Unmetered Wasmtime) | **4,415,946 ticks/sec** (`4.42M` ticks/s) |
+| Pure-WASM `step_physics()` Throughput (10-Core Parallel, Unmetered) | **22,432,630 ticks/sec** (`22.43M` ticks/s) |
+| Causal-Feature Coverage (200 Seeds) | 3-Room `46.0%` \| Fire `63.0%` \| Water/Ice `94.0%` \| Glass `38.0%` \| MagCharge `49.0%` \| Mirror `50.0%` \| Curtain `39.0%` \| WiredDoor `52.0%` \| Heater/Lamp `61.0%` \| Mid-Ep Fault `57.5%` |
+| Morphology Distribution (200 Seeds) | `StandardQuad=51`, `HeavyCargoDrone=47`, `MicroAgileDrone=48`, `GroundRover=54` |
+
+- **Emergent Physics Verification (`crates/wrela-runtime/tests/wrelaverse_tests.rs`, 5/5 PASS):**
+  - Ice→Water→Extinguish Fire (simultaneously kills Fire temp `480°C → 20°C`, Photocell light `1 → 0`, hull thermal heat, and Fire active flag) + Water+Cryo re-freeze back to SOLID Ice.
+  - Transparent Glass impulse fracture → loud stereo acoustic spike (`13,664`) → `AcousticMic` → stateful RS-`Latch` → `SlidingDoor` opens revealing Goal.
+  - `0 DIV` Newton-Raphson magnetic charge bends opposite charges (`+Q/-Q` toward `+X`) vs like charges (`+Q/+Q` away `-X`) and drives `ChargeCoil → LightLamp → Photocell → SlidingDoor`.
+  - `GroundRover` remains floor-locked (`y = 0.32 m`) despite `+Y` lift; `SwappedXYAxes` redirects `+Z` onto `+X` after `fault_tick`; `BlindedRGB` zeros RGB eye while Depth/IR stay live; bit-exact `snapshot_state`/`restore_state`.
+- **4-Panel Visual Showcase:** `renders/phase3_wrelaverse/01_wrelaverse_showcase.png`.
+
 
 
 
