@@ -1,23 +1,25 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use wasm_encoder::{
     CodeSection, ExportKind, ExportSection, Function, FunctionSection, ImportSection, Instruction,
     Module, TypeSection, ValType,
 };
+use wrelac::ast::BufferSegment;
 use wrelac::audit::audit_wasm;
-use wrelac::desugar::{magic_signed_i32, magic_unsigned_u32, mod_inv_u32, mod_inv_u64};
+use wrelac::desugar::{magic_signed_i32, magic_unsigned_u32, mod_inv_u32, mod_inv_u64, MemoryLayout};
 use wrelac::egraph::Profile;
-use wrelac::{compile_file, compile_source, CompileOptions};
+use wrelac::{compile_file, compile_in_memory, compile_source, CompileOptions, OptLevel};
 
 fn repo_path(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
 #[test]
 fn compiles_and_audits_pure_kernels_with_egraph_reduction() {
     let opts = CompileOptions {
         profile: Profile::Cpu,
-        run_audit: true,
+        ..CompileOptions::default()
     };
     let out = compile_file(&repo_path("examples/kernels.Wrela"), &opts)
         .expect("kernels.Wrela should compile cleanly");
@@ -62,12 +64,13 @@ fn compiles_and_audits_all_example_programs() {
         "examples/spectral8_demo.Wrela",
         "examples/slices_and_simd_opt.Wrela",
         "examples/wrapping_math_and_bijections.Wrela",
+        "examples/cartridge_segments.Wrela",
     ];
     for ex in examples {
         for profile in [Profile::Cpu, Profile::NoMul, Profile::Tiny] {
             let opts = CompileOptions {
                 profile,
-                run_audit: true,
+                ..CompileOptions::default()
             };
             let out = compile_file(&repo_path(ex), &opts)
                 .unwrap_or_else(|e| panic!("failed to compile {ex} ({profile:?}): {e}"));
@@ -424,7 +427,7 @@ fn supports_typed_slices_and_enforces_slice_safety() {
 fn broadened_egraph_optimizes_imperative_i32_and_v128_simd() {
     let opts = CompileOptions {
         profile: Profile::Cpu,
-        run_audit: true,
+        ..CompileOptions::default()
     };
     let out = compile_file(&repo_path("examples/slices_and_simd_opt.Wrela"), &opts)
         .expect("slices_and_simd_opt.Wrela should compile");
@@ -609,4 +612,100 @@ fn rejects_invalid_const_div_and_non_bijective_reversible_ops() {
     let e3 = compile_source(err_rng, "rev_rng.Wrela", &opts)
         .expect_err("out-of-range self-xorshift in @reversible must fail");
     assert!(e3.contains("REVERSIBILITY VIOLATION"), "got: {e3}");
+}
+
+#[test]
+fn packs_memory_segments_contiguously_and_enforces_write_protection() {
+    let opts = CompileOptions::default();
+    let out = compile_file(&repo_path("examples/cartridge_segments.Wrela"), &opts)
+        .expect("cartridge_segments.Wrela should compile");
+    let rep = out.audit.as_ref().expect("audit missing");
+    assert!(rep.is_compliant());
+    assert!(rep.exports.contains(&"state_ptr".to_string()));
+    assert!(rep.exports.contains(&"state_len".to_string()));
+    assert!(rep.exports.contains(&"state_hash".to_string()));
+
+    // Verify contiguous segment ordering: State < Input < Table < Output < Scratch
+    assert!(out.layout.state.len > 0);
+    assert!(out.layout.input.base >= out.layout.state.base + out.layout.state.len);
+    assert!(out.layout.table.base >= out.layout.input.base + out.layout.input.len);
+    assert!(out.layout.output.base >= out.layout.table.base + out.layout.table.len);
+    assert!(out.layout.scratch.base >= out.layout.output.base + out.layout.output.len);
+
+    // JSON layout roundtrip
+    let json = out.layout.to_json();
+    let parsed: MemoryLayout = serde_json::from_str(&json).expect("valid layout JSON");
+    assert_eq!(parsed.state, out.layout.state);
+    assert_eq!(parsed.buffer("ball").unwrap().segment, BufferSegment::State);
+    assert_eq!(parsed.buffer("action").unwrap().segment, BufferSegment::Input);
+    assert_eq!(parsed.buffer("drag_lut").unwrap().segment, BufferSegment::Table);
+
+    // Negative: writing to `input buffer` must fail
+    let bad_input = "
+        input buffer inp[4]: i32;
+        export fn bad() { inp[0] = 1; }
+    ";
+    let e1 = compile_source(bad_input, "bad_in.Wrela", &opts).expect_err("write to input must fail");
+    assert!(e1.contains("SEGMENT WRITE VIOLATION"), "got: {e1}");
+
+    // Negative: writing to `table buffer` outside `@init` must fail
+    let bad_table = "
+        table buffer lut[4]: i32;
+        export fn bad() { lut[0] = 1; }
+    ";
+    let e2 = compile_source(bad_table, "bad_tbl.Wrela", &opts)
+        .expect_err("write to table outside @init must fail");
+    assert!(e2.contains("SEGMENT WRITE VIOLATION"), "got: {e2}");
+
+    // Negative: passing `input buffer` as `&mut [i32]` slice must fail
+    let bad_slice = "
+        input buffer inp[4]: i32;
+        fn mutate(s: &mut [i32]) { s[0] = 5; }
+        export fn bad() { mutate(&mut inp); }
+    ";
+    let e3 = compile_source(bad_slice, "bad_sl.Wrela", &opts)
+        .expect_err("&mut slice on input buffer must fail");
+    assert!(e3.contains("SEGMENT WRITE VIOLATION"), "got: {e3}");
+}
+
+#[test]
+fn compiles_in_memory_vfs_and_checked_bounds_mode() {
+    let mut vfs = HashMap::new();
+    vfs.insert(
+        "lib/helper.Wrela".to_string(),
+        "inline fn add_mul(a: i32, b: i32) -> i32 { (a + b) * 3 }".to_string(),
+    );
+    let entry = r#"
+        use "lib/helper.Wrela";
+        state buffer vals[4]: i32;
+        export fn run(i: i32, x: i32) -> i32 {
+            vals[i] = add_mul(x, 2);
+            vals[i]
+        }
+    "#;
+
+    let opts = CompileOptions {
+        opt_level: OptLevel::O2,
+        bounds_checked: true,
+        ..CompileOptions::default()
+    };
+    let out = compile_in_memory("main.Wrela", entry, &vfs, &opts)
+        .expect("in-memory VFS compile should succeed");
+    let rep = out.audit.expect("audit missing");
+    assert!(rep.is_compliant());
+    // `--checked` mode emits `unreachable` trap for dynamic index checks
+    assert!(
+        rep.op_counts.get("unreachable").copied().unwrap_or(0) >= 1,
+        "expected bounds-check trap opcode in --checked build: {:?}",
+        rep.op_counts
+    );
+
+    // Compile-time OOB constant index must fail under `--checked`
+    let oob_const = "
+        state buffer vals[4]: i32;
+        export fn bad() -> i32 { vals[4] }
+    ";
+    let err = compile_source(oob_const, "oob.Wrela", &opts)
+        .expect_err("constant OOB index must fail under --checked");
+    assert!(err.contains("BOUNDS ERROR"), "got: {err}");
 }

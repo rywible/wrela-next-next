@@ -1,0 +1,13 @@
+[package]
+name = "wrela-cli"
+version.workspace = true
+edition.workspace = true
+description = "CLI frontend for wrelac (compile, audit, layout dump, and -O0/-O2 differential verify)"
+
+[[bin]]
+name = "wrelac"
+path = "src/main.rs"
+
+[dependencies]
+wrelac = { path = "../wrelac" }
+wrela-runtime = { path = "../wrela-runtime" }

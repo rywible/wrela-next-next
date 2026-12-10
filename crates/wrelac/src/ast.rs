@@ -4,7 +4,9 @@
 //! WebAssembly with zero floating-point operations, zero hardware division or
 //! remainder, and zero external imports.
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub file: String,
     pub line: u32,
@@ -45,8 +47,31 @@ pub enum Ownership {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnKind {
     Normal,
-    Reversible, // Janus-style bijective statements (`^=`, `+=`, `-=`, `swap`); synthesizes `inv_<name>`
+    Reversible, // Janus-style bijective statements (`^=`, `+=`, `-=`, odd `*=`, `swap`); synthesizes `inv_<name>`
     Consume,    // Explicitly consumes/destructures `linear` struct parameters
+    Init,       // Initialization function allowed to populate `table buffer` segments
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BufferSegment {
+    State,
+    Input,
+    Table,
+    Output,
+    Scratch,
+}
+
+impl BufferSegment {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BufferSegment::State => "state",
+            BufferSegment::Input => "input",
+            BufferSegment::Table => "table",
+            BufferSegment::Output => "output",
+            BufferSegment::Scratch => "scratch",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +82,7 @@ pub enum RevOpKind {
     MulEq,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     I32,
     I64,
@@ -114,6 +139,7 @@ pub struct ConstDef {
 
 #[derive(Debug, Clone)]
 pub struct BufferDef {
+    pub segment: BufferSegment,
     pub name: String,
     pub dims: Vec<Expr>,
     pub elem_ty: Type,

@@ -1,8 +1,9 @@
 //! `wrelac` — Deterministic integer-only WebAssembly compiler for `.Wrela`.
 //!
-//! Compiles `.Wrela` source files directly into freestanding `.wasm` modules
-//! with zero floating-point operations, zero hardware division/remainder, and
-//! zero external imports (no C, Clang, LLVM, or Binaryen).
+//! Compiles `.Wrela` source files (from disk or an in-memory VFS) directly into
+//! freestanding `.wasm` modules with zero floating-point operations, zero
+//! hardware division/remainder, and zero external imports (no C, Clang, LLVM,
+//! or Binaryen).
 
 pub mod ast;
 pub mod audit;
@@ -14,21 +15,33 @@ pub mod opt;
 pub mod parser;
 pub mod wasm_emit;
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use ast::Program;
 use audit::{audit_wasm, AuditReport};
-use desugar::{desugar_to_core, BufferLayout};
+use desugar::{desugar_to_core, BufferLayout, MemoryLayout};
 use egraph::{expr_dag_stats, optimize_kernel, Profile};
 use imp::compile_imperative_program;
 use lower::{is_pure_kernel_program, lower_program};
 use opt::OptStats;
-use parser::{load_program, parse_source};
+use parser::{load_program, load_program_in_memory, parse_source};
+use serde::{Deserialize, Serialize};
 use wasm_emit::{compile_expr_to_wasm, emit_wasm_module};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OptLevel {
+    /// Reference unoptimized lowering (skips IR optimizer, `egg`, and WASM peepholes).
+    O0,
+    /// Full optimization pipeline (`opt.rs`, `egg` i32/v128 e-graphs, and WASM peepholes).
+    O2,
+}
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
     pub profile: Profile,
+    pub opt_level: OptLevel,
+    pub bounds_checked: bool,
     pub run_audit: bool,
 }
 
@@ -36,6 +49,8 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             profile: Profile::Cpu,
+            opt_level: OptLevel::O2,
+            bounds_checked: false,
             run_audit: true,
         }
     }
@@ -58,6 +73,7 @@ pub struct CompileOutput {
     pub wasm_bytes: Vec<u8>,
     pub n_funcs: usize,
     pub total_insns: usize,
+    pub layout: MemoryLayout,
     pub buffers: Vec<BufferLayout>,
     pub total_mem_bytes: u32,
     pub opt_stats: OptStats,
@@ -68,7 +84,9 @@ pub struct CompileOutput {
 }
 
 pub fn compile_program(prog: &Program, opts: &CompileOptions) -> Result<CompileOutput, String> {
-    if is_pure_kernel_program(prog) {
+    let optimize = opts.opt_level == OptLevel::O2;
+
+    if is_pure_kernel_program(prog) && !opts.bounds_checked {
         let kernels = lower_program(prog)?;
         let mut pure_kernels = Vec::with_capacity(kernels.len());
         let mut compiled_funcs = Vec::with_capacity(kernels.len());
@@ -77,9 +95,13 @@ pub fn compile_program(prog: &Program, opts: &CompileOptions) -> Result<CompileO
 
         for k in &kernels {
             let (b_ops, b_mul, b_cost) = expr_dag_stats(&k.expr);
-            let res = optimize_kernel(&k.expr, opts.profile)?;
-            let (o_ops, o_mul, o_cost) = expr_dag_stats(&res.opt_expr);
-            let func = compile_expr_to_wasm(&k.name, k.params.len() as u32, &res.opt_expr);
+            let final_expr = if optimize {
+                optimize_kernel(&k.expr, opts.profile)?.opt_expr
+            } else {
+                k.expr.clone()
+            };
+            let (o_ops, o_mul, o_cost) = expr_dag_stats(&final_expr);
+            let func = compile_expr_to_wasm(&k.name, k.params.len() as u32, &final_expr);
             total_insns += func.ops.len();
             egraph_muls_saved += b_mul.saturating_sub(o_mul);
             pure_kernels.push(PureKernelStat {
@@ -113,19 +135,24 @@ pub fn compile_program(prog: &Program, opts: &CompileOptions) -> Result<CompileO
             wasm_bytes,
             n_funcs: compiled_funcs.len(),
             total_insns,
+            layout: MemoryLayout::default(),
             buffers: Vec::new(),
             total_mem_bytes: 0,
             opt_stats: OptStats::default(),
-            egraph_hits: pure_kernels.len(),
+            egraph_hits: if optimize { pure_kernels.len() } else { 0 },
             egraph_muls_saved,
             pure_kernels,
             audit,
         });
     }
 
-    let desugared = desugar_to_core(prog)?;
-    let (opt_core, opt_stats) = opt::optimize_core(&desugared.core, &desugared.buffers);
-    let stats = compile_imperative_program(&opt_core, opts.profile)?;
+    let desugared = desugar_to_core(prog, opts.bounds_checked)?;
+    let (core_prog, opt_stats) = if optimize {
+        opt::optimize_core(&desugared.core, &desugared.layout.buffers)
+    } else {
+        (desugared.core, OptStats::default())
+    };
+    let stats = compile_imperative_program(&core_prog, opts.profile, optimize, optimize)?;
 
     let audit = if opts.run_audit {
         let rep = audit_wasm(&stats.wasm_bytes)?;
@@ -140,12 +167,16 @@ pub fn compile_program(prog: &Program, opts: &CompileOptions) -> Result<CompileO
         None
     };
 
+    let buffers = desugared.layout.buffers.clone();
+    let total_mem_bytes = desugared.layout.total_mem_bytes;
+
     Ok(CompileOutput {
         wasm_bytes: stats.wasm_bytes,
         n_funcs: stats.n_funcs,
         total_insns: stats.total_insns,
-        buffers: desugared.buffers,
-        total_mem_bytes: desugared.total_mem_bytes,
+        layout: desugared.layout,
+        buffers,
+        total_mem_bytes,
         opt_stats,
         egraph_hits: stats.egraph_hits,
         egraph_muls_saved: stats.egraph_muls_saved,
@@ -165,5 +196,17 @@ pub fn compile_source(
     opts: &CompileOptions,
 ) -> Result<CompileOutput, String> {
     let prog = parse_source(src, name)?;
+    compile_program(&prog, opts)
+}
+
+/// Compile a `.Wrela` entry source completely in memory using a virtual filesystem map
+/// for `use "..."` resolution — zero filesystem I/O (designed for host + nested inner sandboxes).
+pub fn compile_in_memory(
+    entry_name: &str,
+    entry_src: &str,
+    vfs: &HashMap<String, String>,
+    opts: &CompileOptions,
+) -> Result<CompileOutput, String> {
+    let prog = load_program_in_memory(entry_name, entry_src, vfs)?;
     compile_program(&prog, opts)
 }

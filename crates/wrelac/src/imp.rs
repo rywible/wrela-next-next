@@ -153,6 +153,7 @@ struct FnCompiler<'a> {
     insns: Vec<Instruction<'static>>,
     egraph_hits: usize,
     egraph_muls_saved: usize,
+    enable_egraph: bool,
     mutated_vars: HashSet<String>,
     const_i32_slots: HashMap<u32, i32>,
     const_v128_splats: HashMap<u32, (bool, i32)>,
@@ -181,6 +182,7 @@ impl<'a> FnCompiler<'a> {
         sigs: &'a HashMap<String, FnSig>,
         inline_fns: &'a HashMap<String, &'a FnDef>,
         profile: Profile,
+        enable_egraph: bool,
         ret_ty: WTy,
         params: &[(String, WTy)],
         mutated_vars: HashSet<String>,
@@ -203,6 +205,7 @@ impl<'a> FnCompiler<'a> {
             insns: Vec::new(),
             egraph_hits: 0,
             egraph_muls_saved: 0,
+            enable_egraph,
             mutated_vars,
             const_i32_slots: HashMap::new(),
             const_v128_splats: HashMap::new(),
@@ -282,7 +285,7 @@ impl<'a> FnCompiler<'a> {
                 | "u32x4_ext_lo_u16" | "u32x4_ext_hi_u16"
                 | "i64x2_splat" | "i64x2_make" | "i64x2_extmul_lo" | "i64x2_extmul_hi"
                 | "i64x2_add" | "i64x2_shr_s" | "i64x2_ge" | "i32x4_pack64" => Ok(WTy::V128),
-                "store32" | "store16" | "store8" | "store64" | "v128_store" => Ok(WTy::Void),
+                "store32" | "store16" | "store8" | "store64" | "v128_store" | "trap" => Ok(WTy::Void),
                 "clz" | "ctz" | "popcnt" | "abs" => self.infer_expr_ty(&args[0], hint),
                 "min" | "max" => {
                     let ta = self.infer_expr_ty(&args[0], hint)?;
@@ -837,7 +840,7 @@ impl<'a> FnCompiler<'a> {
 
     fn emit_expr(&mut self, e: &Expr, want: WTy) -> Result<(), String> {
         // Automatic `egg` equality saturation on non-trivial pure `i32` subtrees (including opaque pure leaves).
-        if want == WTy::I32 {
+        if self.enable_egraph && want == WTy::I32 {
             let mut leaves: Vec<Result<u32, &Expr>> = Vec::new();
             let mut slot_rev = HashMap::new();
             if let Some(ir) = self.try_lift_pure_i32(e, &mut leaves, &mut slot_rev) {
@@ -875,7 +878,7 @@ impl<'a> FnCompiler<'a> {
         }
 
         // Automatic `egg` equality saturation on non-trivial `v128` SIMD128 subtrees.
-        if want == WTy::V128 {
+        if self.enable_egraph && want == WTy::V128 {
             let mut leaves: Vec<Result<u32, &Expr>> = Vec::new();
             let mut slot_rev = HashMap::new();
             if let Some(vir) = self.try_lift_pure_v128(e, &mut leaves, &mut slot_rev) {
@@ -1054,6 +1057,10 @@ impl<'a> FnCompiler<'a> {
     fn emit_call(&mut self, nm: &str, args: &[Expr], want: WTy) -> Result<(), String> {
         let _ = 0;
         match nm {
+            "trap" => {
+                self.insns.push(Instruction::Unreachable);
+                Ok(())
+            }
             "i64" => {
                 self.emit_expr(&args[0], WTy::I32)?;
                 self.insns.push(Instruction::I64ExtendI32S);
@@ -1598,7 +1605,12 @@ pub struct ImpBuildStats {
     pub egraph_muls_saved: usize,
 }
 
-pub fn compile_imperative_program(prog: &Program, profile: Profile) -> Result<ImpBuildStats, String> {
+pub fn compile_imperative_program(
+    prog: &Program,
+    profile: Profile,
+    enable_egraph: bool,
+    enable_peephole: bool,
+) -> Result<ImpBuildStats, String> {
     let mut sigs = HashMap::new();
     let mut inline_fns: HashMap<String, &FnDef> = HashMap::new();
     let mut ordered_fns: Vec<&FnDef> = Vec::new();
@@ -1661,10 +1673,12 @@ pub fn compile_imperative_program(prog: &Program, profile: Profile) -> Result<Im
             .collect();
         let mut mutated = HashSet::new();
         collect_mutated_vars(&f.body, &mut mutated);
-        let mut fc = FnCompiler::new(&sigs, &inline_fns, profile, sig.ret, &named_params, mutated);
+        let mut fc = FnCompiler::new(&sigs, &inline_fns, profile, enable_egraph, sig.ret, &named_params, mutated);
         fc.emit_block(&f.body, sig.ret)?;
         fc.insns.push(Instruction::End);
-        fc.insns = peephole_wasm_insns(fc.insns);
+        if enable_peephole {
+            fc.insns = peephole_wasm_insns(fc.insns);
+        }
 
         total_insns += fc.insns.len();
         egraph_hits += fc.egraph_hits;

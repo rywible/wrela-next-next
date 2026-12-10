@@ -10,6 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::ast::*;
 
 #[derive(Debug, Clone)]
@@ -21,8 +23,9 @@ pub struct StructLayout {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BufferLayout {
+    pub segment: BufferSegment,
     pub name: String,
     pub base: u32,
     pub dims: Vec<u32>,
@@ -32,11 +35,38 @@ pub struct BufferLayout {
     pub total_bytes: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentRange {
+    pub base: u32,
+    pub len: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryLayout {
+    pub total_mem_bytes: u32,
+    pub memory_pages: u32,
+    pub state: SegmentRange,
+    pub input: SegmentRange,
+    pub table: SegmentRange,
+    pub output: SegmentRange,
+    pub scratch: SegmentRange,
+    pub buffers: Vec<BufferLayout>,
+}
+
+impl MemoryLayout {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("MemoryLayout serialization cannot fail")
+    }
+
+    pub fn buffer(&self, name: &str) -> Option<&BufferLayout> {
+        self.buffers.iter().find(|b| b.name == name)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DesugarResult {
     pub core: Program,
-    pub buffers: Vec<BufferLayout>,
-    pub total_mem_bytes: u32,
+    pub layout: MemoryLayout,
 }
 
 /// Exact 2-adic modular inverse modulo 2^32 for any odd `c`.
@@ -286,6 +316,8 @@ struct DesugarCtx {
     fn_param_shapes: HashMap<String, Vec<(String, Type)>>,
     fn_ret_tys: HashMap<String, Type>,
     cur_fn_name: String,
+    cur_fn_kind: FnKind,
+    bounds_checked: bool,
     tmp_id: usize,
 }
 
@@ -293,6 +325,20 @@ impl DesugarCtx {
     fn fresh(&mut self, prefix: &str) -> String {
         self.tmp_id += 1;
         format!("__wrela_{prefix}_{}", self.tmp_id)
+    }
+
+    fn check_buffer_writable(&self, bl: &BufferLayout) -> Result<(), String> {
+        match bl.segment {
+            BufferSegment::Input => Err(format!(
+                "SEGMENT WRITE VIOLATION: cannot write to read-only 'input buffer {}' inside .Wrela",
+                bl.name
+            )),
+            BufferSegment::Table if self.cur_fn_kind != FnKind::Init => Err(format!(
+                "SEGMENT WRITE VIOLATION: cannot write to read-only 'table buffer {}' outside an '@init' function",
+                bl.name
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn struct_ownership(&self, sn: &str) -> Ownership {
@@ -496,6 +542,9 @@ impl DesugarCtx {
                 return Err(format!(
                     "cannot take slice of struct field in call to '{callee_name}'"
                 ));
+            }
+            if want_mut {
+                self.check_buffer_writable(bl)?;
             }
             if bl.elem_ty != *want_elem {
                 return Err(format!(
@@ -857,12 +906,32 @@ impl DesugarCtx {
         for (i, idx_e) in indices.iter().enumerate() {
             let d_idx = self.desugar_expr(idx_e, env, lin, out_stmts)?;
             if let Expr::Int(c) = d_idx {
+                if self.bounds_checked && (c < 0 || (c as u64) >= (bl.dims[i] as u64)) {
+                    return Err(format!(
+                        "BOUNDS ERROR: constant index {c} out of bounds for buffer '{}' dim {i} (len {})",
+                        bl.name, bl.dims[i]
+                    ));
+                }
                 if c >= 0 {
                     const_off = const_off.wrapping_add((c as u32).wrapping_mul(bl.strides[i]));
                     continue;
                 }
             }
-            dyn_terms.push(scale_by_stride(d_idx, bl.strides[i]));
+            let checked_idx = if self.bounds_checked {
+                let iv = self.bind_i32_tmp(d_idx, "bidx", env, out_stmts);
+                out_stmts.push(Stmt::If {
+                    cond: Expr::Call("ge_u".into(), vec![iv.clone(), Expr::Int(bl.dims[i] as i64)]),
+                    then_blk: Block {
+                        stmts: vec![Stmt::ExprStmt(Expr::Call("trap".into(), vec![]))],
+                        tail: None,
+                    },
+                    else_blk: None,
+                });
+                iv
+            } else {
+                d_idx
+            };
+            dyn_terms.push(scale_by_stride(checked_idx, bl.strides[i]));
         }
         let mut final_ty = bl.elem_ty.clone();
         if let Some(fname) = field {
@@ -1422,6 +1491,7 @@ impl DesugarCtx {
         let (tag, mut sub_env, mut sub_lin, rename, owned_params) =
             self.bind_inline_params(fdef, args, caller_env, caller_lin, out_stmts)?;
         let saved_name = std::mem::replace(&mut self.cur_fn_name, fdef.name.clone());
+        let saved_kind = std::mem::replace(&mut self.cur_fn_kind, fdef.kind);
 
         let renamed_body = rename_block(&fdef.body, &rename, &tag);
         let mut owned_locals = owned_params;
@@ -1436,6 +1506,7 @@ impl DesugarCtx {
         sub_lin.check_no_leaked_linear(&owned_locals, &fdef.name)?;
 
         self.cur_fn_name = saved_name;
+        self.cur_fn_kind = saved_kind;
         Ok(res)
     }
 
@@ -1450,6 +1521,7 @@ impl DesugarCtx {
         let (tag, mut sub_env, mut sub_lin, rename, owned_params) =
             self.bind_inline_params(fdef, args, caller_env, caller_lin, out_stmts)?;
         let saved_name = std::mem::replace(&mut self.cur_fn_name, fdef.name.clone());
+        let saved_kind = std::mem::replace(&mut self.cur_fn_kind, fdef.kind);
 
         let renamed_body = rename_block(&fdef.body, &rename, &tag);
         let mut owned_locals = owned_params;
@@ -1463,6 +1535,7 @@ impl DesugarCtx {
         sub_lin.check_no_leaked_linear(&owned_locals, &fdef.name)?;
 
         self.cur_fn_name = saved_name;
+        self.cur_fn_kind = saved_kind;
         Ok(res)
     }
 
@@ -1823,6 +1896,7 @@ impl DesugarCtx {
                 }
                 if let Some((bl, indices, field)) = self.is_buffer_root(target) {
                     let bl_c = bl.clone();
+                    self.check_buffer_writable(&bl_c)?;
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
                     let field_s = field.map(str::to_string);
@@ -1957,6 +2031,7 @@ impl DesugarCtx {
                 }
                 if let Some((bl, indices, field)) = self.is_buffer_root(target) {
                     let bl_c = bl.clone();
+                    self.check_buffer_writable(&bl_c)?;
                     let idx_owned: Vec<Expr> = indices.into_iter().cloned().collect();
                     let idx_refs: Vec<&Expr> = idx_owned.iter().collect();
                     let field_s = field.map(str::to_string);
@@ -2018,6 +2093,7 @@ impl DesugarCtx {
                  -> Result<Option<(Expr, Type)>, String> {
                     if let Some((bl, idx, f)) = ctx.is_buffer_root(p) {
                         let bl_c = bl.clone();
+                        ctx.check_buffer_writable(&bl_c)?;
                         let idx_own: Vec<Expr> = idx.into_iter().cloned().collect();
                         let idx_ref: Vec<&Expr> = idx_own.iter().collect();
                         let f_s = f.map(str::to_string);
@@ -2655,7 +2731,7 @@ fn expand_enums_expr(
 }
 
 /// Desugars a surface `.Wrela` Program into scalar core IR.
-pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
+pub fn desugar_to_core(prog: &Program, bounds_checked: bool) -> Result<DesugarResult, String> {
     let expanded = expand_enums(prog)?;
     let prog = &expanded;
     let mut consts: HashMap<String, (Type, i64)> = HashMap::new();
@@ -2695,68 +2771,93 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         );
     }
 
+    // Pack linear memory contiguously by lifecycle segment:
+    //   State -> Input -> Table -> Output -> Scratch
     let mut cursor = 4096u32;
     let mut buf_map: HashMap<String, BufferLayout> = HashMap::new();
     let mut buf_list: Vec<BufferLayout> = Vec::new();
-    for bd in &prog.buffers {
-        let (elem_size, elem_align) = match &bd.elem_ty {
-            Type::Struct(sn) => {
-                let sl = structs.get(sn).ok_or_else(|| {
+    let mut seg_ranges = [SegmentRange::default(); 5];
+    let seg_order = [
+        BufferSegment::State,
+        BufferSegment::Input,
+        BufferSegment::Table,
+        BufferSegment::Output,
+        BufferSegment::Scratch,
+    ];
+
+    for (seg_idx, &seg) in seg_order.iter().enumerate() {
+        let mut seg_start: Option<u32> = None;
+        for bd in prog.buffers.iter().filter(|b| b.segment == seg) {
+            let (elem_size, elem_align) = match &bd.elem_ty {
+                Type::Struct(sn) => {
+                    let sl = structs.get(sn).ok_or_else(|| {
+                        format!(
+                            "{}: buffer '{}' uses unknown struct '{sn}'",
+                            bd.span.format_prefix(),
+                            bd.name
+                        )
+                    })?;
+                    (sl.size, sl.align)
+                }
+                other => scalar_size_align(other).ok_or_else(|| {
                     format!(
-                        "{}: buffer '{}' uses unknown struct '{sn}'",
+                        "{}: buffer '{}' has invalid element type {:?}",
+                        bd.span.format_prefix(),
+                        bd.name,
+                        other
+                    )
+                })?,
+            };
+            let mut dims = Vec::new();
+            for de in &bd.dims {
+                let dv = eval_const(de, &consts)
+                    .map_err(|e| format!("{} (buffer '{}'): {e}", bd.span.format_prefix(), bd.name))?;
+                if dv <= 0 {
+                    return Err(format!(
+                        "{}: buffer '{}' dimension must be positive, got {dv}",
                         bd.span.format_prefix(),
                         bd.name
-                    )
-                })?;
-                (sl.size, sl.align)
+                    ));
+                }
+                dims.push(dv as u32);
             }
-            other => scalar_size_align(other).ok_or_else(|| {
-                format!(
-                    "{}: buffer '{}' has invalid element type {:?}",
-                    bd.span.format_prefix(),
-                    bd.name,
-                    other
-                )
-            })?,
-        };
-        let mut dims = Vec::new();
-        for de in &bd.dims {
-            let dv = eval_const(de, &consts)
-                .map_err(|e| format!("{} (buffer '{}'): {e}", bd.span.format_prefix(), bd.name))?;
-            if dv <= 0 {
-                return Err(format!(
-                    "{}: buffer '{}' dimension must be positive, got {dv}",
-                    bd.span.format_prefix(),
-                    bd.name
-                ));
+            let mut strides = vec![0u32; dims.len()];
+            let mut s = elem_size;
+            for i in (0..dims.len()).rev() {
+                strides[i] = s;
+                s = s
+                    .checked_mul(dims[i])
+                    .ok_or_else(|| format!("buffer '{}' size overflow", bd.name))?;
             }
-            dims.push(dv as u32);
+            let total_bytes = s;
+            let align = bd.align.unwrap_or(elem_align.max(16));
+            cursor = align_up(cursor, align);
+            if seg_start.is_none() {
+                seg_start = Some(cursor);
+            }
+            let bl = BufferLayout {
+                segment: bd.segment,
+                name: bd.name.clone(),
+                base: cursor,
+                dims,
+                strides,
+                elem_ty: bd.elem_ty.clone(),
+                elem_size,
+                total_bytes,
+            };
+            cursor = cursor
+                .checked_add(total_bytes)
+                .ok_or_else(|| format!("linear memory overflow after buffer '{}'", bd.name))?;
+            buf_map.insert(bd.name.clone(), bl.clone());
+            buf_list.push(bl);
         }
-        let mut strides = vec![0u32; dims.len()];
-        let mut s = elem_size;
-        for i in (0..dims.len()).rev() {
-            strides[i] = s;
-            s = s
-                .checked_mul(dims[i])
-                .ok_or_else(|| format!("buffer '{}' size overflow", bd.name))?;
+        if let Some(base) = seg_start {
+            seg_ranges[seg_idx] = SegmentRange {
+                base,
+                len: cursor - base,
+            };
+            cursor = align_up(cursor, 64);
         }
-        let total_bytes = s;
-        let align = bd.align.unwrap_or(elem_align.max(16));
-        cursor = align_up(cursor, align);
-        let bl = BufferLayout {
-            name: bd.name.clone(),
-            base: cursor,
-            dims,
-            strides,
-            elem_ty: bd.elem_ty.clone(),
-            elem_size,
-            total_bytes,
-        };
-        cursor = cursor
-            .checked_add(total_bytes)
-            .ok_or_else(|| format!("linear memory overflow after buffer '{}'", bd.name))?;
-        buf_map.insert(bd.name.clone(), bl.clone());
-        buf_list.push(bl);
     }
 
     let auto_pages = if buf_list.is_empty() {
@@ -2764,6 +2865,17 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
     } else {
         let needed = (cursor + 65535) / 65536;
         Some(prog.memory_pages.unwrap_or(0).max(needed))
+    };
+
+    let layout = MemoryLayout {
+        total_mem_bytes: cursor,
+        memory_pages: auto_pages.unwrap_or(0),
+        state: seg_ranges[0],
+        input: seg_ranges[1],
+        table: seg_ranges[2],
+        output: seg_ranges[3],
+        scratch: seg_ranges[4],
+        buffers: buf_list,
     };
 
     // Validate all `@reversible` functions and synthesize their exact syntactic inverses `inv_<name>`.
@@ -2799,6 +2911,8 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         fn_param_shapes,
         fn_ret_tys,
         cur_fn_name: String::new(),
+        cur_fn_kind: FnKind::Normal,
+        bounds_checked,
         tmp_id: 0,
     };
 
@@ -2830,6 +2944,7 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         }
 
         ctx.cur_fn_name = f.name.clone();
+        ctx.cur_fn_kind = f.kind;
         let mut env = HashMap::new();
         let mut lin = LinState::default();
         let mut owned_params = Vec::new();
@@ -2880,6 +2995,44 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
         });
     }
 
+    // Auto-export cartridge state-segment introspection functions when any `state buffer` exists.
+    if layout.state.len > 0 {
+        let existing: HashSet<String> = core_fns.iter().map(|f| f.name.clone()).collect();
+        if !existing.contains("state_ptr") {
+            core_fns.push(FnDef {
+                exported: true,
+                inline_hint: false,
+                kind: FnKind::Normal,
+                name: "state_ptr".into(),
+                params: vec![],
+                ret: Type::I32,
+                body: Block {
+                    stmts: vec![],
+                    tail: Some(Box::new(Expr::Int(layout.state.base as i64))),
+                },
+                span: Span::default(),
+            });
+        }
+        if !existing.contains("state_len") {
+            core_fns.push(FnDef {
+                exported: true,
+                inline_hint: false,
+                kind: FnKind::Normal,
+                name: "state_len".into(),
+                params: vec![],
+                ret: Type::I32,
+                body: Block {
+                    stmts: vec![],
+                    tail: Some(Box::new(Expr::Int(layout.state.len as i64))),
+                },
+                span: Span::default(),
+            });
+        }
+        if !existing.contains("state_hash") {
+            core_fns.push(synthesize_state_hash_fn(layout.state.base, layout.state.len));
+        }
+    }
+
     Ok(DesugarResult {
         core: Program {
             imports: Vec::new(),
@@ -2890,9 +3043,118 @@ pub fn desugar_to_core(prog: &Program) -> Result<DesugarResult, String> {
             enums: Vec::new(),
             fns: core_fns,
         },
-        buffers: buf_list,
-        total_mem_bytes: cursor,
+        layout,
     })
+}
+
+/// Synthesizes `export fn state_hash() -> i32`: deterministic FNV-1a + Murmur3 finalizer
+/// over `[state_base .. state_base + state_len)` in pure integer WASM (0 FP, 0 DIV, 0 imports).
+fn synthesize_state_hash_fn(base: u32, len: u32) -> FnDef {
+    let end4 = base + (len & !3);
+    let end_all = base + len;
+    let mut stmts = vec![
+        Stmt::Let {
+            name: "h".into(),
+            ty: Some(Type::I32),
+            expr: Expr::Int(0x811c_9dc5u32 as i32 as i64),
+        },
+        Stmt::Let {
+            name: "p".into(),
+            ty: Some(Type::I32),
+            expr: Expr::Int(base as i64),
+        },
+    ];
+    if end4 > base {
+        stmts.push(Stmt::While {
+            cond: Expr::Bin(BinOp::LtS, Box::new(Expr::Var("p".into())), Box::new(Expr::Int(end4 as i64))),
+            body: Block {
+                stmts: vec![
+                    Stmt::Assign {
+                        name: "h".into(),
+                        expr: Expr::Bin(
+                            BinOp::Mul,
+                            Box::new(Expr::Bin(
+                                BinOp::Xor,
+                                Box::new(Expr::Var("h".into())),
+                                Box::new(Expr::Call("load32".into(), vec![Expr::Var("p".into())])),
+                            )),
+                            Box::new(Expr::Int(16777619)),
+                        ),
+                    },
+                    Stmt::Assign {
+                        name: "p".into(),
+                        expr: Expr::Bin(BinOp::Add, Box::new(Expr::Var("p".into())), Box::new(Expr::Int(4))),
+                    },
+                ],
+                tail: None,
+            },
+            unroll: None,
+        });
+    }
+    if end_all > end4 {
+        stmts.push(Stmt::While {
+            cond: Expr::Bin(BinOp::LtS, Box::new(Expr::Var("p".into())), Box::new(Expr::Int(end_all as i64))),
+            body: Block {
+                stmts: vec![
+                    Stmt::Assign {
+                        name: "h".into(),
+                        expr: Expr::Bin(
+                            BinOp::Mul,
+                            Box::new(Expr::Bin(
+                                BinOp::Xor,
+                                Box::new(Expr::Var("h".into())),
+                                Box::new(Expr::Call("load8u".into(), vec![Expr::Var("p".into())])),
+                            )),
+                            Box::new(Expr::Int(16777619)),
+                        ),
+                    },
+                    Stmt::Assign {
+                        name: "p".into(),
+                        expr: Expr::Bin(BinOp::Add, Box::new(Expr::Var("p".into())), Box::new(Expr::Int(1))),
+                    },
+                ],
+                tail: None,
+            },
+            unroll: None,
+        });
+    }
+    stmts.push(Stmt::Assign {
+        name: "h".into(),
+        expr: Expr::Bin(
+            BinOp::Xor,
+            Box::new(Expr::Var("h".into())),
+            Box::new(Expr::Bin(BinOp::ShrU, Box::new(Expr::Var("h".into())), Box::new(Expr::Int(16)))),
+        ),
+    });
+    stmts.push(Stmt::Assign {
+        name: "h".into(),
+        expr: Expr::Bin(
+            BinOp::Mul,
+            Box::new(Expr::Var("h".into())),
+            Box::new(Expr::Int(0x85eb_ca6bu32 as i32 as i64)),
+        ),
+    });
+    stmts.push(Stmt::Assign {
+        name: "h".into(),
+        expr: Expr::Bin(
+            BinOp::Xor,
+            Box::new(Expr::Var("h".into())),
+            Box::new(Expr::Bin(BinOp::ShrU, Box::new(Expr::Var("h".into())), Box::new(Expr::Int(13)))),
+        ),
+    });
+    FnDef {
+        exported: true,
+        inline_hint: false,
+        kind: FnKind::Normal,
+        name: "state_hash".into(),
+        params: vec![],
+        ret: Type::I32,
+        body: Block {
+            stmts,
+            tail: Some(Box::new(Expr::Var("h".into()))),
+        },
+        span: Span::default(),
+    }
 }
 
 fn expr_eq_syntactic(a: &Expr, b: &Expr) -> bool {

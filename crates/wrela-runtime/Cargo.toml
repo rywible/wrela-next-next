@@ -1,0 +1,11 @@
+[package]
+name = "wrela-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust Wasmtime cartridge host, fuel sandbox, state snapshotter, and -O0/-O2 differential verifier for .Wrela"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wasmtime.workspace = true
+wrelac = { path = "../wrelac" }

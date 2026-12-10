@@ -1,0 +1,11 @@
+[package]
+name = "wrelac"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic integer-only WebAssembly compiler for .Wrela"
+
+[dependencies]
+egg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-encoder.workspace = true

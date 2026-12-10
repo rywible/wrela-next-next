@@ -1,13 +1,20 @@
-[package]
-name = "wrelac"
+[workspace]
+resolver = "3"
+members = [
+    "crates/wrelac",
+    "crates/wrela-runtime",
+    "crates/wrela-cli",
+    "crates/wrela-train",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Deterministic integer-only WebAssembly compiler for .Wrela (0 FP, 0 DIV/REM, 0 imports)"
+license = "MIT OR Apache-2.0"
 
-[dependencies]
+[workspace.dependencies]
 egg = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 wasm-encoder = "0.220"
-
-[profile.release]
-opt-level = 3
-lto = true
+wasmtime = "49.0.4"

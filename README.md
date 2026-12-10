@@ -16,10 +16,26 @@ The goal is bit-identical cross-platform and multi-threaded execution for
 deterministic simulation, lockstep gameplay, fixed-point DSP/graphics, and
 reproducible numeric kernels.
 
+## Workspace Structure
+
+- `crates/wrelac`: Pure-Rust `.Wrela` -> freestanding audited `.wasm` compiler library (with `compile_in_memory()` VFS API and `MemoryLayout` JSON output)
+- `crates/wrela-runtime`: Pure-Rust Wasmtime cartridge host, fuel-metered sandbox, `state` snapshot/rollback, and `-O0` vs. `-O2` differential verifier
+- `crates/wrela-cli`: `wrelac` CLI (`compile`, `--audit`, `--dump-layout`, `--emit-layout-json`, `--checked`, `--O0`/`--O2`, and `wrelac verify`)
+- `crates/wrela-train`: Pure-Rust trainer crate (for Milestone 3+ embodied simulation & metacognition models)
+- See [DESIGN.md](DESIGN.md) and [AGENTS.md](AGENTS.md) for the full architecture and scientific integrity rules.
+
 ## Implemented Compiler Features
 
-- **Static linear-memory arena layout** (`buffer name[D0][D1]: T;` with `@align(N)`),
-  automatic power-of-2 stride shifts, and `--dump-layout`.
+- **Memory lifecycle segments** (`state buffer`, `input buffer`, `table buffer`, `output buffer`,
+  `scratch buffer` with `@align(N)`): contiguous segment packing, compile-time write protection
+  on `input` (always read-only) and `table` (read-only outside `@init fn`), auto-exported
+  `state_ptr()`, `state_len()`, and `state_hash()`, plus machine-readable JSON layout output.
+- **In-memory VFS compilation (`compile_in_memory`) & `--checked` bounds mode**: compile
+  `.Wrela` modules completely in RAM with `use "..."` resolution; `--checked` inserts unsigned
+  bounds traps on dynamic indices and catches out-of-bounds constant indices at compile time.
+- **`-O0` vs. `-O2` differential verification (`wrelac verify`)**: compiles any `.Wrela` program
+  at both `-O0` and `-O2`, executes both in Wasmtime, and verifies bit-identical returns, traps,
+  `state_hash()`, and `state` memory bytes.
 - **Zero-cost struct & enum/match scalarization** (`struct`, `enum`, exhaustive `match`,
   and struct/enum-returning `if`/`match` expressions), lowering structs in locals,
   buffers, parameters, and inline returns to flat WASM locals.
@@ -61,15 +77,15 @@ reproducible numeric kernels.
 ## Usage
 
 ```bash
-cargo build --release
-cargo test
+cargo build --release --workspace
+cargo test --workspace
 
-# Compile a .Wrela file to freestanding .wasm and print the opcode audit
-./target/release/wrelac examples/kernels.Wrela -o kernels.wasm --audit
-./target/release/wrelac examples/linear_and_reversible.Wrela -o linrev.wasm --audit
-./target/release/wrelac examples/slices_and_simd_opt.Wrela -o slices_simd.wasm --dump-layout --audit
-./target/release/wrelac examples/lifting53_demo.Wrela -o lifting53.wasm --audit
-./target/release/wrelac examples/spectral8_demo.Wrela -o spectral8.wasm --audit
+# Compile a .Wrela cartridge to freestanding .wasm, emit layout JSON, and audit opcodes
+./target/release/wrelac examples/cartridge_segments.Wrela -o cartridge.wasm --dump-layout --emit-layout-json layout.json --audit
+
+# Differentially verify -O0 vs -O2 parity in Wasmtime
+./target/release/wrelac verify examples/cartridge_segments.Wrela --seeds 32
+./target/release/wrelac verify examples/wrapping_math_and_bijections.Wrela --seeds 32
 ```
 
 ## Prior Work

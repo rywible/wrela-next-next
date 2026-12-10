@@ -1,0 +1,11 @@
+[package]
+name = "wrela-train"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust trainer for embodied 3D simulation, inner-simulator calibration, and metacognition models"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wrelac = { path = "../wrelac" }
+wrela-runtime = { path = "../wrela-runtime" }

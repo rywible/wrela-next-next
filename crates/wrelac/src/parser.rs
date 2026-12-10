@@ -1,6 +1,6 @@
 //! Lexer and recursive-descent parser for `.Wrela` source files.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -401,6 +401,9 @@ impl Parser {
                     "consume" => {
                         pending_kind = FnKind::Consume;
                     }
+                    "init" => {
+                        pending_kind = FnKind::Init;
+                    }
                     other => {
                         return Err(format!("{attr_loc}: unknown attribute '@{other}'"));
                     }
@@ -452,6 +455,42 @@ impl Parser {
                     self.expect(Tok::Semi)?;
                     prog.consts.push(ConstDef { name, ty, expr, span: item_span });
                 }
+                Tok::Ident(seg_kw)
+                    if *self.peek2() == Tok::Buffer
+                        && matches!(
+                            seg_kw.as_str(),
+                            "state" | "input" | "table" | "output" | "scratch"
+                        ) =>
+                {
+                    let seg = match seg_kw.as_str() {
+                        "state" => BufferSegment::State,
+                        "input" => BufferSegment::Input,
+                        "table" => BufferSegment::Table,
+                        "output" => BufferSegment::Output,
+                        "scratch" => BufferSegment::Scratch,
+                        _ => unreachable!(),
+                    };
+                    self.bump(); // segment keyword
+                    self.bump(); // buffer
+                    let name = self.expect_ident()?;
+                    let mut dims = Vec::new();
+                    while *self.peek() == Tok::LBracket {
+                        self.bump();
+                        dims.push(self.parse_expr()?);
+                        self.expect(Tok::RBracket)?;
+                    }
+                    self.expect(Tok::Colon)?;
+                    let elem_ty = self.parse_type()?;
+                    self.expect(Tok::Semi)?;
+                    prog.buffers.push(BufferDef {
+                        segment: seg,
+                        name,
+                        dims,
+                        elem_ty,
+                        align: pending_align,
+                        span: item_span,
+                    });
+                }
                 Tok::Buffer => {
                     self.bump();
                     let name = self.expect_ident()?;
@@ -465,6 +504,7 @@ impl Parser {
                     let elem_ty = self.parse_type()?;
                     self.expect(Tok::Semi)?;
                     prog.buffers.push(BufferDef {
+                        segment: BufferSegment::Scratch,
                         name,
                         dims,
                         elem_ty,
@@ -1147,4 +1187,79 @@ fn load_rec(
     combined.enums.extend(prog.enums);
     combined.fns.extend(prog.fns);
     Ok(())
+}
+
+fn normalize_virtual_path(base_file: &str, rel_import: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some((dir, _)) = base_file.rsplit_once('/') {
+        for p in dir.split('/') {
+            if !p.is_empty() && p != "." {
+                parts.push(p);
+            }
+        }
+    }
+    for p in rel_import.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Parse and resolve `use "..."` imports completely in memory using a virtual filesystem map.
+pub fn load_program_in_memory(
+    entry_name: &str,
+    entry_src: &str,
+    vfs: &HashMap<String, String>,
+) -> Result<Program, String> {
+    let mut visited = HashSet::new();
+    let mut combined = Program::default();
+
+    fn load_mem_rec(
+        vpath: &str,
+        src: &str,
+        vfs: &HashMap<String, String>,
+        visited: &mut HashSet<String>,
+        combined: &mut Program,
+    ) -> Result<(), String> {
+        if !visited.insert(vpath.to_string()) {
+            return Ok(());
+        }
+        let prog = parse_source(src, vpath)?;
+        for imp in &prog.imports {
+            let norm = normalize_virtual_path(vpath, imp);
+            let resolved = if let Some(s) = vfs.get(&norm) {
+                (norm, s.as_str())
+            } else if let Some(s) = vfs.get(imp) {
+                (imp.clone(), s.as_str())
+            } else if let Some(basename) = imp.rsplit('/').next() {
+                if let Some(s) = vfs.get(basename) {
+                    (basename.to_string(), s.as_str())
+                } else {
+                    return Err(format!(
+                        "{vpath}: unresolved in-memory import '{imp}' (tried '{norm}', '{imp}', '{basename}')"
+                    ));
+                }
+            } else {
+                return Err(format!("{vpath}: unresolved in-memory import '{imp}'"));
+            };
+            load_mem_rec(&resolved.0, resolved.1, vfs, visited, combined)?;
+        }
+        if prog.memory_pages.is_some() {
+            combined.memory_pages = prog.memory_pages;
+        }
+        combined.consts.extend(prog.consts);
+        combined.buffers.extend(prog.buffers);
+        combined.structs.extend(prog.structs);
+        combined.enums.extend(prog.enums);
+        combined.fns.extend(prog.fns);
+        Ok(())
+    }
+
+    load_mem_rec(entry_name, entry_src, vfs, &mut visited, &mut combined)?;
+    Ok(combined)
 }
