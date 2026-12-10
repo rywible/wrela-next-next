@@ -8,6 +8,7 @@
 //!   - Full Stage 1, Stage 2-3, and Stage 4 causal ablation benchmark suite.
 
 pub mod benchmarks;
+pub mod embodied_bench;
 pub mod export_wrela;
 pub mod llvm_bench;
 pub mod models;

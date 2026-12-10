@@ -205,3 +205,29 @@ Measured inside the exact same unmetered Wasmtime engine (`consume_fuel(false)`,
   2. **Binary footprint:** **1.4× to 2.2× smaller** `.wasm` binaries on 3 of 4 kernels (`2,032 B` vs `4,391 B` on `H=128`; `323 B` vs `593 B` on `trilerp_3d`).
   3. **Absolute throughput:** `wrelac`'s pure-Rust, zero-LLVM `.Wrela` binaries already achieve **74,500 inferences/sec (`H=128`)**, **16,800 inferences/sec (`H=256`)**, and **1.85M 56-tick 3D physics rollouts/sec** on 1 core while mechanically guaranteeing `0 FP / 0 DIV / 0 imports`.
 
+---
+
+## Milestone 5 — Genuine Physical Embodiment (Stylus-Drone + 3D Collision Keypad + Physical Throw)
+
+Zero-shortcut full physical embodiment inside `worlds/world3d.Wrela` (`wrelac verify` PASS, `-O2 = 12,496 B`, `0 FP / 0 DIV / 0 imports`; `./target/release/wrela-bench 3 --embodied`, `seeds = [101, 138, 175]`, 54 full physical episodes per row):
+- **Physical 3D Stylus-Drone body:** bounded 3D thrusters (`±36 m/s²`), `0.94` air damping, yaw rotation, rigid `0.45 m` front stylus nub, real wall/console/keycap/ball collisions + Newton approaching-contact impulse.
+- **100% Collision-Driven 20-Key 3D Keypad:** `5×4` chunky keycaps (`0.32 m × 0.30 m`, `8 cm` dead bezel gaps, `5 cm` press depth + spring debounce). `code_buf` mutates **only** inside `step_physics()` on real 3D nub-AABB collision; keycap `17` (`BKSP`) deletes typos; keycap `19` (`RUN`) compiles `code_buf` in-process via `wrelac` and lights the 3D monitor (`OK`/`ERR`).
+- **100% Physical Ball Manipulation:** magic `launch()` disabled in drone mode; drone performs active 360° 16×12 visual yaw-scan, flies to the ball, physically grabs/carries it to the launch runway, accelerates with its own thrusters, and releases.
+- **Unified Curtain Perturbation (mirror rays ONLY, zero ground-truth scalars):** hidden stylus nub offset (`nub_offset_x ∈ [-0.28, +0.28] m`, `nub_offset_y ∈ [-0.22, +0.22] m`) physically degrades BOTH keypad collisions AND ball throw geometry unless perceived from 16×12 third-person mirror rays.
+
+| Model | Curtain | 1st-Try KeyAcc% | Phys `BKSP`/ep | Phys `RUN` CompOK% | Phys Grab% | Phys Throw Hit % | Mean Err (m) | Inner `.Wrela` ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| FP32 Baseline (`H=64`) | **ON** | **100.0%** | 0.00 | **100.0%** | 100.0% | **87.0%** | **0.605** | 2.99 |
+| FP32 Baseline (`H=64`) | OFF | 33.8% | 2.63 | 24.1% | 100.0% | 40.7% | 0.854 | 2.90 |
+| FP32 Baseline (`H=64`) | SCRAMBLED | 25.7% | 5.26 | 24.1% | 100.0% | 35.2% | 0.879 | 2.90 |
+| **Ternary (1.58 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | 0.00 | **100.0%** | 100.0% | **88.9%** | **0.570** | **2.98** |
+| Ternary (1.58 b/e + VecSD, `H=64`) | OFF | 30.5% | 2.74 | 20.4% | 100.0% | 31.5% | 0.930 | 2.91 |
+| Ternary (1.58 b/e + VecSD, `H=64`) | SCRAMBLED | 28.1% | 5.17 | 18.5% | 100.0% | 37.0% | 0.886 | 2.93 |
+| **`W(F4)` (0.6875 b/e + VecSD, `H=64`)** | **ON** | **100.0%** | 0.00 | **100.0%** | 100.0% | **83.3%** | **0.659** | **3.02** |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 25.5% | 2.98 | 20.4% | 100.0% | 37.0% | 0.846 | 2.95 |
+| `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 21.6% | 4.31 | 18.5% | 100.0% | 35.2% | 0.858 | 2.97 |
+
+**Honest takeaway:**
+- Perceiving its own bent stylus strictly from 16×12 third-person mirror rays causally lifts **physical keystroke accuracy** from `25.5–33.8%` → **`100.0%`**, **physical `.Wrela` compile success** from `20.4–24.1%` → **`100.0%`**, and **physical 1-shot ball throw hit rate** from `31.5–40.7%` → **`88.9%` (Ternary) / `87.0%` (FP32) / `83.3%` (`W(F4)`)** — a **+46 to +57 pp** end-to-end physical gain with zero fake typing, zero teleport throws, and zero ground-truth Curtain scalars.
+- Under Curtain OFF/SCRAMBLED, real wrong-key collisions trigger `2.6–5.3` physical `BKSP` typo repairs per episode, and uncompensated `BKSP` pokes themselves miss neighboring keys, demonstrating genuine physical compounding error.
+

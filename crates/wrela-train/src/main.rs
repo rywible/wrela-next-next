@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use wrela_runtime::WrelaEngine;
 use wrela_train::benchmarks::run_full_suite;
+use wrela_train::embodied_bench::run_embodied_drone_benchmark;
 use wrela_train::llvm_bench::run_llvm_head_to_head;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
@@ -126,12 +127,36 @@ fn print_llvm_report(rep: &wrela_train::llvm_bench::LlvmBenchReport) {
     }
 }
 
+fn print_embodied_report(rep: &wrela_train::embodied_bench::EmbodiedBenchReport) {
+    println!("\n--- Milestone 5: Genuine Physical Embodiment (Stylus-Drone + 3D Collision Keypad + Physical Throw) ---");
+    println!(
+        "{:<46} | {:<9} | {:>7} | {:>6} | {:>8} | {:>6} | {:>7} | {:>7} | {:>7}",
+        "Model", "Curtain", "KeyAcc%", "BKSP/e", "CompOK%", "Grab%", "Hit %", "Err m", "Comp ms"
+    );
+    println!("{}", "-".repeat(126));
+    for r in &rep.rows {
+        println!(
+            "{:<46} | {:<9} | {:>6.1}% | {:>6.2} | {:>7.1}% | {:>5.1}% | {:>6.1}% | {:>7.3} | {:>7.2}",
+            r.model_name,
+            r.curtain_mode,
+            r.first_try_key_acc_pct,
+            r.avg_bksp_repairs,
+            r.compile_ok_pct,
+            r.ball_grab_pct,
+            r.physical_throw_hit_pct,
+            r.mean_err_m,
+            r.avg_compile_ms
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
     let structural_only = args.iter().any(|a| a == "--structural");
     let scaling_only = args.iter().any(|a| a == "--scaling");
     let llvm_only = args.iter().any(|a| a == "--llvm");
+    let embodied_only = args.iter().any(|a| a == "--embodied");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
         .iter()
@@ -141,7 +166,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -173,6 +198,13 @@ fn main() {
                 process::exit(1);
             });
             print_llvm_report(&lrep);
+        }
+        if embodied_only {
+            let erep = run_embodied_drone_benchmark(&engine, &seeds).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_embodied_report(&erep);
         }
         println!("\nSelected suite wall time: {:.2} s", t0.elapsed().as_secs_f64());
         return;

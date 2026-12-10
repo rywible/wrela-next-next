@@ -160,6 +160,209 @@ pub struct AgentAction {
     pub speed_q16: i32,
 }
 
+/// Hidden embodied stylus-drone perturbations (Unified Curtain test: affects BOTH
+/// physical 3D keypad typing accuracy AND physical ball throwing!).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct DronePerturbation {
+    /// Hidden lateral stylus nub offset in Q16 meters (e.g. +/- 0.26 m).
+    pub nub_offset_x_q16: i32,
+    /// Hidden vertical stylus nub offset in Q16 meters (e.g. +/- 0.22 m).
+    pub nub_offset_y_q16: i32,
+    /// Hidden lateral thruster drift in Q16 m/s^2 (e.g. +/- 3.0 m/s^2).
+    pub thruster_bias_x_q16: i32,
+}
+
+/// Physical 3D thruster + angular + grab command for the embodied Stylus-Drone.
+/// ZERO magic launch or key-injection shortcuts!
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DroneAction {
+    pub thrust_x_q16: i32,
+    pub thrust_y_q16: i32,
+    pub thrust_z_q16: i32,
+    pub d_yaw_bam: i32,
+    pub d_pitch_bam: i32,
+    /// Physical contact grab/clamp (only grabs ball if stylus tip is within contact radius!).
+    pub grab: bool,
+}
+
+/// Strictly honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DroneProprio {
+    pub pos: [i32; 3],
+    pub vel: [i32; 3],
+    pub yaw_bam: i32,
+    pub pitch_bam: i32,
+    pub holding_ball: bool,
+    pub code_len: usize,
+    pub last_typed_kid: i32,
+    pub run_trigger_count: i32,
+}
+
+/// Result produced ONLY when the drone's physical stylus tip collides with keycap 19 (`RUN`)
+/// and triggers in-process `.Wrela` compilation of `code_buf`.
+pub struct PhysicalRunResult {
+    pub typed_tokens: Vec<i32>,
+    pub parsed_params: InnerSimParams,
+    pub sim: InnerWrelaComputer,
+    pub compile_ms: f64,
+}
+
+/// Physical 20-keycap token names (`kid in 0..20`).
+pub const KEYPAD_LABELS: [&str; 20] = [
+    "0", "1", "2", "3", "4",
+    "5", "6", "7", "8", "9",
+    "-", "SEP", "G", "W", "L",
+    "P", "T", "BKSP", "CLR", "RUN",
+];
+
+fn parse_signed_tenths(toks: &[i32]) -> Result<i32, String> {
+    if toks.is_empty() {
+        return Err("empty numeric token".into());
+    }
+    let (neg, digits) = if toks[0] == 10 {
+        (true, &toks[1..])
+    } else {
+        (false, toks)
+    };
+    if digits.is_empty() || digits.len() > 3 {
+        return Err(format!("invalid digit count ({}) in numeric token", digits.len()));
+    }
+    let mut val = 0i32;
+    for &d in digits {
+        if !(0..=9).contains(&d) {
+            return Err(format!("non-digit token {d} inside numeric field"));
+        }
+        val = val * 10 + d;
+    }
+    Ok(if neg { -val } else { val })
+}
+
+/// Strictly parse the raw `state buffer code_buf[0..code_len]` physically typed by 3D stylus
+/// collisions into `InnerSimParams`. Returns `Err(...)` on real typos / syntax errors!
+///
+/// Grammar (fields separated by `SEP = 11`):
+///   `G <grav_tenths>` (required, e.g. `G - 9 8` -> -9.8 m/s^2)
+///   `W <wind_tenths>` (optional, e.g. `W 1 5` -> +1.5 m/s^2)
+///   `L <law_digit>`   (optional, 0..3)
+///   `P <param_tenths>`(optional)
+///   `T <gx_tenths> SEP <gz_tenths>` (required target coordinates in tenths of meters)
+pub fn parse_physical_code_buf(tokens: &[i32]) -> Result<InnerSimParams, String> {
+    if tokens.is_empty() {
+        return Err("empty physical code_buf".into());
+    }
+    let fields: Vec<&[i32]> = tokens.split(|&t| t == 11).collect();
+    let mut p = InnerSimParams::default();
+    let mut seen_g = false;
+    let mut seen_t = false;
+    let mut i = 0usize;
+    while i < fields.len() {
+        let f = fields[i];
+        if f.is_empty() {
+            return Err("empty field between SEP tokens".into());
+        }
+        match f[0] {
+            12 => {
+                // G: gravity in tenths of m/s^2
+                let g10 = parse_signed_tenths(&f[1..])?;
+                if !(-180..=-20).contains(&g10) {
+                    return Err(format!("gravity {g10}/10 out of physical bounds [-18,-2]"));
+                }
+                p.gravity_y = ((g10 as f32 / 10.0) * 65536.0) as i32;
+                seen_g = true;
+            }
+            13 => {
+                // W: wind_x in tenths of m/s^2
+                let w10 = parse_signed_tenths(&f[1..])?;
+                if !(-60..=60).contains(&w10) {
+                    return Err(format!("wind {w10}/10 out of bounds [-6,+6]"));
+                }
+                p.wind_x = ((w10 as f32 / 10.0) * 65536.0) as i32;
+            }
+            14 => {
+                // L: structural physics law id (0..3)
+                let lid = parse_signed_tenths(&f[1..])?;
+                if !(0..=3).contains(&lid) {
+                    return Err(format!("invalid physics law id {lid}"));
+                }
+                p.law = PhysicsLaw::from_id(lid as usize);
+            }
+            15 => {
+                // P: law_param0 in tenths
+                let p10 = parse_signed_tenths(&f[1..])?;
+                if !(-120..=120).contains(&p10) {
+                    return Err(format!("law param {p10}/10 out of bounds"));
+                }
+                p.law_param0 = ((p10 as f32 / 10.0) * 65536.0) as i32;
+            }
+            16 => {
+                // T <gx_tenths> SEP <gz_tenths>
+                let gx10 = parse_signed_tenths(&f[1..])?;
+                if i + 1 >= fields.len() {
+                    return Err("T requires two fields (gx SEP gz)".into());
+                }
+                i += 1;
+                let gz10 = parse_signed_tenths(fields[i])?;
+                if !(-35..=35).contains(&gx10) || !(15..=75).contains(&gz10) {
+                    return Err(format!("target ({gx10}/10, {gz10}/10) out of room bounds"));
+                }
+                p.goal_x = ((gx10 as f32 / 10.0) * 65536.0) as i32;
+                p.goal_z = ((gz10 as f32 / 10.0) * 65536.0) as i32;
+                seen_t = true;
+            }
+            other => {
+                return Err(format!("unexpected statement starter keycap id {other}"));
+            }
+        }
+        i += 1;
+    }
+    if !seen_g || !seen_t {
+        return Err("program missing required G (gravity) or T (target) statement".into());
+    }
+    Ok(p)
+}
+
+fn push_signed_tenths(out: &mut Vec<i32>, val_tenths: i32) {
+    let v = if val_tenths < 0 {
+        out.push(10); // '-'
+        (-val_tenths).min(999)
+    } else {
+        val_tenths.min(999)
+    };
+    if v >= 100 {
+        out.push(v / 100);
+        out.push((v / 10) % 10);
+        out.push(v % 10);
+    } else if v >= 10 {
+        out.push(v / 10);
+        out.push(v % 10);
+    } else {
+        out.push(v);
+    }
+}
+
+/// Convert intended `InnerSimParams` into the physical 3D keycap sequence the drone must
+/// fly to and press (ending in `19 = RUN`). Never injected — only used as an agent's intent!
+pub fn encode_params_to_key_sequence(p: &InnerSimParams) -> Vec<i32> {
+    let mut seq = Vec::with_capacity(24);
+    let g10 = ((p.gravity_y as f32 / 65536.0) * 10.0).round() as i32;
+    let w10 = ((p.wind_x as f32 / 65536.0) * 10.0).round() as i32;
+    let gx10 = ((p.goal_x as f32 / 65536.0) * 10.0).round() as i32;
+    let gz10 = ((p.goal_z as f32 / 65536.0) * 10.0).round() as i32;
+
+    seq.push(12); // G
+    push_signed_tenths(&mut seq, g10.clamp(-180, -20));
+    seq.push(11); // SEP
+    seq.push(13); // W
+    push_signed_tenths(&mut seq, w10.clamp(-60, 60));
+    seq.push(11); // SEP
+    seq.push(16); // T
+    push_signed_tenths(&mut seq, gx10.clamp(-35, 35));
+    seq.push(11); // SEP
+    push_signed_tenths(&mut seq, gz10.clamp(15, 75));
+    seq.push(19); // RUN
+    seq
+}
+
 /// Strictly indirect read-only outer-host telemetry (Curtain ON).
 /// Exposes ZERO ground-truth perturbation or physics scalars — the agent must visually
 /// perceive its own motor drift, launcher charge height, and camera offset from the
@@ -596,6 +799,33 @@ impl InnerWrelaComputer {
         }
         Ok(pts)
     }
+
+    /// Run a full `steps`-tick passive throw rollout inside the inner `.Wrela` sandbox from
+    /// physical release pose `pos0` and velocity `vel0`, returning exact `min_goal_dist_q16`.
+    pub fn simulate_passive_throw(
+        &mut self,
+        pos0: [i32; 3],
+        vel0: [i32; 3],
+        steps: i32,
+    ) -> Result<InnerRolloutResult, String> {
+        self.cart.set_fuel(self.fuel_budget)?;
+        let _ = self.cart.call_i32(
+            "sim_rollout_passive",
+            &[pos0[0], pos0[1], pos0[2], vel0[0], vel0[1], vel0[2], steps],
+        )?;
+        let fuel_used = self.fuel_budget.saturating_sub(self.cart.remaining_fuel());
+        let st = self.cart.read_i32_buffer("sim_ball")?;
+        let min_dist = st[7];
+        Ok(InnerRolloutResult {
+            end_x: st[0],
+            end_y: st[1],
+            end_z: st[2],
+            min_goal_dist_q16: min_dist,
+            hit_goal: min_dist <= self.params.goal_radius,
+            bounces: st[6],
+            fuel_used,
+        })
+    }
 }
 
 /// Complete outer 3D room host with curtain mode, perturbations, and strict zero-oracle separation.
@@ -604,6 +834,10 @@ pub struct World3DHost {
     pub curtain_mode: CurtainMode,
     pub episode: EpisodeConfig,
     pub perturb: PerturbationConfig,
+    pub drone_perturb: DronePerturbation,
+    pub drone_mode: bool,
+    pub monitor_status: i32,
+    last_run_trigger: i32,
     pub last_sim_residual_q16: i32,
     scramble_seed: u64,
     fuel_per_step: u64,
@@ -633,6 +867,10 @@ impl World3DHost {
             curtain_mode,
             episode: EpisodeConfig::default(),
             perturb: PerturbationConfig::default(),
+            drone_perturb: DronePerturbation::default(),
+            drone_mode: false,
+            monitor_status: 0,
+            last_run_trigger: 0,
             last_sim_residual_q16: 0,
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
@@ -655,6 +893,10 @@ impl World3DHost {
             curtain_mode,
             episode: EpisodeConfig::default(),
             perturb: PerturbationConfig::default(),
+            drone_perturb: DronePerturbation::default(),
+            drone_mode: false,
+            monitor_status: 0,
+            last_run_trigger: 0,
             last_sim_residual_q16: 0,
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
@@ -670,6 +912,10 @@ impl World3DHost {
     ) -> Result<AgentObservation, String> {
         self.episode = ep;
         self.perturb = perturb;
+        self.drone_perturb = DronePerturbation::default();
+        self.drone_mode = false;
+        self.monitor_status = 0;
+        self.last_run_trigger = 0;
         self.last_sim_residual_q16 = 0;
         self.cart.set_fuel(self.fuel_per_step)?;
 
@@ -714,9 +960,179 @@ impl World3DHost {
         self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
         self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
         self.cart.write_i32_buffer("law_cfg", &lcfg)?;
+        self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
+        self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
         self.cart.call_void("reset_world")?;
         self.observe()
+    }
+
+    /// Reset the room in **Milestone 5 Embodied Stylus-Drone Mode**:
+    /// enables physical 3D drone body, rigid stylus nub, 20-key 3D keypad collisions,
+    /// and disables magic `launch()` teleport!
+    pub fn reset_drone(
+        &mut self,
+        ep: EpisodeConfig,
+        perturb: PerturbationConfig,
+        drone_perturb: DronePerturbation,
+    ) -> Result<(AgentObservation, DroneProprio), String> {
+        self.episode = ep;
+        self.perturb = perturb;
+        self.drone_perturb = drone_perturb;
+        self.drone_mode = true;
+        self.monitor_status = 0;
+        self.last_run_trigger = 0;
+        self.last_sim_residual_q16 = 0;
+        self.cart.set_fuel(self.fuel_per_step)?;
+
+        let cfg1 = [
+            ep.ball_pos[0],
+            ep.ball_pos[1],
+            ep.ball_pos[2],
+            ep.ball_vel[0],
+            ep.ball_vel[1],
+            ep.ball_vel[2],
+            ep.goal_x,
+            ep.goal_z,
+            ep.goal_radius,
+            ep.barrier_x0,
+            ep.barrier_x1,
+            ep.barrier_y1,
+            ep.barrier_z0,
+            ep.gravity_y,
+            ep.wind_x,
+            ep.restitution_q16,
+        ];
+        let cfg2 = [ep.drag_q16, ep.ramp_x0, ep.ramp_x1, ep.ramp_slope_q16];
+        let pcfg = [
+            perturb.motor_yaw_bias_bam,
+            perturb.cam_yaw_offset_bam,
+            if perturb.motor_speed_scale_q16 > 0 {
+                perturb.motor_speed_scale_q16
+            } else {
+                65536
+            },
+            0,
+        ];
+        let ncfg = [
+            ep.noise.ep_seed,
+            ep.noise.sensor_noise_q,
+            ep.noise.wind_gust_q,
+            ep.noise.cam_jitter_bam,
+        ];
+        let lcfg = [ep.law.id(), ep.law_param0, ep.law_param1, 0];
+        let dpcfg = [
+            drone_perturb.nub_offset_x_q16,
+            drone_perturb.nub_offset_y_q16,
+            drone_perturb.thruster_bias_x_q16,
+            0,
+        ];
+        self.cart.write_i32_buffer("reset_cfg", &cfg1)?;
+        self.cart.write_i32_buffer("reset_cfg2", &cfg2)?;
+        self.cart.write_i32_buffer("perturb_cfg", &pcfg)?;
+        self.cart.write_i32_buffer("noise_cfg", &ncfg)?;
+        self.cart.write_i32_buffer("law_cfg", &lcfg)?;
+        self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
+        self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
+        self.cart.write_i32_buffer("agent_cmd", &[2, 0, 0, 0])?;
+        self.cart.call_void("reset_world")?;
+        let obs = self.observe()?;
+        let dp = self.drone_proprio()?;
+        Ok((obs, dp))
+    }
+
+    /// Read strictly honest embodied drone proprioception (`drone_proprio[0..12]`).
+    pub fn drone_proprio(&self) -> Result<DroneProprio, String> {
+        let p = self.cart.read_i32_buffer("drone_proprio")?;
+        Ok(DroneProprio {
+            pos: [p[0], p[1], p[2]],
+            vel: [p[3], p[4], p[5]],
+            yaw_bam: p[6],
+            pitch_bam: p[7],
+            holding_ball: p[8] != 0,
+            code_len: p[9].max(0) as usize,
+            last_typed_kid: p[10],
+            run_trigger_count: p[11],
+        })
+    }
+
+    /// Read the exact tokens currently in `state buffer code_buf[0..code_len]` that were
+    /// physically typed via 3D stylus-keycap AABB collisions.
+    pub fn read_physical_code_buf(&self) -> Result<Vec<i32>, String> {
+        let dp = self.drone_proprio()?;
+        let raw = self.cart.read_i32_buffer("code_buf")?;
+        Ok(raw[..dp.code_len.min(raw.len())].to_vec())
+    }
+
+    /// Step embodied Stylus-Drone physics by 1 tick (`1/32 s`).
+    /// If — and ONLY if — the stylus physically collided with keycap 19 (`RUN`), the host reads
+    /// `code_buf`, parses it, compiles `.Wrela` in-process via `wrelac`, updates the 3D monitor
+    /// status (`1=OK`, `2=ERR`), and returns the result.
+    pub fn step_drone(
+        &mut self,
+        engine: &WrelaEngine,
+        act: DroneAction,
+    ) -> Result<(AgentObservation, DroneProprio, Option<Result<PhysicalRunResult, String>>), String>
+    {
+        self.cart.set_fuel(self.fuel_per_step)?;
+        self.cart.write_i32_buffer(
+            "agent_cmd",
+            &[2, act.thrust_x_q16, act.thrust_y_q16, act.thrust_z_q16],
+        )?;
+        self.cart.write_i32_buffer(
+            "drone_cmd",
+            &[
+                1,
+                act.d_yaw_bam,
+                act.d_pitch_bam,
+                if act.grab { 1 } else { 0 },
+            ],
+        )?;
+        let _tick = self.cart.call_i32("step_physics", &[])?;
+        let dp = self.drone_proprio()?;
+
+        let mut run_event = None;
+        if dp.run_trigger_count > self.last_run_trigger {
+            self.last_run_trigger = dp.run_trigger_count;
+            let tokens = self.read_physical_code_buf()?;
+            match parse_physical_code_buf(&tokens) {
+                Ok(mut parsed) => {
+                    parsed.goal_radius = self.episode.goal_radius;
+                    let t0 = std::time::Instant::now();
+                    match InnerWrelaComputer::from_params(engine, parsed, 5_000_000) {
+                        Ok(sim) => {
+                            let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            self.monitor_status = 1; // OK
+                            run_event = Some(Ok(PhysicalRunResult {
+                                typed_tokens: tokens,
+                                parsed_params: parsed,
+                                sim,
+                                compile_ms,
+                            }));
+                        }
+                        Err(e) => {
+                            self.monitor_status = 2; // ERR
+                            run_event = Some(Err(format!("wrelac compile error: {e}")));
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.monitor_status = 2; // ERR (real typo / syntax error!)
+                    run_event = Some(Err(e));
+                }
+            }
+            // Reflect compile status visually on the 3D terminal monitor (`mat=14` OK / `mat=15` ERR)
+            let dpcfg = [
+                self.drone_perturb.nub_offset_x_q16,
+                self.drone_perturb.nub_offset_y_q16,
+                self.drone_perturb.thruster_bias_x_q16,
+                self.monitor_status,
+            ];
+            self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
+        }
+
+        let obs = self.observe()?;
+        Ok((obs, dp, run_event))
     }
 
     pub fn step(&mut self, act: AgentAction) -> Result<AgentObservation, String> {
@@ -884,4 +1300,87 @@ pub fn extract_ray_centroids(obs: &AgentObservation) -> ([f32; 4], [f32; 4]) {
         [0.0, 0.0, 1.0, 0.0]
     };
     (ball_feat, goal_feat)
+}
+
+/// Strictly raycast-only visual detector for a specific physical 3D keycap (`target_kid in 0..20`)
+/// in the drone's 16x12 first-person eye view (`eye_mat == 20 + target_kid`).
+/// Returns `Some([screen_cx, screen_cy, min_depth_m, ray_area])` — ZERO oracle keycap coordinates!
+pub fn extract_keycap_ray_target(obs: &AgentObservation, target_kid: i32) -> Option<[f32; 4]> {
+    let want_mat = 20 + target_kid;
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut min_d = 32.0f32;
+    let mut cnt = 0.0f32;
+    for py in 0..EYE_H {
+        for px in 0..EYE_W {
+            let idx = py * EYE_W + px;
+            if obs.eye_mat[idx] == want_mat {
+                sx += (px as f32 - 7.5) / 7.5;
+                sy += (5.5 - py as f32) / 5.5;
+                let d = (obs.eye_depth[idx] as f32) / 4096.0;
+                if d < min_d {
+                    min_d = d;
+                }
+                cnt += 1.0;
+            }
+        }
+    }
+    if cnt > 0.0 {
+        Some([sx / cnt, sy / cnt, min_d, (cnt / 16.0).min(1.0)])
+    } else {
+        None
+    }
+}
+
+/// Strictly raycast-only third-person mirror perception of the drone chassis (`mat == 9`)
+/// and true physical stylus tip (`mat == 10`). ZERO ground-truth perturbation scalars!
+/// Returns `[nub_dx_screen, nub_dy_screen, nub_depth_delta, nub_visible, body_cx, body_cy]`.
+pub fn extract_drone_mirror_nub_features(obs: &AgentObservation) -> [f32; 6] {
+    let Some(c) = &obs.curtain else {
+        return [0.0; 6];
+    };
+    let mut bx = 0.0f32;
+    let mut by = 0.0f32;
+    let mut bd = 32.0f32;
+    let mut bn = 0.0f32;
+    let mut nx = 0.0f32;
+    let mut ny = 0.0f32;
+    let mut nd = 32.0f32;
+    let mut nn = 0.0f32;
+    for py in 0..EYE_H {
+        for px in 0..EYE_W {
+            let idx = py * EYE_W + px;
+            let m = c.mirror_mat[idx];
+            let d = (c.mirror_depth[idx] as f32) / 4096.0;
+            let sx = (px as f32 - 7.5) / 7.5;
+            let sy = (5.5 - py as f32) / 5.5;
+            if m == 9 {
+                bx += sx;
+                by += sy;
+                if d < bd { bd = d; }
+                bn += 1.0;
+            } else if m == 10 {
+                nx += sx;
+                ny += sy;
+                if d < nd { nd = d; }
+                nn += 1.0;
+            }
+        }
+    }
+    if bn > 0.0 && nn > 0.0 {
+        let bcx = bx / bn;
+        let bcy = by / bn;
+        let ncx = nx / nn;
+        let ncy = ny / nn;
+        [
+            (ncx - bcx) * 3.0,
+            (ncy - bcy) * 3.0,
+            (nd - bd) * 4.0,
+            1.0,
+            bcx,
+            bcy,
+        ]
+    } else {
+        [0.0; 6]
+    }
 }

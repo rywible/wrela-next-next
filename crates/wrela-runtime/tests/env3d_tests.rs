@@ -184,3 +184,180 @@ fn curtain_modes_causally_reflect_or_hide_self_perturbations() {
     assert_ne!(scr.mirror_mat, curt.mirror_mat);
     assert_ne!(scr.outer_state_hash, curt.outer_state_hash);
 }
+
+#[test]
+fn embodied_drone_physical_keypad_collisions_and_ball_throw_enforce_zero_shortcuts() {
+    use wrela_runtime::env3d::{
+        extract_drone_mirror_nub_features, DroneAction, DronePerturbation,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::On).unwrap();
+
+    let ep = EpisodeConfig {
+        ball_pos: [65536, 65536, 98304], // (1.0m, 1.0m, 1.5m)
+        ball_vel: [0, 0, 0],
+        gravity_y: -642253, // -9.8 m/s^2
+        wind_x: 0,
+        goal_x: 0,
+        goal_z: 360448, // 5.5 m
+        ..EpisodeConfig::default()
+    };
+
+    // Helper: simple PD flight controller to drive the drone chassis to target (tx, ty, tz) in meters
+    let fly_to = |host: &mut World3DHost, tx: f32, ty: f32, tz: f32, ticks: usize, grab: bool| {
+        let mut last_run = None;
+        for _ in 0..ticks {
+            let dp = host.drone_proprio().unwrap();
+            let px = dp.pos[0] as f32 / 65536.0;
+            let py = dp.pos[1] as f32 / 65536.0;
+            let pz = dp.pos[2] as f32 / 65536.0;
+            let vx = dp.vel[0] as f32 / 65536.0;
+            let vy = dp.vel[1] as f32 / 65536.0;
+            let vz = dp.vel[2] as f32 / 65536.0;
+            let ax = ((tx - px) * 28.0 - vx * 7.5).clamp(-22.0, 22.0);
+            let ay = ((ty - py) * 28.0 - vy * 7.5).clamp(-22.0, 22.0);
+            let az = ((tz - pz) * 28.0 - vz * 7.5).clamp(-22.0, 22.0);
+            let (_, _, run_ev) = host
+                .step_drone(
+                    &engine,
+                    DroneAction {
+                        thrust_x_q16: (ax * 65536.0) as i32,
+                        thrust_y_q16: (ay * 65536.0) as i32,
+                        thrust_z_q16: (az * 65536.0) as i32,
+                        d_yaw_bam: 0,
+                        d_pitch_bam: 0,
+                        grab,
+                    },
+                )
+                .unwrap();
+            if run_ev.is_some() {
+                last_run = run_ev;
+            }
+        }
+        last_run
+    };
+
+    let (_, _) = host
+        .reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(host.read_physical_code_buf().unwrap().is_empty());
+
+    // Keycap (row=2, col=2) = kid 12 ('G'): center x = -2.75 + 2*0.40 + 0.16 = -1.79m, y = 0.64 + 2*0.38 + 0.15 = 1.55m
+    // Stylus protrudes +0.45m in +Z, so pressing past KP_PRESS_Z=1.91m requires chassis z >= 1.48m!
+    // 1. Hover in front of keycap 12 without touching -> code_buf stays EMPTY!
+    fly_to(&mut host, -1.79, 1.55, 1.25, 30, false);
+    assert!(
+        host.read_physical_code_buf().unwrap().is_empty(),
+        "hovering without physical collision must NOT register any keystroke"
+    );
+
+    // 2. Push physically into keycap 12 ('G') -> registers [12]!
+    fly_to(&mut host, -1.79, 1.55, 1.54, 18, false);
+    assert_eq!(host.read_physical_code_buf().unwrap(), vec![12]);
+
+    // 3. Retract and push into the 8cm DEAD BEZEL GAP between col 2 & col 3 (x = -1.59m) -> NO keystroke!
+    fly_to(&mut host, -1.59, 1.55, 1.20, 22, false);
+    fly_to(&mut host, -1.59, 1.55, 1.54, 18, false);
+    assert_eq!(
+        host.read_physical_code_buf().unwrap(),
+        vec![12],
+        "poking the dead bezel gap between keys must register NO keystroke"
+    );
+
+    // 4. Retract and shift +0.40m right to neighbor keycap 13 ('W', x = -1.39m) -> registers [12, 13]!
+    fly_to(&mut host, -1.39, 1.55, 1.20, 22, false);
+    fly_to(&mut host, -1.39, 1.55, 1.54, 18, false);
+    assert_eq!(host.read_physical_code_buf().unwrap(), vec![12, 13]);
+
+    // 5. Physically press BKSP (kid 17: row=3, col=2 -> x=-1.79, y=1.93) -> deletes 13, leaving [12]!
+    fly_to(&mut host, -1.79, 1.93, 1.20, 24, false);
+    fly_to(&mut host, -1.79, 1.93, 1.54, 18, false);
+    assert_eq!(host.read_physical_code_buf().unwrap(), vec![12]);
+
+    // 6. Physically press RUN (kid 19: row=3, col=4 -> x=-0.99, y=1.93) on invalid incomplete buffer [12]
+    //    -> MUST trigger real parse/compile error (monitor_status = 2)!
+    fly_to(&mut host, -0.99, 1.93, 1.20, 24, false);
+    let run_err = fly_to(&mut host, -0.99, 1.93, 1.54, 18, false);
+    assert!(
+        matches!(run_err, Some(Err(_))),
+        "pressing RUN on incomplete code_buf [12] must yield a real syntax error"
+    );
+    assert_eq!(host.monitor_status, 2);
+
+    // 7. Verify hidden nub_offset physically hits WRONG neighbor keycap AND visibly shifts mirror rays!
+    let (obs_clean, _) = host
+        .reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    let f_clean = extract_drone_mirror_nub_features(&obs_clean);
+
+    let (obs_pert, _) = host
+        .reset_drone(
+            ep,
+            PerturbationConfig::default(),
+            DronePerturbation {
+                nub_offset_x_q16: 26214, // +0.40m bent stylus -> aiming at key 12 physically hits key 13!
+                nub_offset_y_q16: 0,
+                thruster_bias_x_q16: 0,
+            },
+        )
+        .unwrap();
+    let f_pert = extract_drone_mirror_nub_features(&obs_pert);
+    assert!(
+        f_pert[3] > 0.5 && (f_pert[0] - f_clean[0]).abs() > 0.25,
+        "third-person mirror must visually reveal hidden stylus nub offset: clean={f_clean:?} vs pert={f_pert:?}"
+    );
+    fly_to(&mut host, -1.79, 1.55, 1.20, 25, false);
+    fly_to(&mut host, -1.79, 1.55, 1.54, 18, false);
+    assert_eq!(
+        host.read_physical_code_buf().unwrap(),
+        vec![13],
+        "aiming chassis at key 12 with +0.40m bent stylus must physically hit neighbor key 13!"
+    );
+
+    // 8. Verify physical grab-accelerate-release ball throwing (no teleport!)
+    host.reset_drone(ep, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Fly stylus tip to ball at (1.0, 1.0, 1.5) -> chassis at (1.0, 1.0, 1.05) and grab
+    fly_to(&mut host, 1.0, 1.0, 1.05, 35, true);
+    assert!(
+        host.drone_proprio().unwrap().holding_ball,
+        "drone must physically grab the ball when stylus tip reaches it"
+    );
+    // Accelerate forward (+Z) and upward (+Y) while holding, then release!
+    for _ in 0..8 {
+        host.step_drone(
+            &engine,
+            DroneAction {
+                thrust_x_q16: 0,
+                thrust_y_q16: 1_200_000,
+                thrust_z_q16: 1_572_864,
+                d_yaw_bam: 0,
+                d_pitch_bam: 0,
+                grab: true,
+            },
+        )
+        .unwrap();
+    }
+    let (_, dp_rel, _) = host
+        .step_drone(
+            &engine,
+            DroneAction {
+                grab: false,
+                ..DroneAction::default()
+            },
+        )
+        .unwrap();
+    assert!(!dp_rel.holding_ball);
+    let em_before = host.host_eval_metrics().unwrap();
+    for _ in 0..20 {
+        host.step_drone(&engine, DroneAction::default()).unwrap();
+    }
+    let em_after = host.host_eval_metrics().unwrap();
+    assert!(
+        em_after.ball_z > em_before.ball_z + 131072,
+        "physically thrown ball must fly forward > 2m after release (before={}, after={})",
+        em_before.ball_z,
+        em_after.ball_z
+    );
+}

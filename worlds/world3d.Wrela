@@ -15,18 +15,38 @@ const ROOM_MAX_Z: i32 = 524288;  // 8.0 m
 const BALL_R: i32 = 16384;       // 0.25 m
 const AGENT_Y: i32 = 98304;      // 1.50 m eye height
 const AGENT_Z: i32 = 39322;      // 0.60 m from front wall
+const DRONE_R: i32 = 14418;      // 0.22 m drone chassis radius
+const NUB_LEN: i32 = 29491;      // 0.45 m rigid front stylus length
+
+// Physical 5x4 = 20-key 3D keypad mounted on front-left terminal console (facing -Z)
+const KP_X0: i32 = -180224;      // -2.75 m
+const KP_PITCH_X: i32 = 26214;   // 0.40 m col spacing
+const KP_KEY_W: i32 = 20972;     // 0.32 m keycap width (0.08 m dead bezel gap)
+const KP_Y0: i32 = 41943;        // 0.64 m
+const KP_PITCH_Y: i32 = 24904;   // 0.38 m row spacing
+const KP_KEY_H: i32 = 19661;     // 0.30 m keycap height (0.08 m dead bezel gap)
+const KP_Z_FRONT: i32 = 121897;  // 1.86 m front face of keycaps
+const KP_PRESS_Z: i32 = 125174;  // 1.91 m physical trigger depth (+5 cm depression)
+const KP_Z_BACK: i32 = 131072;   // 2.00 m solid console backplate
 
 // Persistent world state (contiguous segment: auto-exports state_ptr, state_len, state_hash)
-// [0..3]  ball x, y, z
-// [3..6]  ball vx, vy, vz
-// [6..9]  goal gx, gz, goal_radius
-// [9..13] barrier bx0, bx1, by1, bz0  (bz1 = bz0 + 26214)
+// [0..3]   ball x, y, z
+// [3..6]   ball vx, vy, vz
+// [6..9]   goal gx, gz, goal_radius
+// [9..13]  barrier bx0, bx1, by1, bz0  (bz1 = bz0 + 26214)
 // [13..16] ramp rx0, rx1, ramp_slope_q16 (active for z in [144179, 275251])
 // [16..20] physics: gravity_y, wind_x, restitution_q16, drag_q16
 // [20..24] agent_yaw, launched, tick, ball_bounces
 // [24..28] last_cmd_yaw, last_cmd_pitch, last_cmd_speed, effective_aim_yaw
-// [28..32] law_id (0=LinearDrag, 1=QuadraticDrag, 2=CentralAttractor, 3=WindShearWall), law_p0, law_p1, reserved
-state buffer world_state[32]: i32;
+// [28..32] law_id, law_p0, law_p1, reserved
+// [32..38] drone x, y, z, vx, vy, vz
+// [38..42] drone yaw_bam, pitch_bam, holding_ball (0/1), kp_pressed_kid (-1 or 0..19)
+// [42..45] code_len (0..64), last_typed_kid (-1 or 0..19), run_trigger_count
+// [45..48] cached physical stylus tip nub_x, nub_y, nub_z
+state buffer world_state[48]: i32;
+
+// Physically typed token buffer (writable ONLY via real 3D nub-keycap AABB collisions!)
+state buffer code_buf[64]: i32;
 
 // Host-written inputs (compile-time read-only inside .Wrela)
 // reset_cfg[0..16]:
@@ -52,6 +72,22 @@ input buffer noise_cfg[4]: i32;
 //                1: law_param0 (Q16: k_quad / k_attr / shear_wind_x),
 //                2: law_param1 (Q16: attractor_x), 3: unused
 input buffer law_cfg[4]: i32;
+
+// drone_cmd[0..4]:
+//   0: drone_mode (0=legacy fixed turret, 1=embodied stylus-drone body + 3D keypad + physical throw)
+//   1: d_yaw_bam, 2: d_pitch_bam, 3: grab_flag (0=release, 1=physical grab within nub contact range)
+// When drone_mode == 1, agent_cmd[1..4] are 3D thruster accelerations (thrust_x, thrust_y, thrust_z in Q16).
+input buffer drone_cmd[4]: i32;
+
+// drone_perturb[0..4]:
+//   0: nub_offset_x_q16, 1: nub_offset_y_q16, 2: thruster_bias_x_q16,
+//   3: monitor_status (0=idle, 1=compile OK, 2=compile ERR; host display feedback only)
+input buffer drone_perturb[4]: i32;
+
+// Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
+// [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
+// [6..8]: yaw, pitch, [8]: holding_ball, [9]: code_len, [10]: last_typed_kid, [11]: run_trigger_count
+output buffer drone_proprio[12]: i32;
 
 // First-person eye outputs (16 x 12 = 192 rays)
 output buffer eye_depth[192]: i32;
@@ -139,7 +175,45 @@ export fn reset_world() {
     world_state[29] = law_cfg[1];
     world_state[30] = law_cfg[2];
     world_state[31] = 0;
+    // Embodied drone initial pose at (0, 1.50m, 0.60m), facing +Z, empty physical keypad buffer
+    world_state[32] = 0;
+    world_state[33] = AGENT_Y;
+    world_state[34] = AGENT_Z;
+    world_state[35] = 0;
+    world_state[36] = 0;
+    world_state[37] = 0;
+    world_state[38] = 0;
+    world_state[39] = 0;
+    world_state[40] = 0;  // holding_ball
+    world_state[41] = -1; // kp_pressed_kid (released)
+    world_state[42] = 0;  // code_len
+    world_state[43] = -1; // last_typed_kid
+    world_state[44] = 0;  // run_trigger_count
+    world_state[45] = drone_perturb[0];
+    world_state[46] = AGENT_Y + drone_perturb[1];
+    world_state[47] = AGENT_Z + NUB_LEN;
+    let mut ci: i32 = 0;
+    while ci < 64 {
+        code_buf[ci] = -1;
+        ci += 1;
+    }
+    update_drone_proprio();
     update_eval_metrics();
+}
+
+fn update_drone_proprio() {
+    drone_proprio[0] = world_state[32];
+    drone_proprio[1] = world_state[33];
+    drone_proprio[2] = world_state[34];
+    drone_proprio[3] = world_state[35];
+    drone_proprio[4] = world_state[36];
+    drone_proprio[5] = world_state[37];
+    drone_proprio[6] = world_state[38];
+    drone_proprio[7] = world_state[39];
+    drone_proprio[8] = world_state[40];
+    drone_proprio[9] = world_state[42];
+    drone_proprio[10] = world_state[43];
+    drone_proprio[11] = world_state[44];
 }
 
 fn update_eval_metrics() {
@@ -162,37 +236,218 @@ fn update_eval_metrics() {
 
 // Advance deterministic 3D rigid-ball physics by one 1/32 s tick.
 export fn step_physics() -> i32 {
-    // Handle agent launch command (irreversible once fired!)
+    let drone_mode: i32 = drone_cmd[0];
     let cmd_kind: i32 = agent_cmd[0];
     let cmd_yaw: i32 = agent_cmd[1];
     let cmd_pitch: i32 = agent_cmd[2];
     let cmd_speed: i32 = agent_cmd[3];
 
-    world_state[20] = cmd_yaw;
-    world_state[24] = cmd_yaw;
-    world_state[25] = cmd_pitch;
-    world_state[26] = cmd_speed;
+    if drone_mode == 0 {
+        world_state[20] = cmd_yaw;
+        world_state[24] = cmd_yaw;
+        world_state[25] = cmd_pitch;
+        world_state[26] = cmd_speed;
 
-    let motor_bias: i32 = perturb_cfg[0];
-    let speed_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
-    let eff_yaw: i32 = cmd_yaw + motor_bias;
-    world_state[27] = eff_yaw;
+        let motor_bias: i32 = perturb_cfg[0];
+        let speed_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
+        let eff_yaw: i32 = cmd_yaw + motor_bias;
+        world_state[27] = eff_yaw;
 
-    if cmd_kind == 1 && world_state[21] == 0 {
-        world_state[21] = 1; // Irreversible launch committed
-        let eff_speed: i32 = q16_mul(cmd_speed, speed_scale);
-        let sy: i32 = q14_to_q16(sin_c1_q14(eff_yaw));
-        let cy: i32 = q14_to_q16(cos_c1_q14(eff_yaw));
-        let sp: i32 = q14_to_q16(sin_c1_q14(cmd_pitch));
-        let cp: i32 = q14_to_q16(cos_c1_q14(cmd_pitch));
-        // Forward is +Z, right is +X, up is +Y
-        let horiz: i32 = q16_mul(eff_speed, cp);
-        world_state[0] = 0;
-        world_state[1] = 65536; // Launch from 1.0 m height
-        world_state[2] = 65536; // 1.0 m in front of agent
-        world_state[3] = q16_mul(horiz, sy);
-        world_state[4] = q16_mul(eff_speed, sp);
-        world_state[5] = q16_mul(horiz, cy);
+        if cmd_kind == 1 && world_state[21] == 0 {
+            world_state[21] = 1; // Legacy irreversible launch
+            let eff_speed: i32 = q16_mul(cmd_speed, speed_scale);
+            let sy: i32 = q14_to_q16(sin_c1_q14(eff_yaw));
+            let cy: i32 = q14_to_q16(cos_c1_q14(eff_yaw));
+            let sp: i32 = q14_to_q16(sin_c1_q14(cmd_pitch));
+            let cp: i32 = q14_to_q16(cos_c1_q14(cmd_pitch));
+            let horiz: i32 = q16_mul(eff_speed, cp);
+            world_state[0] = 0;
+            world_state[1] = 65536;
+            world_state[2] = 65536;
+            world_state[3] = q16_mul(horiz, sy);
+            world_state[4] = q16_mul(eff_speed, sp);
+            world_state[5] = q16_mul(horiz, cy);
+        }
+    } else {
+        // Embodied Stylus-Drone Physics (NO magic launch teleport!)
+        let mut dx_p: i32 = world_state[32];
+        let mut dy_p: i32 = world_state[33];
+        let mut dz_p: i32 = world_state[34];
+        let mut dvx: i32 = world_state[35];
+        let mut dvy: i32 = world_state[36];
+        let mut dvz: i32 = world_state[37];
+        let dyaw: i32 = (world_state[38] + max(-2048, min(2048, drone_cmd[1]))) & 65535;
+        let dpitch: i32 = max(-10000, min(10000, world_state[39] + max(-1024, min(1024, drone_cmd[2]))));
+
+        // Fast bounded 3D thrusters (+/- 36 m/s^2 burst) + light air damping (0.94) + optional hidden thruster bias
+        let tx: i32 = max(-2359296, min(2359296, agent_cmd[1])) + drone_perturb[2];
+        let ty: i32 = max(-2359296, min(2359296, agent_cmd[2]));
+        let tz: i32 = max(-2359296, min(2359296, agent_cmd[3]));
+        dvx = q16_mul(dvx + (tx >> 5), 61604); // ~0.94 damping
+        dvy = q16_mul(dvy + (ty >> 5), 61604);
+        dvz = q16_mul(dvz + (tz >> 5), 61604);
+
+        dx_p = dx_p + (dvx >> 5);
+        dy_p = dy_p + (dvy >> 5);
+        dz_p = dz_p + (dvz >> 5);
+
+        // Room boundary collisions for drone body
+        let dmax_x: i32 = ROOM_HALF_X - DRONE_R;
+        let dmax_y: i32 = ROOM_MAX_Y - DRONE_R;
+        let dmax_z: i32 = ROOM_MAX_Z - DRONE_R;
+        if dx_p < (0 - dmax_x) { dx_p = 0 - dmax_x; if dvx < 0 { dvx = 0; } }
+        if dx_p > dmax_x { dx_p = dmax_x; if dvx > 0 { dvx = 0; } }
+        if dy_p < DRONE_R { dy_p = DRONE_R; if dvy < 0 { dvy = 0; } }
+        if dy_p > dmax_y { dy_p = dmax_y; if dvy > 0 { dvy = 0; } }
+        if dz_p < DRONE_R { dz_p = DRONE_R; if dvz < 0 { dvz = 0; } }
+        if dz_p > dmax_z { dz_p = dmax_z; if dvz > 0 { dvz = 0; } }
+
+        // Solid console housing collision ([-2.85, -0.65] x [0.55, 3.15] x [2.00, 2.25])
+        let cx0: i32 = -186778 - DRONE_R;
+        let cx1: i32 = -42598 + DRONE_R;
+        let cy0: i32 = 36045 - DRONE_R;
+        let cy1: i32 = 206438 + DRONE_R;
+        let cz0: i32 = KP_Z_BACK - DRONE_R;
+        let cz1: i32 = 147456 + DRONE_R;
+        if dx_p > cx0 && dx_p < cx1 && dy_p > cy0 && dy_p < cy1 && dz_p > cz0 && dz_p < cz1 {
+            if dz_p < 139264 {
+                dz_p = cz0;
+                if dvz > 0 { dvz = 0 - (dvz >> 1); }
+            } else {
+                dz_p = cz1;
+                if dvz < 0 { dvz = 0 - (dvz >> 1); }
+            }
+        }
+
+        // Rigid front stylus tip derived strictly from body pose + NUB_LEN + hidden nub_offset
+        let sy_d: i32 = q14_to_q16(sin_c1_q14(dyaw));
+        let cy_d: i32 = q14_to_q16(cos_c1_q14(dyaw));
+        let sp_d: i32 = q14_to_q16(sin_c1_q14(dpitch));
+        let cp_d: i32 = q14_to_q16(cos_c1_q14(dpitch));
+        let h_nub: i32 = q16_mul(NUB_LEN, cp_d);
+        let nub_x: i32 = dx_p + q16_mul(h_nub, sy_d) + drone_perturb[0];
+        let nub_y: i32 = dy_p + q16_mul(NUB_LEN, sp_d) + drone_perturb[1];
+        let mut nub_z: i32 = dz_p + q16_mul(h_nub, cy_d);
+
+        // 100% PHYSICAL COLLISION-DRIVEN 20-KEY 3D KEYPAD (ZERO SHORTCUTS!)
+        let mut hit_kid: i32 = -1;
+        if nub_z >= KP_PRESS_Z && nub_z <= (KP_Z_BACK + 13107) {
+            let mut row: i32 = 0;
+            while row < 4 {
+                let ky0: i32 = KP_Y0 + row * KP_PITCH_Y;
+                let ky1: i32 = ky0 + KP_KEY_H;
+                if nub_y >= ky0 && nub_y <= ky1 {
+                    let mut col: i32 = 0;
+                    while col < 5 {
+                        let kx0: i32 = KP_X0 + col * KP_PITCH_X;
+                        let kx1: i32 = kx0 + KP_KEY_W;
+                        if nub_x >= kx0 && nub_x <= kx1 {
+                            hit_kid = row * 5 + col;
+                        }
+                        col += 1;
+                    }
+                }
+                row += 1;
+            }
+        }
+        // Physical backplate stop if stylus pushes into the console face
+        if nub_x >= -186778 && nub_x <= -42598 && nub_y >= 36045 && nub_y <= 206438 && nub_z > KP_Z_BACK {
+            let pen: i32 = nub_z - KP_Z_BACK;
+            dz_p = dz_p - pen;
+            nub_z = KP_Z_BACK;
+            if dvz > 0 { dvz = 0 - (dvz >> 1); }
+        }
+        // Debounced rising-edge keycap click -> writes directly to state code_buf!
+        if hit_kid >= 0 {
+            if world_state[41] == -1 {
+                world_state[41] = hit_kid;
+                world_state[43] = hit_kid;
+                let clen: i32 = world_state[42];
+                if hit_kid == 17 {
+                    // Physical BKSP keycap
+                    if clen > 0 {
+                        world_state[42] = clen - 1;
+                        code_buf[clen - 1] = -1;
+                    }
+                } else if hit_kid == 18 {
+                    // Physical CLEAR keycap
+                    world_state[42] = 0;
+                    let mut cj: i32 = 0;
+                    while cj < 64 {
+                        code_buf[cj] = -1;
+                        cj += 1;
+                    }
+                } else if hit_kid == 19 {
+                    // Physical RUN keycap -> increments trigger counter for host compilation
+                    world_state[44] = world_state[44] + 1;
+                } else if clen < 64 {
+                    code_buf[clen] = hit_kid;
+                    world_state[42] = clen + 1;
+                }
+            }
+        } else if nub_z < (KP_Z_FRONT - 1311) || nub_x < -190054 || nub_x > -39322 || nub_y < 32768 || nub_y > 163840 {
+            // Keycap springs back up once stylus retracts > 2 cm or leaves keypad area
+            world_state[41] = -1;
+        }
+
+        // Physical ball grab-accelerate-release or direct stylus strike!
+        let grab_req: i32 = drone_cmd[3];
+        let mut holding: i32 = world_state[40];
+        let bdist: i32 = vec3_norm_q16(nub_x - world_state[0], nub_y - world_state[1], nub_z - world_state[2]);
+        if grab_req != 0 {
+            if holding != 0 || bdist <= (BALL_R + 22938) {
+                holding = 1;
+                world_state[0] = max((0 - ROOM_HALF_X) + BALL_R, min(ROOM_HALF_X - BALL_R, nub_x));
+                world_state[1] = max(BALL_R, min(ROOM_MAX_Y - BALL_R, nub_y));
+                world_state[2] = max(BALL_R, min(ROOM_MAX_Z - BALL_R, nub_z));
+                world_state[3] = dvx;
+                world_state[4] = dvy;
+                world_state[5] = dvz;
+            }
+        } else {
+            if holding != 0 {
+                // Physical release: ball retains exact drone momentum + mark thrown
+                holding = 0;
+                world_state[21] = 1;
+            } else if bdist < (BALL_R + 8192) {
+                // Direct physical stylus strike: real Newton approaching-contact impulse only
+                // (never re-strikes a separating ball right after release!)
+                let rvx: i32 = dvx - world_state[3];
+                let rvy: i32 = dvy - world_state[4];
+                let rvz: i32 = dvz - world_state[5];
+                let sep_x: i32 = world_state[0] - nub_x;
+                let sep_y: i32 = world_state[1] - nub_y;
+                let sep_z: i32 = world_state[2] - nub_z;
+                let approach: i64 = i64(rvx) * i64(sep_x) + i64(rvy) * i64(sep_y) + i64(rvz) * i64(sep_z);
+                if approach > 268435456 {
+                    world_state[3] = world_state[3] + rvx;
+                    world_state[4] = world_state[4] + rvy;
+                    world_state[5] = world_state[5] + rvz;
+                }
+            }
+        }
+
+        world_state[32] = dx_p;
+        world_state[33] = dy_p;
+        world_state[34] = dz_p;
+        world_state[35] = dvx;
+        world_state[36] = dvy;
+        world_state[37] = dvz;
+        world_state[38] = dyaw;
+        world_state[39] = dpitch;
+        world_state[40] = holding;
+        world_state[45] = nub_x;
+        world_state[46] = nub_y;
+        world_state[47] = nub_z;
+        world_state[20] = dyaw;
+    }
+
+    // Skip free-ball integration while physically clamped to the drone stylus!
+    if drone_mode != 0 && world_state[40] != 0 {
+        world_state[22] = world_state[22] + 1;
+        update_drone_proprio();
+        update_eval_metrics();
+        return world_state[22];
     }
 
     let mut x: i32 = world_state[0];
@@ -377,6 +632,7 @@ export fn step_physics() -> i32 {
     world_state[22] = world_state[22] + 1;
     world_state[23] = bounces;
 
+    update_drone_proprio();
     update_eval_metrics();
     world_state[22]
 }
@@ -527,66 +783,151 @@ fn trace_ray(
         }
     }
 
-    // 7. In-room 3D computer desk & terminal monitor on the left-front wall
-    let td: i32 = ray_aabb_t(
-        rox, roy, roz, idx, idy, idz,
-        -229376, -131072, 39322, 117965, 78643, 104858
-    );
-    if td < best_t {
-        best_t = td;
-        best_mat = 8; // In-world computer screen
-        best_shade = 220;
-    }
-
-    // 8. External mirror only: render agent's own body, aim turret beacon (yaw + charge height),
-    //    and eye-camera visor beacon (cam_yaw) visually in 3D! Zero scalar shortcut leaks.
-    if show_agent_body != 0 {
-        let ta: i32 = ray_aabb_t(
+    // 7. In-room 3D computer desk / keypad console & status monitor
+    if drone_cmd[0] == 0 {
+        let td: i32 = ray_aabb_t(
             rox, roy, roz, idx, idy, idz,
-            -19661, 19661, 0, 117965, 19661, 58982
+            -229376, -131072, 39322, 117965, 78643, 104858
         );
-        if ta < best_t {
-            best_t = ta;
-            best_mat = 9; // Agent body
-            best_shade = 200;
+        if td < best_t {
+            best_t = td;
+            best_mat = 8; // In-world computer screen
+            best_shade = 220;
         }
-        // Aim turret beacon 1.05 m in front of agent along effective aim yaw;
-        // vertical elevation visibly reflects launcher power/speed scale!
-        let eff_yaw: i32 = world_state[27];
-        let spd_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
-        let ax: i32 = q16_mul(68813, q14_to_q16(sin_c1_q14(eff_yaw)));
-        let ay: i32 = max(26214, min(147456, 65536 + q16_mul(spd_scale - ONE, 131072)));
-        let az: i32 = AGENT_Z + q16_mul(68813, q14_to_q16(cos_c1_q14(eff_yaw)));
-        let ocx: i32 = rox - ax;
-        let ocy: i32 = roy - ay;
-        let ocz: i32 = roz - az;
-        let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
-        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 5138;
-        let disc: i64 = ((b * b) >> 16) - c;
-        if disc >= 0 {
-            let t_aim: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
-            if t_aim > 1024 && t_aim < best_t {
-                best_t = t_aim;
-                best_mat = 10; // Agent effective aim turret beacon
-                best_shade = 250;
+    } else {
+        // Console housing backplate ([-2.85, -0.65] x [0.55, 2.30] x [2.00, 2.25])
+        let tc_box: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            -186778, -42598, 36045, 150733, KP_Z_BACK, 147456
+        );
+        if tc_box < best_t {
+            best_t = tc_box;
+            best_mat = 8;
+            best_shade = 95;
+        }
+        // Status monitor above keypad ([-2.75, -0.75] x [2.35, 3.15] x [2.00, 2.25])
+        let tm_box: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            -180224, -49152, 154010, 206438, KP_Z_BACK, 147456
+        );
+        if tm_box < best_t {
+            best_t = tm_box;
+            let mstat: i32 = drone_perturb[3];
+            best_mat = select(mstat == 1, 14, select(mstat == 2, 15, 8));
+            best_shade = select(mstat == 1, 245, select(mstat == 2, 175, 210));
+        }
+        // Physical 5x4 = 20 chunky 3D keycaps (fast outer-bbox early-out!)
+        let tk_env: i32 = ray_aabb_t(
+            rox, roy, roz, idx, idy, idz,
+            KP_X0, -49152, KP_Y0, 140902, KP_Z_FRONT, KP_Z_BACK
+        );
+        if tk_env < best_t {
+            let pressed_k: i32 = world_state[41];
+            let mut row: i32 = 0;
+            while row < 4 {
+                let ky0: i32 = KP_Y0 + row * KP_PITCH_Y;
+                let ky1: i32 = ky0 + KP_KEY_H;
+                let mut col: i32 = 0;
+                while col < 5 {
+                    let kid: i32 = row * 5 + col;
+                    let kx0: i32 = KP_X0 + col * KP_PITCH_X;
+                    let kx1: i32 = kx0 + KP_KEY_W;
+                    let kz0: i32 = select(kid == pressed_k, KP_Z_FRONT + 2621, KP_Z_FRONT);
+                    let tk: i32 = ray_aabb_t(
+                        rox, roy, roz, idx, idy, idz,
+                        kx0, kx1, ky0, ky1, kz0, KP_Z_BACK
+                    );
+                    if tk < best_t {
+                        best_t = tk;
+                        best_mat = 20 + kid;
+                        best_shade = select(kid == pressed_k, 255, 160 + ((kid & 3) * 20));
+                    }
+                    col += 1;
+                }
+                row += 1;
             }
         }
-        // Eye-camera visor beacon 0.85 m in front of agent head along effective camera yaw!
-        let cam_yaw_vis: i32 = world_state[20] + perturb_cfg[1];
-        let vx_b: i32 = q16_mul(55706, q14_to_q16(sin_c1_q14(cam_yaw_vis)));
-        let vz_b: i32 = AGENT_Z + q16_mul(55706, q14_to_q16(cos_c1_q14(cam_yaw_vis)));
-        let vcx: i32 = rox - vx_b;
-        let vcy: i32 = roy - 111411; // 1.70 m head height
-        let vcz: i32 = roz - vz_b;
-        let vb: i64 = (i64(vcx) * i64(dx) + i64(vcy) * i64(dy) + i64(vcz) * i64(dz)) >> 16;
-        let vc: i64 = ((i64(vcx) * i64(vcx) + i64(vcy) * i64(vcy) + i64(vcz) * i64(vcz)) >> 16) - 3775;
-        let vdisc: i64 = ((vb * vb) >> 16) - vc;
-        if vdisc >= 0 {
-            let t_vis: i32 = i32((0 - vb) - isqrt64_exact(vdisc << 16));
-            if t_vis > 1024 && t_vis < best_t {
-                best_t = t_vis;
-                best_mat = 11; // Agent camera visor beacon
-                best_shade = 235;
+    }
+
+    // 8. External mirror only: render agent's own body & true stylus/aim visually in 3D!
+    if show_agent_body != 0 {
+        if drone_cmd[0] == 0 {
+            let ta: i32 = ray_aabb_t(
+                rox, roy, roz, idx, idy, idz,
+                -19661, 19661, 0, 117965, 19661, 58982
+            );
+            if ta < best_t {
+                best_t = ta;
+                best_mat = 9; // Agent body
+                best_shade = 200;
+            }
+            let eff_yaw: i32 = world_state[27];
+            let spd_scale: i32 = select(perturb_cfg[2] > 0, perturb_cfg[2], ONE);
+            let ax: i32 = q16_mul(68813, q14_to_q16(sin_c1_q14(eff_yaw)));
+            let ay: i32 = max(26214, min(147456, 65536 + q16_mul(spd_scale - ONE, 131072)));
+            let az: i32 = AGENT_Z + q16_mul(68813, q14_to_q16(cos_c1_q14(eff_yaw)));
+            let ocx: i32 = rox - ax;
+            let ocy: i32 = roy - ay;
+            let ocz: i32 = roz - az;
+            let b: i64 = (i64(ocx) * i64(dx) + i64(ocy) * i64(dy) + i64(ocz) * i64(dz)) >> 16;
+            let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - 5138;
+            let disc: i64 = ((b * b) >> 16) - c;
+            if disc >= 0 {
+                let t_aim: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
+                if t_aim > 1024 && t_aim < best_t {
+                    best_t = t_aim;
+                    best_mat = 10;
+                    best_shade = 250;
+                }
+            }
+            let cam_yaw_vis: i32 = world_state[20] + perturb_cfg[1];
+            let vx_b: i32 = q16_mul(55706, q14_to_q16(sin_c1_q14(cam_yaw_vis)));
+            let vz_b: i32 = AGENT_Z + q16_mul(55706, q14_to_q16(cos_c1_q14(cam_yaw_vis)));
+            let vcx: i32 = rox - vx_b;
+            let vcy: i32 = roy - 111411;
+            let vcz: i32 = roz - vz_b;
+            let vb: i64 = (i64(vcx) * i64(dx) + i64(vcy) * i64(dy) + i64(vcz) * i64(dz)) >> 16;
+            let vc: i64 = ((i64(vcx) * i64(vcx) + i64(vcy) * i64(vcy) + i64(vcz) * i64(vcz)) >> 16) - 3775;
+            let vdisc: i64 = ((vb * vb) >> 16) - vc;
+            if vdisc >= 0 {
+                let t_vis: i32 = i32((0 - vb) - isqrt64_exact(vdisc << 16));
+                if t_vis > 1024 && t_vis < best_t {
+                    best_t = t_vis;
+                    best_mat = 11;
+                    best_shade = 235;
+                }
+            }
+        } else {
+            // Embodied Stylus-Drone: render drone chassis (mat=9) + true perturbed stylus tip (mat=10)!
+            let bx_d: i32 = world_state[32];
+            let by_d: i32 = world_state[33];
+            let bz_d: i32 = world_state[34];
+            let td_body: i32 = ray_aabb_t(
+                rox, roy, roz, idx, idy, idz,
+                bx_d - 14418, bx_d + 14418, by_d - 11141, by_d + 11141, bz_d - 14418, bz_d + 14418
+            );
+            if td_body < best_t {
+                best_t = td_body;
+                best_mat = 9; // Drone chassis
+                best_shade = 195;
+            }
+            let nx_t: i32 = world_state[45];
+            let ny_t: i32 = world_state[46];
+            let nz_t: i32 = world_state[47];
+            let scx: i32 = rox - nx_t;
+            let scy: i32 = roy - ny_t;
+            let scz: i32 = roz - nz_t;
+            let sb: i64 = (i64(scx) * i64(dx) + i64(scy) * i64(dy) + i64(scz) * i64(dz)) >> 16;
+            // Stylus tip visual beacon radius 0.16m (r^2 = 1678 Q16)
+            let sc: i64 = ((i64(scx) * i64(scx) + i64(scy) * i64(scy) + i64(scz) * i64(scz)) >> 16) - 1678;
+            let sdisc: i64 = ((sb * sb) >> 16) - sc;
+            if sdisc >= 0 {
+                let t_nub: i32 = i32((0 - sb) - isqrt64_exact(sdisc << 16));
+                if t_nub > 1024 && t_nub < best_t {
+                    best_t = t_nub;
+                    best_mat = 10; // True stylus nub tip (visibly reveals hidden nub offset in mirror!)
+                    best_shade = 252;
+                }
             }
         }
     }
@@ -630,9 +971,13 @@ export fn render_eyes() -> i32 {
     let ep_seed: i32 = noise_cfg[0];
     let sensor_amp: i32 = noise_cfg[1];
     let cam_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], 0x63616D, noise_cfg[3]);
-    let cam_yaw: i32 = world_state[20] + perturb_cfg[1] + cam_jit; // hidden cam offset + aleatoric jitter
+    let is_drone: i32 = drone_cmd[0];
+    let cam_yaw: i32 = select(is_drone != 0, world_state[38], world_state[20]) + perturb_cfg[1] + cam_jit;
     let sy: i32 = q14_to_q16(sin_c1_q14(cam_yaw));
     let cy: i32 = q14_to_q16(cos_c1_q14(cam_yaw));
+    let eye_ox: i32 = select(is_drone != 0, world_state[32], 0);
+    let eye_oy: i32 = select(is_drone != 0, world_state[33], AGENT_Y);
+    let eye_oz: i32 = select(is_drone != 0, world_state[34], AGENT_Z);
 
     let mut ball_rays: i32 = 0;
     let mut goal_rays: i32 = 0;
@@ -640,14 +985,13 @@ export fn render_eyes() -> i32 {
 
     let mut py: i32 = 0;
     while py < 12 {
-        // Vertical FOV from +0.28 down to -0.52 (tilted slightly down toward room floor)
-        let vy_local: i32 = 18350 - py * 4800;
+        // Vertical FOV: centered in drone mode for keypad+room viewing, slightly tilted down in legacy mode
+        let vy_local: i32 = select(is_drone != 0, 33000 - py * 6000, 18350 - py * 4800);
         let mut px: i32 = 0;
         while px < 16 {
-            // Horizontal FOV across [-0.60, +0.60]
-            let vx_local: i32 = (px * 5243) - 39322;
+            // Horizontal FOV across [-0.60, +0.60] (wider [-0.80, +0.80] in drone mode for full keypad view)
+            let vx_local: i32 = select(is_drone != 0, (px * 6990) - 52428, (px * 5243) - 39322);
             let vz_local: i32 = ONE;
-            // Rotate by cam_yaw around Y axis
             let rdx: i32 = q16_mul(vx_local, cy) + q16_mul(vz_local, sy);
             let rdy: i32 = vy_local;
             let rdz: i32 = q16_mul(vz_local, cy) - q16_mul(vx_local, sy);
@@ -658,7 +1002,7 @@ export fn render_eyes() -> i32 {
 
             let pix: i32 = (py << 4) + px;
             let mat: i32 = trace_ray(
-                0, AGENT_Y, AGENT_Z,
+                eye_ox, eye_oy, eye_oz,
                 dx, dy, dz,
                 0,
                 &mut eye_depth, &mut eye_mat, &mut eye_shade, pix
@@ -694,42 +1038,75 @@ export fn render_eyes() -> i32 {
     ball_rays
 }
 
-// Render 16x12 third-person ceiling mirror view (used ONLY when Curtain == ON).
+// Render 16x12 third-person ceiling/chase mirror view (used ONLY when Curtain == ON).
 export fn render_mirror() -> i32 {
-    // External camera mounted at (2.4m, 3.0m, 4.0m) looking back toward agent (0, 0.9m, 0.6m) & room center
-    let rox: i32 = 157286;
-    let roy: i32 = 196608;
-    let roz: i32 = 262144;
-
-    // Camera basis: forward=(-0.54, -0.54, -0.64), right=(0.76, 0, -0.65), up=(-0.35, 0.84, -0.41)
+    let is_drone: i32 = drone_cmd[0];
     let mut agent_rays: i32 = 0;
-    let mut py: i32 = 0;
-    while py < 12 {
-        let v: i32 = 24000 - py * 4400;
-        let mut px: i32 = 0;
-        while px < 16 {
-            let u: i32 = (px * 4800) - 36000;
-            let rdx: i32 = -35389 + q16_mul(u, 49807) + q16_mul(v, -22938);
-            let rdy: i32 = -35389 + q16_mul(v, 55050);
-            let rdz: i32 = -41943 + q16_mul(u, -42598) + q16_mul(v, -26870);
-            let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
-            let dx: i32 = q16_mul(rdx, inv_l);
-            let dy: i32 = q16_mul(rdy, inv_l);
-            let dz: i32 = q16_mul(rdz, inv_l);
-
-            let pix: i32 = (py << 4) + px;
-            let mat: i32 = trace_ray(
-                rox, roy, roz,
-                dx, dy, dz,
-                1,
-                &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
-            );
-            if mat == 9 || mat == 10 || mat == 11 {
-                agent_rays += 1;
+    if is_drone == 0 {
+        let rox: i32 = 157286;
+        let roy: i32 = 196608;
+        let roz: i32 = 262144;
+        let mut py: i32 = 0;
+        while py < 12 {
+            let v: i32 = 24000 - py * 4400;
+            let mut px: i32 = 0;
+            while px < 16 {
+                let u: i32 = (px * 4800) - 36000;
+                let rdx: i32 = -35389 + q16_mul(u, 49807) + q16_mul(v, -22938);
+                let rdy: i32 = -35389 + q16_mul(v, 55050);
+                let rdz: i32 = -41943 + q16_mul(u, -42598) + q16_mul(v, -26870);
+                let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
+                let dx: i32 = q16_mul(rdx, inv_l);
+                let dy: i32 = q16_mul(rdy, inv_l);
+                let dz: i32 = q16_mul(rdz, inv_l);
+                let pix: i32 = (py << 4) + px;
+                let mat: i32 = trace_ray(
+                    rox, roy, roz,
+                    dx, dy, dz,
+                    1,
+                    &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
+                );
+                if mat == 9 || mat == 10 || mat == 11 {
+                    agent_rays += 1;
+                }
+                px += 1;
             }
-            px += 1;
+            py += 1;
         }
-        py += 1;
+    } else {
+        // Third-person chase mirror behind & above the drone: frames drone chassis (mat=9)
+        // AND true perturbed stylus tip (mat=10) cleanly unoccluded in 16x12 rays!
+        let rox: i32 = world_state[32];
+        let roy: i32 = min(ROOM_MAX_Y - 16384, world_state[33] + 55706); // +0.85 m above
+        let roz: i32 = max(8192, world_state[34] - 72090);               // -1.10 m behind
+        // Basis: forward=(0, -0.55, +0.835), right=(1, 0, 0), up=(0, +0.835, +0.55)
+        let mut py: i32 = 0;
+        while py < 12 {
+            let v: i32 = 24750 - py * 4500;
+            let mut px: i32 = 0;
+            while px < 16 {
+                let u: i32 = (px * 4000) - 30000;
+                let rdx: i32 = u;
+                let rdy: i32 = -36045 + q16_mul(v, 54723);
+                let rdz: i32 = 54723 + q16_mul(v, 36045);
+                let inv_l: i32 = inv_q16_fast(vec3_norm_q16(rdx, rdy, rdz));
+                let dx: i32 = q16_mul(rdx, inv_l);
+                let dy: i32 = q16_mul(rdy, inv_l);
+                let dz: i32 = q16_mul(rdz, inv_l);
+                let pix: i32 = (py << 4) + px;
+                let mat: i32 = trace_ray(
+                    rox, roy, roz,
+                    dx, dy, dz,
+                    1,
+                    &mut mirror_depth, &mut mirror_mat, &mut mirror_shade, pix
+                );
+                if mat == 9 || mat == 10 {
+                    agent_rays += 1;
+                }
+                px += 1;
+            }
+            py += 1;
+        }
     }
     agent_rays
 }
