@@ -1,0 +1,13 @@
+[package]
+name = "wrelac"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic integer-only WebAssembly compiler for .Wrela (0 FP, 0 DIV/REM, 0 imports)"
+
+[dependencies]
+egg = "0.9"
+wasm-encoder = "0.220"
+
+[profile.release]
+opt-level = 3
+lto = true

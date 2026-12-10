@@ -1,0 +1,40 @@
+// examples/kernels.Wrela — Pure combinational i32 kernels demonstrating `egg` equality saturation.
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+inline fn diff_sq(p: Pair) -> i32 {
+    p.a * p.a - p.b * p.b
+}
+
+// Factoring: a*a - b*b -> (a + b) * (a - b) (-1 mul)
+export fn difference_of_squares(a: i32, b: i32) -> i32 {
+    diff_sq(Pair { a: a, b: b })
+}
+
+// Linear interpolation: a * (256 - w) + b * w -> (a << 8) + (b - a) * w (-1 mul)
+export fn lerp_q8(a: i32, b: i32, w: i32) -> i32 {
+    (a * (256 - w) + b * w) >> 8
+}
+
+// Trilinear interpolation (14 muls -> 7 muls via e-graph factoring)
+export fn trilerp_3d(
+    c000: i32, c100: i32, c010: i32, c110: i32,
+    c001: i32, c101: i32, c011: i32, c111: i32,
+    fx: i32, fy: i32, fz: i32
+) -> i32 {
+    let x00: i32 = (c000 * (256 - fx) + c100 * fx) >> 8;
+    let x10: i32 = (c010 * (256 - fx) + c110 * fx) >> 8;
+    let x01: i32 = (c001 * (256 - fx) + c101 * fx) >> 8;
+    let x11: i32 = (c011 * (256 - fx) + c111 * fx) >> 8;
+    let y0: i32 = (x00 * (256 - fy) + x10 * fy) >> 8;
+    let y1: i32 = (x01 * (256 - fy) + x11 * fy) >> 8;
+    (y0 * (256 - fz) + y1 * fz) >> 8
+}
+
+// Constant multiplier CSD elimination (255 * x -> (x << 8) - x, 0 muls)
+export fn scale_255(x: i32) -> i32 {
+    x * 255
+}

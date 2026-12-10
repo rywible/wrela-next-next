@@ -1,0 +1,55 @@
+// std/lifting53.Wrela — Reversible Le Gall / Sweldens (5/3) Integer Wavelet Lifting
+//
+// References: Le Gall & Tabatabai (1988), Sweldens (1996), JPEG 2000 lossless 5/3 lifting.
+// Operates on 4-lane `i32x4` vectors (`v128`):
+//   Forward Predict: odd[i]  -= (even[i] + even[i+1]) >> 1
+//   Forward Update : even[i] += (odd[i-1] + odd[i] + 2) >> 2
+//
+// `wrelac` checks syntactic reversibility on `@reversible` functions and synthesizes
+// `inv_lift53_predict` and `inv_lift53_update` automatically.
+
+@align(64)
+buffer lift_even[32]: v128;
+
+@align(64)
+buffer lift_odd[32]: v128;
+
+@reversible
+inline fn lift53_predict(i: i32, i_next: i32) {
+    lift_odd[i] -= i32x4_shr_s(i32x4_add(lift_even[i], lift_even[i_next]), 1);
+}
+
+@reversible
+inline fn lift53_update(i: i32, i_prev: i32) {
+    lift_even[i] += i32x4_shr_s(i32x4_add(i32x4_add(lift_odd[i_prev], lift_odd[i]), i32x4_splat(2)), 2);
+}
+
+fn lift53_fwd_64() {
+    let mut i: i32 = 0;
+    while i < 32 {
+        let i_next: i32 = select(i < 31, i + 1, 31);
+        lift53_predict(i, i_next);
+        i += 1;
+    }
+    let mut j: i32 = 0;
+    while j < 32 {
+        let j_prev: i32 = select(j > 0, j - 1, 0);
+        lift53_update(j, j_prev);
+        j += 1;
+    }
+}
+
+fn lift53_inv_64() {
+    let mut j: i32 = 31;
+    while j >= 0 {
+        let j_prev: i32 = select(j > 0, j - 1, 0);
+        inv_lift53_update(j, j_prev);
+        j -= 1;
+    }
+    let mut i: i32 = 31;
+    while i >= 0 {
+        let i_next: i32 = select(i < 31, i + 1, 31);
+        inv_lift53_predict(i, i_next);
+        i -= 1;
+    }
+}

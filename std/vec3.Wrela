@@ -1,0 +1,42 @@
+// std/vec3.Wrela — Scalarized 3D Fixed-Point Vector Helpers
+// Structs and inline functions scalarize into flat WASM locals during desugaring.
+
+struct Vec3 {
+    x: i32,
+    y: i32,
+    z: i32,
+}
+
+inline fn vec3(x: i32, y: i32, z: i32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+inline fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+inline fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+inline fn v3_scale_q16(v: Vec3, s: i32) -> Vec3 {
+    let s6: i64 = i64(s);
+    Vec3 {
+        x: i32((i64(v.x) * s6) >> 16),
+        y: i32((i64(v.y) * s6) >> 16),
+        z: i32((i64(v.z) * s6) >> 16),
+    }
+}
+
+inline fn v3_dot_q16(a: Vec3, b: Vec3) -> i64 {
+    (i64(a.x) * i64(b.x) + i64(a.y) * i64(b.y) + i64(a.z) * i64(b.z)) >> 16
+}
+
+inline fn v3_reflect_q16(d: Vec3, n: Vec3) -> Vec3 {
+    let two_dn: i64 = (i64(n.x) * i64(d.x) + i64(n.y) * i64(d.y) + i64(n.z) * i64(d.z)) >> 15;
+    Vec3 {
+        x: d.x - i32((two_dn * i64(n.x)) >> 16),
+        y: d.y - i32((two_dn * i64(n.y)) >> 16),
+        z: d.z - i32((two_dn * i64(n.z)) >> 16),
+    }
+}

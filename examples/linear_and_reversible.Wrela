@@ -1,0 +1,67 @@
+// examples/linear_and_reversible.Wrela — Linear ownership, borrows, enums, and @reversible inverses.
+
+linear struct Handle {
+    id: i32,
+    acc: i32,
+}
+
+enum Op {
+    Add(i32),
+    Sub(i32),
+    Reset,
+}
+
+@align(64)
+buffer rev_state[4]: i32;
+
+inline fn make_handle(id: i32, init: i32) -> Handle {
+    Handle { id: id, acc: init }
+}
+
+inline fn bump_handle(h: &mut Handle, delta: i32) {
+    h.acc = h.acc + delta;
+}
+
+inline fn peek_handle(h: &Handle) -> i32 {
+    h.acc
+}
+
+@consume
+inline fn finish_handle(h: Handle) -> i32 {
+    h.id + h.acc
+}
+
+// Janus-style reversible Feistel-like step; `wrelac` synthesizes `inv_feistel_step`.
+@reversible
+inline fn feistel_step(k: i32) {
+    rev_state[0] ^= (rev_state[1] + k);
+    rev_state[1] += (rev_state[0] ^ 0x5A5A);
+    swap(rev_state[0], rev_state[1]);
+}
+
+export fn run_linear_demo(x: i32, mode: i32) -> i32 {
+    let mut h: Handle = make_handle(10, x);
+    let mut op: Op = Op::Reset;
+    if mode == 0 {
+        op = Op::Add(7);
+    } else if mode == 1 {
+        op = Op::Sub(3);
+    }
+    let delta: i32 = match op {
+        Op::Add(v) => v,
+        Op::Sub(v) => 0 - v,
+        Op::Reset => 0 - peek_handle(&h),
+    };
+    bump_handle(&mut h, delta);
+    finish_handle(h)
+}
+
+// Applies feistel_step followed by compiler-synthesized inv_feistel_step.
+// Returns 0 iff state is restored bit-identically.
+export fn verify_reversible_roundtrip(a: i32, b: i32, k: i32) -> i32 {
+    rev_state[0] = a;
+    rev_state[1] = b;
+    feistel_step(k);
+    inv_feistel_step(k);
+    (rev_state[0] ^ a) | (rev_state[1] ^ b)
+}

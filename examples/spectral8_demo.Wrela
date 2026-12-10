@@ -1,0 +1,17 @@
+// examples/spectral8_demo.Wrela — 8-Band SIMD128 Spectral Bounce + CIE 1931 -> sRGB Projection
+
+use "../std/spectral8.Wrela";
+
+export fn init_spectral() {
+    init_math_tables();
+    spec8_init();
+}
+
+// Evaluates one 8-band spectral bounce: L_out(lambda) = (emitter * intensity) * mat[mat_id]
+// and projects the resulting 8-band spectrum to packed ABGR8 via CIE 1931 -> Rec.709 sRGB.
+export fn shade_material_rgba(mat_id: i32, intensity_q12: i32) -> i32 {
+    let id: i32 = max(0, min(7, mat_id));
+    let irrad: v128 = spec8_scale_q15(spec_mats[0], intensity_q12);
+    let out_spec: v128 = spec8_mul_q15(irrad, spec_mats[id]);
+    spec8_to_rgba(out_spec)
+}

@@ -1,0 +1,1031 @@
+//! Lexer and recursive-descent parser for `.Wrela` source files.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Ident(String),
+    Int(i64),
+    Str(String),
+    Use,
+    Memory,
+    Const,
+    Buffer,
+    Linear,
+    Affine,
+    Struct,
+    Enum,
+    Match,
+    Inline,
+    Fn,
+    Export,
+    Let,
+    Mut,
+    If,
+    Else,
+    While,
+    Break,
+    Return,
+    At,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    ColonColon,
+    Semi,
+    Dot,
+    Arrow,
+    FatArrow,
+    Eq,
+    PlusEq,
+    MinusEq,
+    CaretEq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AmpAmp,
+    PipePipe,
+    Plus,
+    Minus,
+    Star,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    ShrS,
+    ShrU,
+    Eof,
+}
+
+fn lex(src: &str, file: &str) -> Result<Vec<Tok>, String> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i] as char;
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' || c == '%' {
+            return Err(format!(
+                "{file}: integer-only rule violation: operator '{c}' (division/remainder) is forbidden in Wrela; use shifts or reciprocal fixed-point math"
+            ));
+        }
+        if c == '"' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != b'"' {
+                i += 1;
+            }
+            if i >= b.len() {
+                return Err(format!("{file}: unterminated string literal"));
+            }
+            out.push(Tok::Str(src[start..i].to_string()));
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = i;
+            if c == '0' && i + 1 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+                i += 2;
+                let hstart = i;
+                while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                    i += 1;
+                }
+                let raw: String = src[hstart..i].chars().filter(|&ch| ch != '_').collect();
+                let v = u64::from_str_radix(&raw, 16)
+                    .map_err(|e| format!("{file}: bad hex literal '0x{raw}': {e}"))?;
+                out.push(Tok::Int(v as i64));
+                continue;
+            }
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'.' {
+                return Err(format!(
+                    "{file}: integer-only rule violation: floating-point literal near '{}' is forbidden in Wrela; use fixed-point integers",
+                    &src[start..=(i.min(b.len() - 1))]
+                ));
+            }
+            let raw: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
+            let v: i64 = raw
+                .parse()
+                .map_err(|e| format!("{file}: bad integer '{raw}': {e}"))?;
+            out.push(Tok::Int(v));
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let s = &src[start..i];
+            out.push(match s {
+                "use" => Tok::Use,
+                "memory" => Tok::Memory,
+                "const" => Tok::Const,
+                "buffer" => Tok::Buffer,
+                "linear" => Tok::Linear,
+                "affine" => Tok::Affine,
+                "struct" => Tok::Struct,
+                "enum" => Tok::Enum,
+                "match" => Tok::Match,
+                "inline" => Tok::Inline,
+                "fn" => Tok::Fn,
+                "export" => Tok::Export,
+                "let" => Tok::Let,
+                "mut" => Tok::Mut,
+                "if" => Tok::If,
+                "else" => Tok::Else,
+                "while" => Tok::While,
+                "break" => Tok::Break,
+                "return" => Tok::Return,
+                _ => Tok::Ident(s.to_string()),
+            });
+            continue;
+        }
+        let next = b.get(i + 1).copied().unwrap_or(0) as char;
+        let next2 = b.get(i + 2).copied().unwrap_or(0) as char;
+        match c {
+            '@' => { out.push(Tok::At); i += 1; }
+            '{' => { out.push(Tok::LBrace); i += 1; }
+            '}' => { out.push(Tok::RBrace); i += 1; }
+            '(' => { out.push(Tok::LParen); i += 1; }
+            ')' => { out.push(Tok::RParen); i += 1; }
+            '[' => { out.push(Tok::LBracket); i += 1; }
+            ']' => { out.push(Tok::RBracket); i += 1; }
+            ',' => { out.push(Tok::Comma); i += 1; }
+            ':' if next == ':' => { out.push(Tok::ColonColon); i += 2; }
+            ':' => { out.push(Tok::Colon); i += 1; }
+            ';' => { out.push(Tok::Semi); i += 1; }
+            '.' => { out.push(Tok::Dot); i += 1; }
+            '*' => { out.push(Tok::Star); i += 1; }
+            '^' if next == '=' => { out.push(Tok::CaretEq); i += 2; }
+            '^' => { out.push(Tok::Caret); i += 1; }
+            '=' if next == '=' => { out.push(Tok::EqEq); i += 2; }
+            '=' if next == '>' => { out.push(Tok::FatArrow); i += 2; }
+            '=' => { out.push(Tok::Eq); i += 1; }
+            '!' if next == '=' => { out.push(Tok::BangEq); i += 2; }
+            '+' if next == '=' => { out.push(Tok::PlusEq); i += 2; }
+            '+' => { out.push(Tok::Plus); i += 1; }
+            '-' if next == '>' => { out.push(Tok::Arrow); i += 2; }
+            '-' if next == '=' => { out.push(Tok::MinusEq); i += 2; }
+            '-' => { out.push(Tok::Minus); i += 1; }
+            '&' if next == '&' => { out.push(Tok::AmpAmp); i += 2; }
+            '&' => { out.push(Tok::Amp); i += 1; }
+            '|' if next == '|' => { out.push(Tok::PipePipe); i += 2; }
+            '|' => { out.push(Tok::Pipe); i += 1; }
+            '<' if next == '<' => { out.push(Tok::Shl); i += 2; }
+            '<' if next == '=' => { out.push(Tok::Le); i += 2; }
+            '<' => { out.push(Tok::Lt); i += 1; }
+            '>' if next == '>' && next2 == '>' => { out.push(Tok::ShrU); i += 3; }
+            '>' if next == '>' => { out.push(Tok::ShrS); i += 2; }
+            '>' if next == '=' => { out.push(Tok::Ge); i += 2; }
+            '>' => { out.push(Tok::Gt); i += 1; }
+            _ => return Err(format!("{file}: unexpected character '{c}'")),
+        }
+    }
+    out.push(Tok::Eof);
+    Ok(out)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+    file: String,
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos]
+    }
+    fn peek2(&self) -> &Tok {
+        self.toks.get(self.pos + 1).unwrap_or(&Tok::Eof)
+    }
+    fn peek3(&self) -> &Tok {
+        self.toks.get(self.pos + 2).unwrap_or(&Tok::Eof)
+    }
+    fn bump(&mut self) -> Tok {
+        let t = self.toks[self.pos].clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn expect(&mut self, want: Tok) -> Result<(), String> {
+        let got = self.bump();
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!("{}: expected {:?}, got {:?}", self.file, want, got))
+        }
+    }
+    fn expect_ident(&mut self) -> Result<String, String> {
+        match self.bump() {
+            Tok::Ident(s) => Ok(s),
+            other => Err(format!("{}: expected identifier, got {:?}", self.file, other)),
+        }
+    }
+
+    fn parse_type(&mut self) -> Result<Type, String> {
+        if *self.peek() == Tok::Amp {
+            self.bump();
+            if *self.peek() == Tok::Mut {
+                self.bump();
+                return Ok(Type::RefMut(Box::new(self.parse_type()?)));
+            }
+            return Ok(Type::Ref(Box::new(self.parse_type()?)));
+        }
+        let name = self.expect_ident()?;
+        match name.as_str() {
+            "i32" | "u32" | "q16" | "q14" | "q8" => Ok(Type::I32),
+            "fix16" => Ok(Type::Fix16),
+            "u8" => Ok(Type::U8),
+            "u16" => Ok(Type::U16),
+            "i64" | "u64" => Ok(Type::I64),
+            "v128" | "i32x4" | "u16x8" => Ok(Type::V128),
+            "void" => Ok(Type::Void),
+            "f32" | "f64" => Err(format!(
+                "{}: integer-only rule violation: floating-point type '{name}' is forbidden in Wrela",
+                self.file
+            )),
+            _ => Ok(Type::Struct(name)),
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Program, String> {
+        let mut prog = Program::default();
+        while *self.peek() != Tok::Eof {
+            let mut pending_align: Option<u32> = None;
+            let mut pending_kind = FnKind::Normal;
+            while *self.peek() == Tok::At {
+                self.bump();
+                let attr = self.expect_ident()?;
+                match attr.as_str() {
+                    "align" => {
+                        self.expect(Tok::LParen)?;
+                        match self.bump() {
+                            Tok::Int(n) if n > 0 => pending_align = Some(n as u32),
+                            other => {
+                                return Err(format!(
+                                    "{}: expected positive int in @align, got {:?}",
+                                    self.file, other
+                                ));
+                            }
+                        }
+                        self.expect(Tok::RParen)?;
+                    }
+                    "reversible" => {
+                        pending_kind = FnKind::Reversible;
+                    }
+                    "consume" => {
+                        pending_kind = FnKind::Consume;
+                    }
+                    other => {
+                        return Err(format!("{}: unknown attribute '@{other}'", self.file));
+                    }
+                }
+            }
+
+            match self.peek() {
+                Tok::Use => {
+                    self.bump();
+                    match self.bump() {
+                        Tok::Str(p) => {
+                            self.expect(Tok::Semi)?;
+                            prog.imports.push(p);
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: expected string path after use, got {:?}",
+                                self.file, other
+                            ));
+                        }
+                    }
+                }
+                Tok::Memory => {
+                    self.bump();
+                    match self.bump() {
+                        Tok::Int(pages) if pages > 0 => {
+                            self.expect(Tok::Semi)?;
+                            prog.memory_pages = Some(pages as u32);
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: expected positive page count after memory, got {:?}",
+                                self.file, other
+                            ));
+                        }
+                    }
+                }
+                Tok::Const => {
+                    self.bump();
+                    let name = self.expect_ident()?;
+                    self.expect(Tok::Colon)?;
+                    let ty = self.parse_type()?;
+                    self.expect(Tok::Eq)?;
+                    let expr = self.parse_expr()?;
+                    self.expect(Tok::Semi)?;
+                    prog.consts.push(ConstDef { name, ty, expr });
+                }
+                Tok::Buffer => {
+                    self.bump();
+                    let name = self.expect_ident()?;
+                    let mut dims = Vec::new();
+                    while *self.peek() == Tok::LBracket {
+                        self.bump();
+                        dims.push(self.parse_expr()?);
+                        self.expect(Tok::RBracket)?;
+                    }
+                    self.expect(Tok::Colon)?;
+                    let elem_ty = self.parse_type()?;
+                    self.expect(Tok::Semi)?;
+                    prog.buffers.push(BufferDef {
+                        name,
+                        dims,
+                        elem_ty,
+                        align: pending_align,
+                    });
+                }
+                Tok::Linear | Tok::Affine | Tok::Struct | Tok::Enum => {
+                    let ownership = match self.peek() {
+                        Tok::Linear => {
+                            self.bump();
+                            Ownership::Linear
+                        }
+                        Tok::Affine => {
+                            self.bump();
+                            Ownership::Affine
+                        }
+                        _ => Ownership::Copy,
+                    };
+                    if *self.peek() == Tok::Enum {
+                        self.bump();
+                        let name = self.expect_ident()?;
+                        self.expect(Tok::LBrace)?;
+                        let mut variants = Vec::new();
+                        while *self.peek() != Tok::RBrace {
+                            let vname = self.expect_ident()?;
+                            let mut fields = Vec::new();
+                            if *self.peek() == Tok::LParen {
+                                self.bump();
+                                while *self.peek() != Tok::RParen {
+                                    fields.push(self.parse_type()?);
+                                    if *self.peek() == Tok::Comma {
+                                        self.bump();
+                                    }
+                                }
+                                self.expect(Tok::RParen)?;
+                            }
+                            variants.push(EnumVariant {
+                                name: vname,
+                                fields,
+                            });
+                            if *self.peek() == Tok::Comma {
+                                self.bump();
+                            }
+                        }
+                        self.expect(Tok::RBrace)?;
+                        prog.enums.push(EnumDef {
+                            ownership,
+                            name,
+                            variants,
+                        });
+                    } else {
+                        self.expect(Tok::Struct)?;
+                        let name = self.expect_ident()?;
+                        self.expect(Tok::LBrace)?;
+                        let mut fields = Vec::new();
+                        while *self.peek() != Tok::RBrace {
+                            let fname = self.expect_ident()?;
+                            self.expect(Tok::Colon)?;
+                            let fty = self.parse_type()?;
+                            fields.push((fname, fty));
+                            if *self.peek() == Tok::Comma {
+                                self.bump();
+                            }
+                        }
+                        self.expect(Tok::RBrace)?;
+                        prog.structs.push(StructDef {
+                            ownership,
+                            name,
+                            fields,
+                        });
+                    }
+                }
+                Tok::Export | Tok::Inline | Tok::Fn => {
+                    let mut exported = false;
+                    let mut inline_hint = false;
+                    loop {
+                        if *self.peek() == Tok::Export {
+                            self.bump();
+                            exported = true;
+                        } else if *self.peek() == Tok::Inline {
+                            self.bump();
+                            inline_hint = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(Tok::Fn)?;
+                    let name = self.expect_ident()?;
+                    self.expect(Tok::LParen)?;
+                    let mut params = Vec::new();
+                    while *self.peek() != Tok::RParen {
+                        let pname = self.expect_ident()?;
+                        self.expect(Tok::Colon)?;
+                        let pty = self.parse_type()?;
+                        params.push((pname, pty));
+                        if *self.peek() == Tok::Comma {
+                            self.bump();
+                        }
+                    }
+                    self.expect(Tok::RParen)?;
+                    let ret = if *self.peek() == Tok::Arrow {
+                        self.bump();
+                        self.parse_type()?
+                    } else {
+                        Type::Void
+                    };
+                    let body = self.parse_block()?;
+                    prog.fns.push(FnDef {
+                        exported,
+                        inline_hint,
+                        kind: pending_kind,
+                        name,
+                        params,
+                        ret,
+                        body,
+                    });
+                }
+                other => {
+                    return Err(format!(
+                        "{}: unexpected top-level token {:?}",
+                        self.file, other
+                    ));
+                }
+            }
+        }
+        Ok(prog)
+    }
+
+    fn parse_block(&mut self) -> Result<Block, String> {
+        self.expect(Tok::LBrace)?;
+        let mut stmts = Vec::new();
+        let mut tail = None;
+        while *self.peek() != Tok::RBrace {
+            match self.peek() {
+                Tok::Let => {
+                    self.bump();
+                    if *self.peek() == Tok::Mut {
+                        self.bump();
+                    }
+                    let name = self.expect_ident()?;
+                    let ty = if *self.peek() == Tok::Colon {
+                        self.bump();
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    self.expect(Tok::Eq)?;
+                    let expr = self.parse_expr()?;
+                    self.expect(Tok::Semi)?;
+                    stmts.push(Stmt::Let { name, ty, expr });
+                }
+                Tok::At => {
+                    self.bump();
+                    let attr = self.expect_ident()?;
+                    match attr.as_str() {
+                        "unroll" => {
+                            self.expect(Tok::LParen)?;
+                            let factor = match self.bump() {
+                                Tok::Int(n) if (2..=16).contains(&n) => n as u32,
+                                other => {
+                                    return Err(format!(
+                                        "{}: @unroll expects constant 2..16, got {:?}",
+                                        self.file, other
+                                    ));
+                                }
+                            };
+                            self.expect(Tok::RParen)?;
+                            self.expect(Tok::While)?;
+                            let cond = self.parse_expr()?;
+                            let body = self.parse_block()?;
+                            stmts.push(Stmt::While {
+                                cond,
+                                body,
+                                unroll: Some(factor),
+                            });
+                        }
+                        other => {
+                            return Err(format!(
+                                "{}: unknown statement attribute '@{other}'",
+                                self.file
+                            ));
+                        }
+                    }
+                }
+                Tok::While => {
+                    self.bump();
+                    let cond = self.parse_expr()?;
+                    let body = self.parse_block()?;
+                    stmts.push(Stmt::While {
+                        cond,
+                        body,
+                        unroll: None,
+                    });
+                }
+                Tok::Break => {
+                    self.bump();
+                    self.expect(Tok::Semi)?;
+                    stmts.push(Stmt::Break);
+                }
+                Tok::Return => {
+                    self.bump();
+                    if *self.peek() == Tok::Semi {
+                        self.bump();
+                        stmts.push(Stmt::Return(None));
+                    } else {
+                        let e = self.parse_expr()?;
+                        self.expect(Tok::Semi)?;
+                        stmts.push(Stmt::Return(Some(e)));
+                    }
+                }
+                Tok::If => {
+                    let (cond, then_blk, else_blk) = self.parse_if_parts()?;
+                    if *self.peek() == Tok::RBrace
+                        && else_blk.is_some()
+                        && then_blk.tail.is_some()
+                    {
+                        tail = Some(Box::new(Expr::IfExpr {
+                            cond: Box::new(cond),
+                            then_blk,
+                            else_blk: else_blk.unwrap(),
+                        }));
+                        break;
+                    } else {
+                        if *self.peek() == Tok::Semi {
+                            self.bump();
+                        }
+                        stmts.push(Stmt::If {
+                            cond,
+                            then_blk,
+                            else_blk,
+                        });
+                    }
+                }
+                Tok::Match => {
+                    let m = self.parse_match_expr()?;
+                    if *self.peek() == Tok::RBrace {
+                        let has_val = match &m {
+                            Expr::Match { arms, .. } => {
+                                arms.first().map(|a| a.body.tail.is_some()).unwrap_or(false)
+                            }
+                            _ => false,
+                        };
+                        if has_val {
+                            tail = Some(Box::new(m));
+                            break;
+                        }
+                    }
+                    if *self.peek() == Tok::Semi {
+                        self.bump();
+                    }
+                    stmts.push(Stmt::ExprStmt(m));
+                }
+                _ => {
+                    let lhs = self.parse_expr()?;
+                    if matches!(
+                        self.peek(),
+                        Tok::Eq | Tok::PlusEq | Tok::MinusEq | Tok::CaretEq
+                    ) {
+                        let op = self.bump();
+                        let rhs = self.parse_expr()?;
+                        self.expect(Tok::Semi)?;
+                        match op {
+                            Tok::Eq => {
+                                if let Expr::Var(name) = lhs {
+                                    stmts.push(Stmt::Assign { name, expr: rhs });
+                                } else {
+                                    stmts.push(Stmt::AssignPlace {
+                                        target: lhs,
+                                        expr: rhs,
+                                    });
+                                }
+                            }
+                            Tok::PlusEq => stmts.push(Stmt::RevOp {
+                                op: RevOpKind::AddEq,
+                                target: lhs,
+                                rhs,
+                            }),
+                            Tok::MinusEq => stmts.push(Stmt::RevOp {
+                                op: RevOpKind::SubEq,
+                                target: lhs,
+                                rhs,
+                            }),
+                            Tok::CaretEq => stmts.push(Stmt::RevOp {
+                                op: RevOpKind::XorEq,
+                                target: lhs,
+                                rhs,
+                            }),
+                            _ => unreachable!(),
+                        }
+                    } else if *self.peek() == Tok::Semi {
+                        self.bump();
+                        if let Expr::Call(ref nm, ref args) = lhs {
+                            if nm == "swap" && args.len() == 2 {
+                                stmts.push(Stmt::Swap {
+                                    a: args[0].clone(),
+                                    b: args[1].clone(),
+                                });
+                                continue;
+                            }
+                        }
+                        stmts.push(Stmt::ExprStmt(lhs));
+                    } else {
+                        tail = Some(Box::new(lhs));
+                        break;
+                    }
+                }
+            }
+        }
+        self.expect(Tok::RBrace)?;
+        Ok(Block { stmts, tail })
+    }
+
+    fn parse_if_parts(&mut self) -> Result<(Expr, Block, Option<Block>), String> {
+        self.expect(Tok::If)?;
+        let cond = self.parse_expr()?;
+        let then_blk = self.parse_block()?;
+        let else_blk = if *self.peek() == Tok::Else {
+            self.bump();
+            if *self.peek() == Tok::If {
+                let (c2, t2, e2) = self.parse_if_parts()?;
+                if e2.is_some() && t2.tail.is_some() {
+                    Some(Block {
+                        stmts: vec![],
+                        tail: Some(Box::new(Expr::IfExpr {
+                            cond: Box::new(c2),
+                            then_blk: t2,
+                            else_blk: e2.unwrap(),
+                        })),
+                    })
+                } else {
+                    Some(Block {
+                        stmts: vec![Stmt::If {
+                            cond: c2,
+                            then_blk: t2,
+                            else_blk: e2,
+                        }],
+                        tail: None,
+                    })
+                }
+            } else {
+                Some(self.parse_block()?)
+            }
+        } else {
+            None
+        };
+        Ok((cond, then_blk, else_blk))
+    }
+
+    fn parse_match_expr(&mut self) -> Result<Expr, String> {
+        self.expect(Tok::Match)?;
+        let scrutinee = self.parse_expr()?;
+        self.expect(Tok::LBrace)?;
+        let mut arms = Vec::new();
+        while *self.peek() != Tok::RBrace {
+            let enum_name = self.expect_ident()?;
+            self.expect(Tok::ColonColon)?;
+            let variant = self.expect_ident()?;
+            let mut bindings = Vec::new();
+            if *self.peek() == Tok::LParen {
+                self.bump();
+                while *self.peek() != Tok::RParen {
+                    bindings.push(self.expect_ident()?);
+                    if *self.peek() == Tok::Comma {
+                        self.bump();
+                    }
+                }
+                self.expect(Tok::RParen)?;
+            }
+            self.expect(Tok::FatArrow)?;
+            let body = if *self.peek() == Tok::LBrace {
+                self.parse_block()?
+            } else {
+                let e = self.parse_expr()?;
+                Block {
+                    stmts: vec![],
+                    tail: Some(Box::new(e)),
+                }
+            };
+            if *self.peek() == Tok::Comma {
+                self.bump();
+            }
+            arms.push(MatchArm {
+                enum_name,
+                variant,
+                bindings,
+                body,
+            });
+        }
+        self.expect(Tok::RBrace)?;
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        })
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        if *self.peek() == Tok::If {
+            let (cond, then_blk, else_blk) = self.parse_if_parts()?;
+            let eb = else_blk
+                .ok_or_else(|| format!("{}: if expression requires else branch", self.file))?;
+            return Ok(Expr::IfExpr {
+                cond: Box::new(cond),
+                then_blk,
+                else_blk: eb,
+            });
+        }
+        if *self.peek() == Tok::Match {
+            return self.parse_match_expr();
+        }
+        self.parse_log_or()
+    }
+
+    fn parse_log_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_log_and()?;
+        while *self.peek() == Tok::PipePipe {
+            self.bump();
+            let rhs = self.parse_log_and()?;
+            lhs = Expr::Bin(BinOp::LogOr, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_log_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_cmp()?;
+        while *self.peek() == Tok::AmpAmp {
+            self.bump();
+            let rhs = self.parse_cmp()?;
+            lhs = Expr::Bin(BinOp::LogAnd, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bit_or()?;
+        loop {
+            let op = match self.peek() {
+                Tok::EqEq => BinOp::Eq,
+                Tok::BangEq => BinOp::Ne,
+                Tok::Lt => BinOp::LtS,
+                Tok::Le => BinOp::LeS,
+                Tok::Gt => BinOp::GtS,
+                Tok::Ge => BinOp::GeS,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_bit_or()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bit_xor()?;
+        while *self.peek() == Tok::Pipe {
+            self.bump();
+            let rhs = self.parse_bit_xor()?;
+            lhs = Expr::Bin(BinOp::Or, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_bit_and()?;
+        while *self.peek() == Tok::Caret {
+            self.bump();
+            let rhs = self.parse_bit_and()?;
+            lhs = Expr::Bin(BinOp::Xor, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_shift()?;
+        while *self.peek() == Tok::Amp {
+            self.bump();
+            let rhs = self.parse_shift()?;
+            lhs = Expr::Bin(BinOp::And, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_add()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Shl => BinOp::Shl,
+                Tok::ShrS => BinOp::ShrS,
+                Tok::ShrU => BinOp::ShrU,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_add()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_mul()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        while *self.peek() == Tok::Star {
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Bin(BinOp::Mul, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if *self.peek() == Tok::Amp {
+            self.bump();
+            if *self.peek() == Tok::Mut {
+                self.bump();
+                let e = self.parse_unary()?;
+                return Ok(Expr::RefMut(Box::new(e)));
+            }
+            let e = self.parse_unary()?;
+            return Ok(Expr::Ref(Box::new(e)));
+        }
+        if *self.peek() == Tok::Minus {
+            self.bump();
+            if let Tok::Int(v) = *self.peek() {
+                self.bump();
+                return Ok(Expr::Int(v.wrapping_neg()));
+            }
+            let e = self.parse_unary()?;
+            return Ok(Expr::Neg(Box::new(e)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_atom()?;
+        loop {
+            if *self.peek() == Tok::Dot {
+                self.bump();
+                let field = self.expect_ident()?;
+                e = Expr::Field(Box::new(e), field);
+            } else if *self.peek() == Tok::LBracket {
+                self.bump();
+                let idx = self.parse_expr()?;
+                self.expect(Tok::RBracket)?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else {
+                break;
+            }
+        }
+        Ok(e)
+    }
+
+    fn parse_atom(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Tok::Int(v) => Ok(Expr::Int(v)),
+            Tok::LParen => {
+                let e = self.parse_expr()?;
+                self.expect(Tok::RParen)?;
+                Ok(e)
+            }
+            Tok::Ident(name) => {
+                if *self.peek() == Tok::ColonColon {
+                    self.bump();
+                    let variant = self.expect_ident()?;
+                    let mut args = Vec::new();
+                    if *self.peek() == Tok::LParen {
+                        self.bump();
+                        while *self.peek() != Tok::RParen {
+                            args.push(self.parse_expr()?);
+                            if *self.peek() == Tok::Comma {
+                                self.bump();
+                            }
+                        }
+                        self.expect(Tok::RParen)?;
+                    }
+                    Ok(Expr::EnumLit(name, variant, args))
+                } else if *self.peek() == Tok::LParen {
+                    self.bump();
+                    let mut args = Vec::new();
+                    while *self.peek() != Tok::RParen {
+                        args.push(self.parse_expr()?);
+                        if *self.peek() == Tok::Comma {
+                            self.bump();
+                        }
+                    }
+                    self.expect(Tok::RParen)?;
+                    Ok(Expr::Call(name, args))
+                } else if *self.peek() == Tok::LBrace
+                    && matches!(self.peek2(), Tok::Ident(_))
+                    && *self.peek3() == Tok::Colon
+                {
+                    self.bump();
+                    let mut fields = Vec::new();
+                    while *self.peek() != Tok::RBrace {
+                        let fname = self.expect_ident()?;
+                        self.expect(Tok::Colon)?;
+                        let fval = self.parse_expr()?;
+                        fields.push((fname, fval));
+                        if *self.peek() == Tok::Comma {
+                            self.bump();
+                        }
+                    }
+                    self.expect(Tok::RBrace)?;
+                    Ok(Expr::StructLit(name, fields))
+                } else {
+                    Ok(Expr::Var(name))
+                }
+            }
+            other => Err(format!("{}: unexpected token in expr: {:?}", self.file, other)),
+        }
+    }
+}
+
+pub fn parse_source(src: &str, name: &str) -> Result<Program, String> {
+    let toks = lex(src, name)?;
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        file: name.to_string(),
+    };
+    parser.parse_program()
+}
+
+pub fn load_program(entry_path: &Path) -> Result<Program, String> {
+    let mut visited = HashSet::new();
+    let mut combined = Program::default();
+    load_rec(entry_path, &mut visited, &mut combined)?;
+    Ok(combined)
+}
+
+fn load_rec(
+    path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    combined: &mut Program,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    if !visited.insert(canon.clone()) {
+        return Ok(());
+    }
+    let src = fs::read_to_string(&canon)
+        .map_err(|e| format!("failed to read {}: {e}", canon.display()))?;
+    let prog = parse_source(&src, &canon.display().to_string())?;
+
+    let dir = canon.parent().unwrap_or_else(|| Path::new("."));
+    for imp in &prog.imports {
+        load_rec(&dir.join(imp), visited, combined)?;
+    }
+    if prog.memory_pages.is_some() {
+        combined.memory_pages = prog.memory_pages;
+    }
+    combined.consts.extend(prog.consts);
+    combined.buffers.extend(prog.buffers);
+    combined.structs.extend(prog.structs);
+    combined.enums.extend(prog.enums);
+    combined.fns.extend(prog.fns);
+    Ok(())
+}
