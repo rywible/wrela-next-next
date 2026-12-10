@@ -231,6 +231,7 @@ fn sample_task6b_episode(rng: &mut Rng, ep_seed: i32) -> EpisodeConfig {
             fire_radius_q16: 58982,                             // 0.90 m burn radius
             fire_updraft_q16: (updraft_m * 65536.0) as i32,
             sense_noise_q: 120,
+            ..ObjectPropsConfig::default()
         },
         ..EpisodeConfig::default()
     }
@@ -318,6 +319,7 @@ pub fn run_milestone6_benchmark(
         touch: SenseSwitch::On,
         taste: SenseSwitch::On,
         thermal: SenseSwitch::On,
+        ..SensoryBusConfig::default()
     };
     let mut ax_train = Vec::with_capacity(n_train_a);
     let mut ay_train = Vec::with_capacity(n_train_a);
@@ -348,6 +350,7 @@ pub fn run_milestone6_benchmark(
             touch: *sw,
             taste: *sw,
             thermal: SenseSwitch::On,
+            ..SensoryBusConfig::default()
         };
         for &ep in &a_test_eps {
             a_test_feats[si].push(probe_ball_physically(engine, &mut host, ep)?);
@@ -488,6 +491,7 @@ pub fn run_milestone6_benchmark(
             touch: SenseSwitch::On,
             taste: SenseSwitch::On,
             thermal: *sw,
+            ..SensoryBusConfig::default()
         };
         for &ep in &b_test_eps {
             b_test_feats[si].push(probe_thermal_gradient(engine, &mut host, ep)?);

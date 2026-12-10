@@ -44,7 +44,9 @@ const KP_Z_BACK: i32 = 131072;   // 2.00 m solid console backplate
 // [42..45] code_len (0..64), last_typed_kid (-1 or 0..19), run_trigger_count
 // [45..48] cached physical stylus tip nub_x, nub_y, nub_z
 // [48..56] ball_mass_q16, ball_chem_class, fire_x, fire_z, fire_power, fire_radius, fire_updraft, drone_burn_ticks
-state buffer world_state[56]: i32;
+// [56..62] last_sound_x, last_sound_y, last_sound_z, last_sound_energy, last_sound_hardness, last_sound_kind
+// [62..64] prev_dvx, prev_dvz (for vestibular accelerometer)
+state buffer world_state[64]: i32;
 
 // Physically typed token buffer (writable ONLY via real 3D nub-keycap AABB collisions!)
 state buffer code_buf[64]: i32;
@@ -90,21 +92,33 @@ input buffer drone_perturb[4]: i32;
 //   2: fire_x_q16, 3: fire_z_q16, 4: fire_power_q16 (0=off), 5: fire_radius_q16, 6: fire_updraft_q16, 7: sense_noise_q
 input buffer obj_props[8]: i32;
 
+// sense_cfg2[0..8]: Milestone 7 Phase B odor plume + optical smoke/darkness config
+//   0: odor_x_q16, 1: odor_z_q16, 2: odor_strength_q16 (0=off), 3: odor_kind (0/1),
+//   4: smoke_blind_flag (1=blinds optical eye_mat/shade/depth; echo_ring & eye_ir remain physical!), 5..8: reserved
+input buffer sense_cfg2[8]: i32;
+
 // Honest embodied drone proprioception (ZERO oracle ball/goal/keycap positions!)
 // [0..3]: drone body x, y, z (unperturbed chassis odometry), [3..6]: vx, vy, vz,
 // [6..8]: yaw, pitch, [8]: holding_ball, [9]: code_len, [10]: last_typed_kid, [11]: run_trigger_count
 output buffer drone_proprio[12]: i32;
 
 // Milestone 6 Phase A Strictly-Local Sensory Bus (0 FP, 0 DIV, 0 oracle leaks):
-// touch_out[0..8]: [0] nub_contact, [1] nub_normal_force_q16, [2] nub_tangent_slip_q16,
-//                  [3] grab_mass_q16 (nonzero ONLY while holding ball!),
-//                  [4..7] hull_bump_x/y/z, [7] key_click_pulse (1 on rising-edge detent)
 output buffer touch_out[8]: i32;
-// taste_out[0..4]: [sour_acid_q12, sweet_safe_q12, bitter_hazard_q12, slick_oil_q12]
-//                  Strictly [0,0,0,0] in open air; active ONLY on physical nub contact!
 output buffer taste_out[4]: i32;
-// therm_out[0..8]: 6-face hull thermoreceptors [+X, -X, +Y, -Y, +Z, -Z], [6] center T, [7] burn_warning
 output buffer therm_out[8]: i32;
+
+// Milestone 7 Phase B Strictly-Local Sensory Bus (0 FP, 0 DIV, 0 oracle leaks):
+// audio_out[0..8]: [0] amp_L, [1] amp_R, [2] itd_q8 (R-L delay), [3] arrival_delay_q8,
+//                  [4] pitch_hardness_q12, [5] event_kind, [6] amp_diff_R_minus_L, [7] reserved
+output buffer audio_out[8]: i32;
+// smell_out[0..4]: 2 stereo nostrils x 2 odorants [L0, R0, L1, R1]
+output buffer smell_out[4]: i32;
+// field_out[0..9]: local [wind_x, updraft_y, wind_z, force_x, force_y, force_z, acc_x, acc_y, acc_z]
+output buffer field_out[9]: i32;
+// echo_ring[0..16]: 360-deg active omnidirectional ToF/echolocation distance ring (Q12 meters)
+output buffer echo_ring[16]: i32;
+// eye_ir[0..192]: per-ray thermal/IR radiance channel (Q12) alongside optical eye rays
+output buffer eye_ir[192]: i32;
 
 // First-person eye outputs (16 x 12 = 192 rays)
 output buffer eye_depth[192]: i32;
@@ -219,6 +233,14 @@ export fn reset_world() {
     world_state[53] = select(obj_props[5] > 0, obj_props[5], 55706); // fire_radius (~0.85m)
     world_state[54] = obj_props[6];                                // fire_updraft_q16
     world_state[55] = 0;                                           // drone_burn_ticks
+    world_state[56] = 0;                                           // last_sound_x
+    world_state[57] = 0;                                           // last_sound_y
+    world_state[58] = 0;                                           // last_sound_z
+    world_state[59] = 0;                                           // last_sound_energy
+    world_state[60] = 0;                                           // last_sound_hardness
+    world_state[61] = 0;                                           // last_sound_kind
+    world_state[62] = 0;                                           // prev_dvx
+    world_state[63] = 0;                                           // prev_dvz
     let mut ci: i32 = 0;
     while ci < 64 {
         code_buf[ci] = -1;
@@ -228,15 +250,173 @@ export fn reset_world() {
     while si < 8 {
         touch_out[si] = 0;
         therm_out[si] = 0;
+        audio_out[si] = 0;
         si += 1;
+    }
+    let mut fi: i32 = 0;
+    while fi < 9 {
+        field_out[fi] = 0;
+        fi += 1;
+    }
+    let mut ei: i32 = 0;
+    while ei < 16 {
+        echo_ring[ei] = 0;
+        ei += 1;
     }
     taste_out[0] = 0;
     taste_out[1] = 0;
     taste_out[2] = 0;
     taste_out[3] = 0;
+    smell_out[0] = 0;
+    smell_out[1] = 0;
+    smell_out[2] = 0;
+    smell_out[3] = 0;
     update_thermal_skin();
+    update_phase_b_senses();
     update_drone_proprio();
     update_eval_metrics();
+}
+
+// Record a physical acoustic collision event in world_state[56..62].
+fn emit_sound_event(ex: i32, ey: i32, ez: i32, energy: i32, hardness: i32, kind: i32) {
+    if energy > world_state[59] {
+        world_state[56] = ex;
+        world_state[57] = ey;
+        world_state[58] = ez;
+        world_state[59] = energy;
+        world_state[60] = hardness;
+        world_state[61] = kind;
+    }
+}
+
+// Sample wind-advected smell plume concentration at (px, pz) in Q12 (0 DIV!).
+fn sample_odor_at(px: i32, pz: i32) -> i32 {
+    let ostr: i32 = sense_cfg2[2];
+    if ostr <= 0 {
+        return 0;
+    }
+    let dx: i32 = px - sense_cfg2[0];
+    let dz: i32 = pz - sense_cfg2[1];
+    let wx: i32 = world_state[17];
+    // Physical wind advection along X: long downwind tail (0.30x stretch), steep upwind decay (2.4x)
+    let mut eff_dx: i32 = dx;
+    if wx > 16384 {
+        eff_dx = select(dx >= 0, q16_mul(dx, 22938), q16_mul(dx, 144179));
+    } else if wx < -16384 {
+        eff_dx = select(dx <= 0, q16_mul(dx, 22938), q16_mul(dx, 144179));
+    }
+    // Crosswind Z stays tighter (1.4x) so plume forms an elongated downwind corridor
+    let eff_dz: i32 = q16_mul(dz, 91750);
+    let d2_raw: i64 = (i64(eff_dx) * i64(eff_dx) + i64(eff_dz) * i64(eff_dz)) >> 16;
+    let d2_q16: i32 = if d2_raw > 67108864 { 67108864 } else { i32(d2_raw) };
+    let inv_d2: i32 = inv_q16(d2_q16 + 32768);
+    max(0, min(65535, q16_mul(ostr, inv_d2) >> 6))
+}
+
+// Update Stereo Sound, Wind-Advected Stereo Smell, and Local Vector Field + Vestibular senses.
+fn update_phase_b_senses() {
+    let is_d: i32 = drone_cmd[0];
+    let ox: i32 = select(is_d != 0, world_state[32], 0);
+    let oy: i32 = select(is_d != 0, world_state[33], AGENT_Y);
+    let oz: i32 = select(is_d != 0, world_state[34], AGENT_Z);
+    let yaw: i32 = select(is_d != 0, world_state[38], world_state[20]);
+    let sy: i32 = q14_to_q16(sin_c1_q14(yaw));
+    let cy: i32 = q14_to_q16(cos_c1_q14(yaw));
+    let seed: i32 = noise_cfg[0];
+    let tk: i32 = world_state[22];
+    let nq: i32 = obj_props[7];
+
+    // Right vector in XZ plane: (cos(yaw), -sin(yaw))
+    let ear_dx: i32 = q16_mul(14418, cy); // 0.22 m ear offset
+    let ear_dz: i32 = 0 - q16_mul(14418, sy);
+
+    // 1. Stereo Sound (2 offset ears L/R)
+    let se: i32 = world_state[59];
+    if se > 1024 {
+        let ex: i32 = world_state[56];
+        let ey: i32 = world_state[57];
+        let ez: i32 = world_state[58];
+        let dl: i32 = vec3_norm_q16((ox - ear_dx) - ex, oy - ey, (oz - ear_dz) - ez);
+        let dr: i32 = vec3_norm_q16((ox + ear_dx) - ex, oy - ey, (oz + ear_dz) - ez);
+        let dl2: i32 = q16_mul(dl, dl);
+        let dr2: i32 = q16_mul(dr, dr);
+        let amp_l: i32 = max(0, (q16_mul(se, inv_q16(dl2 + 16384)) >> 4) + zero_mean_jitter(seed, tk, 0x617500, nq));
+        let amp_r: i32 = max(0, (q16_mul(se, inv_q16(dr2 + 16384)) >> 4) + zero_mean_jitter(seed, tk, 0x617501, nq));
+        let itd: i32 = ((dr - dl) >> 5) + zero_mean_jitter(seed, tk, 0x617502, nq >> 2);
+        let delay: i32 = max(0, ((dl + dr) >> 9) + zero_mean_jitter(seed, tk, 0x617503, nq >> 3));
+        let pitch: i32 = max(0, world_state[60] + zero_mean_jitter(seed, tk, 0x617504, nq));
+        audio_out[0] = amp_l;
+        audio_out[1] = amp_r;
+        audio_out[2] = itd;
+        audio_out[3] = delay;
+        audio_out[4] = pitch;
+        audio_out[5] = world_state[61];
+        audio_out[6] = amp_r - amp_l;
+        audio_out[7] = 1;
+        // Decay acoustic energy cleanly across ticks
+        world_state[59] = se >> 1;
+    } else {
+        let mut ai: i32 = 0;
+        while ai < 8 {
+            audio_out[ai] = 0;
+            ai += 1;
+        }
+    }
+
+    // 2. Wind-Advected Stereo Smell Plume (2 offset nostrils L/R x 2 odorants)
+    let nos_dx: i32 = q16_mul(11796, cy); // 0.18 m nostril half-spacing
+    let nos_dz: i32 = 0 - q16_mul(11796, sy);
+    let c_l: i32 = max(0, sample_odor_at(ox - nos_dx, oz - nos_dz) + zero_mean_jitter(seed, tk, 0x736D00, nq));
+    let c_r: i32 = max(0, sample_odor_at(ox + nos_dx, oz + nos_dz) + zero_mean_jitter(seed, tk, 0x736D01, nq));
+    if sense_cfg2[3] == 0 {
+        smell_out[0] = c_l;
+        smell_out[1] = c_r;
+        smell_out[2] = 0;
+        smell_out[3] = 0;
+    } else {
+        smell_out[0] = 0;
+        smell_out[1] = 0;
+        smell_out[2] = c_l;
+        smell_out[3] = c_r;
+    }
+
+    // 3. Non-Human Local Vector Field / Airspeed + Vestibular Accelerometer (STRICTLY AT (ox, oy, oz)!)
+    let law_id: i32 = world_state[28];
+    let law_p0: i32 = world_state[29];
+    let law_p1: i32 = world_state[30];
+    let mut loc_wx: i32 = world_state[17];
+    if law_id == 3 {
+        let sh: i32 = select(oz < 170394, law_p0, 0 - law_p0);
+        loc_wx = loc_wx + sh;
+    }
+    let mut loc_up: i32 = 0;
+    if world_state[52] > 0 && world_state[54] > 0 {
+        let udx: i64 = i64(ox - world_state[50]);
+        let udz: i64 = i64(oz - world_state[51]);
+        let ud_r: i64 = i64(world_state[53] + 39322);
+        if (udx * udx + udz * udz) <= (ud_r * ud_r) {
+            loc_up = world_state[54];
+        }
+    }
+    let mut f_x: i32 = 0;
+    let mut f_z: i32 = 0;
+    if law_id == 2 {
+        let dx_a: i32 = max(-196608, min(196608, law_p1 - ox));
+        let dz_a: i32 = max(-196608, min(196608, 229376 - oz));
+        f_x = q16_mul(law_p0, dx_a);
+        f_z = q16_mul(law_p0, dz_a);
+    }
+    field_out[0] = loc_wx + zero_mean_jitter(seed, tk, 0x666C00, nq << 4);
+    field_out[1] = loc_up + zero_mean_jitter(seed, tk, 0x666C01, nq << 4);
+    field_out[2] = 0;
+    field_out[3] = f_x + zero_mean_jitter(seed, tk, 0x666C03, nq << 4);
+    field_out[4] = 0;
+    field_out[5] = f_z + zero_mean_jitter(seed, tk, 0x666C05, nq << 4);
+    field_out[6] = (world_state[35] - world_state[62]) << 5;
+    field_out[7] = 0;
+    field_out[8] = (world_state[37] - world_state[63]) << 5;
+    world_state[62] = world_state[35];
+    world_state[63] = world_state[37];
 }
 
 // Sample local thermal radiance T(px, py, pz) = Q * wall_atten / (d^2 + eps) in Q12 (0 DIV!).
@@ -484,6 +664,7 @@ export fn step_physics() -> i32 {
         if hit_kid >= 0 {
             if world_state[41] == -1 {
                 click_pulse = 1;
+                emit_sound_event(nub_x, nub_y, nub_z, 98304, 3200, 3);
                 world_state[41] = hit_kid;
                 world_state[43] = hit_kid;
                 let clen: i32 = world_state[42];
@@ -618,6 +799,7 @@ export fn step_physics() -> i32 {
     if drone_mode != 0 && world_state[40] != 0 {
         world_state[22] = world_state[22] + 1;
         update_thermal_skin();
+        update_phase_b_senses();
         update_drone_proprio();
         update_eval_metrics();
         return world_state[22];
@@ -692,10 +874,12 @@ export fn step_physics() -> i32 {
     y = y + (vy >> 5);
     z = z + (vz >> 5);
 
-    // Floor collision (y = BALL_R) + rolling friction
+    // Floor collision (y = BALL_R) + rolling friction + acoustic event emission!
     if y < BALL_R {
         y = BALL_R;
         if vy < -4096 {
+            let impact_e: i32 = max(65536, (0 - vy) << 2);
+            emit_sound_event(x, y, z, impact_e, rest >> 4, 1);
             vy = 0 - q16_mul(vy, rest);
             bounces += 1;
         } else {
@@ -719,6 +903,7 @@ export fn step_physics() -> i32 {
     if x < (0 - max_x) {
         x = 0 - max_x;
         if vx < 0 {
+            emit_sound_event(x, y, z, max(65536, (0 - vx) << 2), rest >> 4, 2);
             vx = 0 - q16_mul(vx, rest);
             bounces += 1;
         }
@@ -726,6 +911,7 @@ export fn step_physics() -> i32 {
     if x > max_x {
         x = max_x;
         if vx > 0 {
+            emit_sound_event(x, y, z, max(65536, vx << 2), rest >> 4, 2);
             vx = 0 - q16_mul(vx, rest);
             bounces += 1;
         }
@@ -823,6 +1009,7 @@ export fn step_physics() -> i32 {
     world_state[23] = bounces;
 
     update_thermal_skin();
+    update_phase_b_senses();
     update_drone_proprio();
     update_eval_metrics();
     world_state[22]
@@ -1198,18 +1385,33 @@ export fn render_eyes() -> i32 {
                 0,
                 &mut eye_depth, &mut eye_mat, &mut eye_shade, pix
             );
-            if sensor_amp > 0 {
+            // Per-ray Thermal / IR Vision channel (works even in pitch darkness / optical smoke!)
+            if world_state[52] > 0 {
+                let hit_t: i32 = eye_depth[pix] << 4;
+                let hx_ir: i32 = eye_ox + q16_mul(dx, hit_t);
+                let hy_ir: i32 = eye_oy + q16_mul(dy, hit_t);
+                let hz_ir: i32 = eye_oz + q16_mul(dz, hit_t);
+                eye_ir[pix] = sample_temp_at(hx_ir, hy_ir, hz_ir);
+            } else {
+                eye_ir[pix] = 0;
+            }
+            // Optical darkness / heavy smoke blinds passive optical rays while echo_ring & eye_ir remain active!
+            if sense_cfg2[4] != 0 {
+                eye_depth[pix] = 0;
+                eye_mat[pix] = 0;
+                eye_shade[pix] = 0;
+            } else if sensor_amp > 0 {
                 let d_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], pix, sensor_amp);
                 let s_jit: i32 = zero_mean_jitter(ep_seed, world_state[22], pix + 256, sensor_amp >> 4);
                 eye_depth[pix] = max(64, eye_depth[pix] + d_jit);
                 eye_shade[pix] = max(0, min(255, eye_shade[pix] + s_jit));
             }
-            if mat == 4 {
+            if eye_mat[pix] == 4 {
                 ball_rays += 1;
                 if eye_depth[pix] < min_ball_d {
                     min_ball_d = eye_depth[pix];
                 }
-            } else if mat == 5 {
+            } else if eye_mat[pix] == 5 {
                 goal_rays += 1;
             }
             px += 1;
@@ -1300,4 +1502,70 @@ export fn render_mirror() -> i32 {
         }
     }
     agent_rays
+}
+
+// 360-degree Active Echolocation / ToF Pulse Ring (16 sectors x 22.5 deg, Q12 meters).
+// Works in pitch darkness / heavy optical smoke where passive optical eyes are blinded!
+export fn render_echo_ring() -> i32 {
+    let is_d: i32 = drone_cmd[0];
+    let ox: i32 = select(is_d != 0, world_state[32], 0);
+    let oy: i32 = select(is_d != 0, world_state[33], AGENT_Y);
+    let oz: i32 = select(is_d != 0, world_state[34], AGENT_Z);
+    let base_yaw: i32 = select(is_d != 0, world_state[38], world_state[20]);
+    let seed: i32 = noise_cfg[0];
+    let tk: i32 = world_state[22];
+    let nq: i32 = obj_props[7];
+
+    let mut min_d: i32 = 65535;
+    let mut k: i32 = 0;
+    while k < 16 {
+        let ang: i32 = base_yaw + (k << 12); // 16 sectors * 4096 BAM = 65536 (360 deg)
+        let dx: i32 = q14_to_q16(sin_c1_q14(ang));
+        let dz: i32 = q14_to_q16(cos_c1_q14(ang));
+        let idx: i32 = inv_q16_fast(dx);
+        let idz: i32 = inv_q16_fast(dz);
+        let mut best_t: i32 = 2097152;
+
+        // Room walls
+        if dz > 64 {
+            let tz: i32 = q16_mul(ROOM_MAX_Z - oz, idz);
+            if tz > 1024 && tz < best_t { best_t = tz; }
+        } else if dz < -64 {
+            let tz: i32 = q16_mul(0 - oz, idz);
+            if tz > 1024 && tz < best_t { best_t = tz; }
+        }
+        if dx > 64 {
+            let tx: i32 = q16_mul(ROOM_HALF_X - ox, idx);
+            if tx > 1024 && tx < best_t { best_t = tx; }
+        } else if dx < -64 {
+            let tx: i32 = q16_mul((0 - ROOM_HALF_X) - ox, idx);
+            if tx > 1024 && tx < best_t { best_t = tx; }
+        }
+        // Solid barrier AABB (if active at drone height)
+        let by1: i32 = world_state[11];
+        if by1 > 0 && world_state[10] > world_state[9] && oy <= by1 {
+            let tb: i32 = ray_aabb_t(
+                ox, oy, oz, idx, 134217728, idz,
+                world_state[9], world_state[10], 0, by1, world_state[12], world_state[12] + 26214
+            );
+            if tb < best_t { best_t = tb; }
+        }
+        // Ball sphere echo
+        let ocx: i32 = ox - world_state[0];
+        let ocy: i32 = oy - world_state[1];
+        let ocz: i32 = oz - world_state[2];
+        let b: i64 = (i64(ocx) * i64(dx) + i64(ocz) * i64(dz)) >> 16;
+        let r2_q16: i64 = (i64(BALL_R) * i64(BALL_R)) >> 16;
+        let c: i64 = ((i64(ocx) * i64(ocx) + i64(ocy) * i64(ocy) + i64(ocz) * i64(ocz)) >> 16) - r2_q16;
+        let disc: i64 = ((b * b) >> 16) - c;
+        if disc >= 0 {
+            let ts: i32 = i32((0 - b) - isqrt64_exact(disc << 16));
+            if ts > 1024 && ts < best_t { best_t = ts; }
+        }
+        let d_q12: i32 = max(64, (best_t >> 4) + zero_mean_jitter(seed, tk, 0x656300 + k, nq));
+        echo_ring[k] = d_q12;
+        if d_q12 < min_d { min_d = d_q12; }
+        k += 1;
+    }
+    min_d
 }

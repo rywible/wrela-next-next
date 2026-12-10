@@ -16,4 +16,5 @@ pub mod quant;
 pub mod risk_bench;
 pub mod scaling_bench;
 pub mod sensory_a_bench;
+pub mod sensory_b_bench;
 pub mod structural_bench;

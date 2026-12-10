@@ -528,3 +528,143 @@ fn phase_a_touch_taste_and_thermal_senses_enforce_strict_locality_and_vision_bli
     assert_eq!(em.ball_y, ir.end_y, "fire convection updraft Y must match bit-exact between outer & inner sim!");
     assert_eq!(em.ball_z, ir.end_z);
 }
+
+#[test]
+fn phase_b_audio_smell_field_echo_ir_and_bitflux_enforce_strict_locality() {
+    use wrela_runtime::env3d::{
+        DroneAction, DronePerturbation, ObjectPropsConfig, PhysicsLaw, SenseSwitch,
+    };
+
+    let engine = WrelaEngine::new().unwrap();
+    let mut host = World3DHost::new(&engine, CurtainMode::Off).unwrap();
+
+    // 1. Stereo Sound + Bit-Flux behind an opaque barrier (vision completely occluded!)
+    let make_bounce_ep = |bx_m: f32, rest: f32| EpisodeConfig {
+        ball_pos: [(bx_m * 65536.0) as i32, 65536, 229376], // behind barrier at z = 3.5m
+        ball_vel: [0, -196608, 0],                          // fast drop so it bounces on floor quickly
+        barrier_x0: -229376,
+        barrier_x1: 229376,
+        barrier_y1: 196608, // 3.0 m tall opaque wall occluding the ball!
+        barrier_z0: 131072, // z = 2.0 m
+        restitution_q16: (rest * 65536.0) as i32,
+        ..EpisodeConfig::default()
+    };
+
+    let mut hear_bounce = |ep: EpisodeConfig| {
+        host.reset(ep, PerturbationConfig::default()).unwrap();
+        let mut best_audio = [0i32; 8];
+        let mut max_flux = 0i32;
+        for _ in 0..20 {
+            let o = host.step(AgentAction::default()).unwrap();
+            assert!(!o.eye_mat.contains(&4), "ball must be visually occluded behind barrier");
+            if o.audio[7] != 0 && best_audio[7] == 0 {
+                best_audio = o.audio;
+            }
+            max_flux = max_flux.max(o.bit_flux_popcnt);
+        }
+        (best_audio, max_flux)
+    };
+
+    let (aud_right_hard, flux_r) = hear_bounce(make_bounce_ep(1.6, 0.88));
+    let (aud_left_soft, flux_l) = hear_bounce(make_bounce_ep(-1.6, 0.42));
+    assert_eq!(aud_right_hard[7], 1);
+    assert_eq!(aud_left_soft[7], 1);
+    assert!(
+        aud_right_hard[6] > 0 && aud_left_soft[6] < 0,
+        "stereo audio (amp_R - amp_L) must localize right ({}) vs left ({}) occluded bounce",
+        aud_right_hard[6],
+        aud_left_soft[6]
+    );
+    assert!(
+        aud_right_hard[4] > aud_left_soft[4] + 1000,
+        "acoustic hardness pitch must separate hard ({}) vs soft ({}) bounce",
+        aud_right_hard[4],
+        aud_left_soft[4]
+    );
+    assert!(flux_r > 10 && flux_l > 10, "bit_flux_popcnt must detect occluded outer-state changes");
+
+    // 2. Optical Smoke Blindness + 360-deg Echo Ring + Wind-Advected Stereo Smell + IR Vision
+    let ep_smoke = EpisodeConfig {
+        barrier_x0: -131072,
+        barrier_x1: 131072,
+        barrier_y1: 163840,
+        barrier_z0: 131072, // z = 2.0 m right ahead of drone at z = 0.6 m (1.4 m away)
+        wind_x: 163840,     // +2.5 m/s^2 wind blowing odor plume toward +X
+        obj_props: ObjectPropsConfig {
+            fire_x_q16: 0,
+            fire_z_q16: 131072,
+            fire_power_q16: 1310720,
+            odor_x_q16: -65536, // source upwind at x = -1.0m, z = 0.6m
+            odor_z_q16: 39322,
+            odor_strength_q16: 1310720,
+            odor_kind: 0,
+            smoke_blind: true,
+            ..ObjectPropsConfig::default()
+        },
+        ..EpisodeConfig::default()
+    };
+    let (o_smoke, _) = host
+        .reset_drone(ep_smoke, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    // Passive optical vision MUST be 100% blinded!
+    assert!(o_smoke.eye_mat.iter().all(|&m| m == 0));
+    assert!(o_smoke.eye_shade.iter().all(|&s| s == 0));
+    assert!(o_smoke.eye_depth.iter().all(|&d| d == 0));
+    // Active 360-deg echo ring MUST still detect barrier ~1.4m ahead (sector 0) vs wall ~0.6m behind (sector 8)
+    assert!(
+        o_smoke.echo_ring[0] > 4000 && o_smoke.echo_ring[0] < 7000,
+        "echo_ring[0] must measure barrier ~1.4m ahead (got {})",
+        o_smoke.echo_ring[0]
+    );
+    // Stereo smell MUST detect upwind odor source on left nostril > right nostril
+    assert!(
+        o_smoke.smell[0] > o_smoke.smell[1] && o_smoke.smell[0] > 500,
+        "left nostril ({}) must be stronger than right ({}) for source at -X",
+        o_smoke.smell[0],
+        o_smoke.smell[1]
+    );
+    // IR vision channel MUST still see heat even under optical smoke!
+    assert!(o_smoke.eye_ir.iter().any(|&v| v > 1000));
+
+    // 3. Local Vector Field Sensor flips sign across z = 2.6m under WindShearWall
+    let ep_shear = EpisodeConfig {
+        barrier_x0: 0,
+        barrier_x1: 0,
+        barrier_y1: 0,
+        barrier_z0: 0,
+        wind_x: 0,
+        law: PhysicsLaw::WindShearWall,
+        law_param0: 393216, // +6.0 m/s^2 for z < 2.6m, -6.0 m/s^2 for z >= 2.6m
+        ..EpisodeConfig::default()
+    };
+    let (o_near, _) = host
+        .reset_drone(ep_shear, PerturbationConfig::default(), DronePerturbation::default())
+        .unwrap();
+    assert!(o_near.field[0] > 300_000, "near-field local wind_x must be +6 m/s^2");
+    // Fly drone physically past z = 2.6m
+    let mut o_far = o_near;
+    for _ in 0..45 {
+        let (o, _, _) = host
+            .step_drone(
+                &engine,
+                DroneAction {
+                    thrust_z_q16: 1_500_000,
+                    ..DroneAction::default()
+                },
+            )
+            .unwrap();
+        o_far = o;
+    }
+    assert!(
+        o_far.field[0] < -300_000,
+        "far-field local wind_x must flip to -6 m/s^2 once drone flies past z=2.6m (got {})",
+        o_far.field[0]
+    );
+
+    // Verify independent mute switch zeroes echo & audio cleanly
+    host.sensory_cfg.echo = SenseSwitch::Off;
+    host.sensory_cfg.audio = SenseSwitch::Off;
+    let o_off = host.observe().unwrap();
+    assert_eq!(o_off.echo_ring, [0; 16]);
+    assert_eq!(o_off.audio, [0; 8]);
+}

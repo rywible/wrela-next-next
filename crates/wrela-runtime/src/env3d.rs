@@ -108,6 +108,13 @@ pub struct SensoryBusConfig {
     pub touch: SenseSwitch,
     pub taste: SenseSwitch,
     pub thermal: SenseSwitch,
+    pub audio: SenseSwitch,
+    pub smell: SenseSwitch,
+    pub field: SenseSwitch,
+    pub echo: SenseSwitch,
+    pub ir: SenseSwitch,
+    pub bit_flux: SenseSwitch,
+    pub compute: SenseSwitch,
 }
 
 /// Hidden chemical class of visually identical balls (strictly detectable ONLY via physical nub contact!).
@@ -151,6 +158,15 @@ pub struct ObjectPropsConfig {
     pub fire_updraft_q16: i32,
     /// Counter-based `fmix32` jitter amplitude on non-visual senses (Q12).
     pub sense_noise_q: i32,
+    /// Milestone 7 Phase B: wind-advected odor source + optical smoke/darkness flag
+    pub odor_x_q16: i32,
+    pub odor_z_q16: i32,
+    pub odor_strength_q16: i32,
+    pub odor_kind: i32,
+    /// When `true`, blinds passive optical rays (`eye_mat/shade/depth = 0`) while `echo_ring` & `eye_ir` stay physical!
+    pub smoke_blind: bool,
+    /// Compute deadline / fuel budget for digital Compute Proprioception sense (`0` = default 5M).
+    pub compute_rollout_budget: i32,
 }
 
 impl Default for ObjectPropsConfig {
@@ -164,6 +180,12 @@ impl Default for ObjectPropsConfig {
             fire_radius_q16: 55706,
             fire_updraft_q16: 0,
             sense_noise_q: 0,
+            odor_x_q16: 0,
+            odor_z_q16: 0,
+            odor_strength_q16: 0,
+            odor_kind: 0,
+            smoke_blind: false,
+            compute_rollout_budget: 72,
         }
     }
 }
@@ -473,6 +495,18 @@ pub struct AgentObservation {
     pub touch: [i32; 8],
     pub taste: [i32; 4],
     pub thermal: [i32; 8],
+    /// Milestone 7 Phase B strictly-local human-analog, non-human physical, & digital alien senses:
+    pub audio: [i32; 8],
+    pub smell: [i32; 4],
+    pub field: [i32; 9],
+    pub echo_ring: [i32; 16],
+    pub eye_ir: Vec<i32>,
+    /// Digital World Bit-Flux: exact Hamming `popcnt(state_t ^ state_{t-1})` (zero variable-identity leak!)
+    pub bit_flux_popcnt: i32,
+    /// Compute/Fuel Proprioception: `[fuel_rem_k, tick_budget, last_inner_compile_us, rollout_budget]`
+    pub compute: [i32; 4],
+    /// Meta-Sense: `[sim_vs_real_residual_q16, tick_delta_q16, osc_flip_count, active_sense_mask]`
+    pub meta_sense: [i32; 4],
 }
 
 /// Host-only scoring readout (NEVER passed as input to any agent policy!).
@@ -971,6 +1005,8 @@ pub struct World3DHost {
     pub monitor_status: i32,
     last_run_trigger: i32,
     pub last_sim_residual_q16: i32,
+    pub last_inner_compile_us: i32,
+    prev_state_bytes: Vec<u8>,
     scramble_seed: u64,
     fuel_per_step: u64,
 }
@@ -1005,6 +1041,8 @@ impl World3DHost {
             monitor_status: 0,
             last_run_trigger: 0,
             last_sim_residual_q16: 0,
+            last_inner_compile_us: 0,
+            prev_state_bytes: Vec::new(),
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
         };
@@ -1032,6 +1070,8 @@ impl World3DHost {
             monitor_status: 0,
             last_run_trigger: 0,
             last_sim_residual_q16: 0,
+            last_inner_compile_us: 0,
+            prev_state_bytes: Vec::new(),
             scramble_seed: 0x517c_c1b7_2722_0a95,
             fuel_per_step,
         };
@@ -1108,6 +1148,20 @@ impl World3DHost {
                 op.sense_noise_q,
             ],
         )?;
+        self.cart.write_i32_buffer(
+            "sense_cfg2",
+            &[
+                op.odor_x_q16,
+                op.odor_z_q16,
+                op.odor_strength_q16,
+                op.odor_kind,
+                if op.smoke_blind { 1 } else { 0 },
+                0,
+                0,
+                0,
+            ],
+        )?;
+        self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_cmd", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("drone_perturb", &[0, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[0, 0, 0, 0])?;
@@ -1194,6 +1248,20 @@ impl World3DHost {
                 op.sense_noise_q,
             ],
         )?;
+        self.cart.write_i32_buffer(
+            "sense_cfg2",
+            &[
+                op.odor_x_q16,
+                op.odor_z_q16,
+                op.odor_strength_q16,
+                op.odor_kind,
+                if op.smoke_blind { 1 } else { 0 },
+                0,
+                0,
+                0,
+            ],
+        )?;
+        self.prev_state_bytes.clear();
         self.cart.write_i32_buffer("drone_perturb", &dpcfg)?;
         self.cart.write_i32_buffer("drone_cmd", &[1, 0, 0, 0])?;
         self.cart.write_i32_buffer("agent_cmd", &[2, 0, 0, 0])?;
@@ -1408,6 +1476,140 @@ impl World3DHost {
             }
         }
 
+        // Phase B: Stereo Sound
+        let audio_raw = self.cart.read_i32_buffer("audio_out")?;
+        let mut audio = [0i32; 8];
+        match self.sensory_cfg.audio {
+            SenseSwitch::On => audio.copy_from_slice(&audio_raw[..8]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x61756469);
+                audio[0] = ((r & 0x0FFF) as i32) + 200;
+                audio[1] = (((r >> 12) & 0x0FFF) as i32) + 200;
+                audio[2] = (((r >> 24) & 0x3FF) as i32) - 512;
+                audio[3] = ((r >> 34) & 0x1FF) as i32;
+                audio[4] = 1600 + (((r >> 44) & 0x7FF) as i32);
+                audio[5] = 1 + (((r >> 56) & 1) as i32);
+                audio[6] = audio[1] - audio[0];
+                audio[7] = 1;
+            }
+        }
+
+        // Phase B: Wind-Advected Stereo Smell Plume
+        let smell_raw = self.cart.read_i32_buffer("smell_out")?;
+        let mut smell = [0i32; 4];
+        match self.sensory_cfg.smell {
+            SenseSwitch::On => smell.copy_from_slice(&smell_raw[..4]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x736D656C);
+                smell[0] = ((r & 0x1FFF) as i32) + 100;
+                smell[1] = (((r >> 16) & 0x1FFF) as i32) + 100;
+                smell[2] = ((r >> 32) & 0x0FFF) as i32;
+                smell[3] = ((r >> 48) & 0x0FFF) as i32;
+            }
+        }
+
+        // Phase B: Local Vector Field / Airspeed + Vestibular
+        let field_raw = self.cart.read_i32_buffer("field_out")?;
+        let mut field = [0i32; 9];
+        match self.sensory_cfg.field {
+            SenseSwitch::On => field.copy_from_slice(&field_raw[..9]),
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x6669656C);
+                for c in 0..9 {
+                    field[c] = (((r.rotate_left((c * 7) as u32)) & 0xFFFFF) as i32) - 524288;
+                }
+            }
+        }
+
+        // Phase B: 360-deg Active Echolocation / ToF Pulse Ring
+        let mut echo_ring = [0i32; 16];
+        match self.sensory_cfg.echo {
+            SenseSwitch::On => {
+                self.cart.set_fuel(self.fuel_per_step)?;
+                let _ = self.cart.call_i32("render_echo_ring", &[])?;
+                let echo_raw = self.cart.read_i32_buffer("echo_ring")?;
+                echo_ring.copy_from_slice(&echo_raw[..16]);
+            }
+            SenseSwitch::Off => {}
+            SenseSwitch::Scrambled => {
+                for k in 0..16 {
+                    let r = self.next_scramble_u64(tk_salt ^ (0x656300 + k as u64));
+                    echo_ring[k] = 2048 + ((r & 0x3FFF) as i32);
+                }
+            }
+        }
+
+        // Phase B: Per-ray Thermal / IR Vision Channel
+        let eye_ir = match self.sensory_cfg.ir {
+            SenseSwitch::On => self.cart.read_i32_buffer("eye_ir")?,
+            SenseSwitch::Off => vec![0i32; EYE_RAYS],
+            SenseSwitch::Scrambled => {
+                let mut v = vec![0i32; EYE_RAYS];
+                for i in 0..EYE_RAYS {
+                    v[i] = (self.next_scramble_u64(tk_salt ^ (0x697200 + i as u64)) & 0x0FFF) as i32;
+                }
+                v
+            }
+        };
+
+        // Phase B Digital Sense 1: World Bit-Flux (`popcnt(outer_state_t ^ outer_state_{t-1})`)
+        let cur_state = self.cart.state_bytes()?.to_vec();
+        let raw_flux = if self.prev_state_bytes.len() == cur_state.len() {
+            cur_state
+                .iter()
+                .zip(self.prev_state_bytes.iter())
+                .map(|(a, b)| (a ^ b).count_ones() as i32)
+                .sum()
+        } else {
+            0
+        };
+        self.prev_state_bytes = cur_state;
+        let bit_flux_popcnt = match self.sensory_cfg.bit_flux {
+            SenseSwitch::On => raw_flux,
+            SenseSwitch::Off => 0,
+            SenseSwitch::Scrambled => (self.next_scramble_u64(tk_salt ^ 0x62697466) & 0xFF) as i32,
+        };
+
+        // Phase B Digital Sense 2: Compute / Fuel Proprioception
+        let budget_rem = if self.perturb.tick_budget_override > 0 {
+            self.perturb.tick_budget_override
+        } else {
+            8
+        };
+        let compute = match self.sensory_cfg.compute {
+            SenseSwitch::On => [
+                (self.cart.remaining_fuel() / 1000) as i32,
+                budget_rem,
+                self.last_inner_compile_us,
+                self.episode.obj_props.compute_rollout_budget,
+            ],
+            SenseSwitch::Off => [0; 4],
+            SenseSwitch::Scrambled => {
+                let r = self.next_scramble_u64(tk_salt ^ 0x636F6D70);
+                [
+                    ((r & 0xFFFF) as i32),
+                    2 + (((r >> 16) % 7) as i32),
+                    ((r >> 24) & 0x1FFF) as i32,
+                    4 + (((r >> 40) % 68) as i32),
+                ]
+            }
+        };
+
+        // Phase B Digital Sense 3: Meta-Sense (residual + active sense mask)
+        let active_mask = ((self.sensory_cfg.touch == SenseSwitch::On) as i32)
+            | (((self.sensory_cfg.taste == SenseSwitch::On) as i32) << 1)
+            | (((self.sensory_cfg.thermal == SenseSwitch::On) as i32) << 2)
+            | (((self.sensory_cfg.audio == SenseSwitch::On) as i32) << 3)
+            | (((self.sensory_cfg.smell == SenseSwitch::On) as i32) << 4)
+            | (((self.sensory_cfg.field == SenseSwitch::On) as i32) << 5)
+            | (((self.sensory_cfg.echo == SenseSwitch::On) as i32) << 6)
+            | (((self.sensory_cfg.bit_flux == SenseSwitch::On) as i32) << 7)
+            | (((self.sensory_cfg.compute == SenseSwitch::On) as i32) << 8);
+        let meta_sense = [self.last_sim_residual_q16, 0, 0, active_mask];
+
         let curtain = match self.curtain_mode {
             CurtainMode::Off => None,
             CurtainMode::On => {
@@ -1473,6 +1675,14 @@ impl World3DHost {
             touch,
             taste,
             thermal,
+            audio,
+            smell,
+            field,
+            echo_ring,
+            eye_ir,
+            bit_flux_popcnt,
+            compute,
+            meta_sense,
         })
     }
 }
