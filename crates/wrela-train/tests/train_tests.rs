@@ -626,3 +626,95 @@ fn phase2b_u3_four_force_grammar_audits_and_hits_all_12_unseen_worlds() {
         );
     }
 }
+
+#[test]
+fn unified_moe_net_analytical_gradients_match_finite_differences() {
+    use wrela_train::moe_net::{UnifiedMoEConfig, UnifiedMoENet, MOE_NUM_EXPERTS};
+
+    let cfg = UnifiedMoEConfig {
+        seq_len: 8,
+        grid_h: 2,
+        grid_w: 3, // 6 visual patch tokens + 2 sensory/CLS tokens
+        conv_mid: 6,
+        token_in_dim: 16, // 4 sub-cells x 4 channels
+        d_model: 24,
+        n_layers: 2,
+        n_heads: 4,
+        d_ff_expert: 24,
+        n_experts: MOE_NUM_EXPERTS,
+        out_dim: 5,
+        aux_loss_coef: 0.05,
+        quant_mode: QuantMode::Fp32,
+        use_vecsd: true,
+    };
+    let mut net = UnifiedMoENet::new(cfg.clone(), 31415);
+    let mut rng = Rng::new(27182);
+    let b = 3usize;
+    let tokens: Vec<f32> = (0..b * cfg.seq_len * cfg.token_in_dim)
+        .map(|_| rng.uniform(-0.8, 0.8))
+        .collect();
+    let targets: Vec<f32> = (0..b * cfg.out_dim)
+        .map(|_| rng.uniform(-1.0, 1.0))
+        .collect();
+
+    let max_rel = net.finite_diff_grad_check(&tokens, &targets, b);
+    assert!(
+        max_rel < 5e-3,
+        "UnifiedMoENet (PatchConv + top-2 of 8 MoE + L_aux + VecSD) grad check failed: max_rel={max_rel:.6}"
+    );
+}
+
+#[test]
+fn unified_moe_net_load_balancing_and_policy_gradient_work_across_all_quant_modes() {
+    use wrela_train::moe_net::{UnifiedMoEConfig, UnifiedMoENet, MOE_NUM_EXPERTS};
+
+    for &qmode in &[QuantMode::Fp32, QuantMode::Ternary, QuantMode::WF4] {
+        let cfg = UnifiedMoEConfig {
+            seq_len: 8,
+            grid_h: 2,
+            grid_w: 3,
+            conv_mid: 6,
+            token_in_dim: 16,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            d_ff_expert: 32,
+            n_experts: MOE_NUM_EXPERTS,
+            out_dim: 6,
+            aux_loss_coef: 0.05,
+            quant_mode: qmode,
+            use_vecsd: qmode != QuantMode::Fp32,
+        };
+        let mut net = UnifiedMoENet::new(cfg.clone(), 9001 + qmode as u64);
+        let mut rng = Rng::new(4004);
+        let b = 12usize;
+        let tokens: Vec<f32> = (0..b * cfg.seq_len * cfg.token_in_dim)
+            .map(|_| rng.uniform(-1.0, 1.0))
+            .collect();
+        let actions: Vec<usize> = (0..b).map(|i| i % 6).collect();
+        let advs = vec![1.2f32; b];
+
+        for _ in 0..20 {
+            let _ = net.train_step_policy_gradient(&tokens, &actions, &advs, b, 0.02, 0.008, 1e-3);
+        }
+        let (_, counts) = net.forward_with_routing(&tokens, b);
+        for (l, lc) in counts.iter().enumerate() {
+            let active_experts = lc.iter().filter(|&&c| c > 0).count();
+            assert!(
+                active_experts >= 5,
+                "UnifiedMoENet ({qmode:?}) layer {l} router collapsed: only {active_experts}/8 experts active ({lc:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn phase3b_pure_wasm_moe_router_matches_rust_q16_bit_exact() {
+    use wrela_train::phase3b_coevolution_bench::export_and_verify_moe_wasm_router;
+
+    let engine = WrelaEngine::new().expect("engine");
+    let rep = export_and_verify_moe_wasm_router(&engine).expect("export moe wasm router");
+    assert!(rep.audit_0fp_0div_0imp, "MoE WASM router failed 0 FP / 0 DIV / 0 imports audit!");
+    assert_eq!(rep.max_abs_lsb_diff, 0, "MoE WASM router must match Rust Q16 bit-for-bit (0 LSB diff)!");
+    assert_eq!(rep.top2_route_match_pct, 100.0);
+}

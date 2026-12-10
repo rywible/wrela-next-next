@@ -13,6 +13,7 @@ use wrela_train::milestone9_bench::run_milestone9_suite;
 use wrela_train::phase2_scale_bench::run_phase2a_suite;
 use wrela_train::phase2b_grpo_bench::run_phase2b_suite;
 use wrela_train::phase3a_wrelaverse_bench::run_phase3a_suite;
+use wrela_train::phase3b_coevolution_bench::run_phase3b_suite;
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -672,6 +673,63 @@ fn print_phase3a_report(rep: &wrela_train::phase3a_wrelaverse_bench::Phase3ARepo
     println!("  4-Panel WrelaVerse visual showcase saved to: {}", rep.showcase_png);
 }
 
+fn print_phase3b_report(rep: &wrela_train::phase3b_coevolution_bench::Phase3BReport) {
+    println!("\n=== PHASE 3B: UNIFIED MOE (PATCHCONV + TOP-2 OF 8) & ARCHITECT-VS-SCIENTIST CO-EVOLUTION ===");
+
+    println!("\n--- Task 3B-1: PatchConv + top-2 of 8 Sparse MoE on Phase 2A's 6-Modality Task U1 (vs Dense Flat-Token FMCW 3.3-11.7%) ---");
+    println!(
+        "{:<22} | {:>9} | {:>9} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>5} | {:>6}",
+        "Model Type", "TotParam", "ActParam", "TotMB", "Shdw%", "Mirr%", "FMCW%", "Mon%", "WB%", "Dif%", "UNIF%", "Exp/8", "ms/f"
+    );
+    println!("{}", "-".repeat(124));
+    for r in &rep.task3b1 {
+        println!(
+            "{:<22} | {:>9} | {:>9} | {:>6.2} | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>5.1}% | {:>3}/8 | {:>6.2}",
+            r.model_type, r.total_params, r.active_params, r.compressed_mb,
+            r.shadow_pct, r.mirror_pct, r.fmcw_pct, r.monitor_pct, r.wb_pct, r.diff_abs_pct,
+            r.composite_score, r.active_experts_count, r.infer_ms
+        );
+    }
+
+    println!("\n--- Task 3B-2A: Generational Co-Evolution Curve on 60 Unseen WrelaVerse Worlds (Zero Labels, Zero Oracle) ---");
+    println!(
+        "{:>5} | {:>11} | {:>11} | {:>11} | {:>9} | {:>8} | {:>8} | {:>9}",
+        "Gen", "CoEvo Act%", "CoEvo Pas%", "Rand Act%", "Arch pSlv", "Regret", "Rules/W", "ArchAud%"
+    );
+    println!("{}", "-".repeat(88));
+    for g in &rep.gen_curve {
+        println!(
+            "{:>5} | {:>10.1}% | {:>10.1}% | {:>10.1}% | {:>9.2} | {:>8.2} | {:>8.2} | {:>8.1}%",
+            g.gen_idx, g.coevo_active_pct, g.coevo_passive_pct, g.random_active_pct,
+            g.arch_mean_psolve, g.arch_mean_regret, g.arch_causal_rules_avg, g.arch_audit_pass_pct
+        );
+    }
+
+    println!("\n--- Task 3B-2B: Generational Distillation -> ONE Unified Quantized Mind (Scientist + Architect) ---");
+    println!(
+        "{:<22} | {:>9} | {:>6} | {:>9} | {:>9} | {:>10} | {:>8} | {:>7} | {:>7}",
+        "Model Type", "TotParam", "TotMB", "UnseenAct", "UnseenPas", "Gen1Retain", "ArchAud", "ArchSlv", "Novel%"
+    );
+    println!("{}", "-".repeat(106));
+    for m in &rep.merged_brains {
+        println!(
+            "{:<22} | {:>9} | {:>6.2} | {:>8.1}% | {:>8.1}% | {:>9.1}% | {:>7.1}% | {:>6.1}% | {:>6.1}%",
+            m.model_type, m.total_params, m.compressed_mb, m.unseen_active_solve_pct,
+            m.unseen_passive_solve_pct, m.gen1_anchor_retain_pct, m.arch_gen_audit_pct,
+            m.arch_gen_solvable_pct, m.arch_gen_novelty_pct
+        );
+    }
+
+    let w = &rep.wasm_export;
+    println!("\n--- Pure Integer `.Wrela` WASM `top-2 of 8` Ternary MoE Policy Router Export ---");
+    println!(
+        "  wasm={} B ({} insns) | compile={:.2} ms | audit_0FP_0DIV_0IMP={} | samples={} | max_abs_lsb_diff={} | top2_route_parity={:.1}% | 1-core={:.0} ticks/s",
+        w.wasm_bytes, w.wasm_insns, w.compile_ms, w.audit_0fp_0div_0imp, w.samples_checked,
+        w.max_abs_lsb_diff, w.top2_route_match_pct, w.ticks_per_sec_1core
+    );
+    println!("  Phase 3B 4-panel visual dashboard saved to: {}", rep.dashboard_png);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let risk_only = args.iter().any(|a| a == "--risk-only");
@@ -689,6 +747,7 @@ fn main() {
     let phase2a_only = args.iter().any(|a| a == "--phase2a");
     let phase2b_only = args.iter().any(|a| a == "--phase2b");
     let phase3a_only = args.iter().any(|a| a == "--phase3a");
+    let phase3b_only = args.iter().any(|a| a == "--phase3b");
     let render_stills = args.iter().any(|a| a == "--render-stills");
     let run66_all = args.iter().any(|a| a == "--run66");
     let n_seeds: usize = args
@@ -699,7 +758,7 @@ fn main() {
     let seeds: Vec<u64> = (0..n_seeds).map(|i| 101 + (i as u64) * 37).collect();
 
     let t0 = Instant::now();
-    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || phase2b_only || phase3a_only || render_stills || run66_all {
+    if risk_only || structural_only || scaling_only || llvm_only || embodied_only || milestone6_only || milestone7_only || milestone8_only || milestone9_only || milestone10_only || milestone11_only || milestone12_only || phase2a_only || phase2b_only || phase3a_only || phase3b_only || render_stills || run66_all {
         let engine = WrelaEngine::new().unwrap_or_else(|e| {
             eprintln!("[wrela-bench ERROR] {e}");
             process::exit(1);
@@ -805,6 +864,13 @@ fn main() {
                 process::exit(1);
             });
             print_phase3a_report(&p3a);
+        }
+        if phase3b_only {
+            let p3b = run_phase3b_suite(&engine).unwrap_or_else(|e| {
+                eprintln!("[wrela-bench ERROR] {e}");
+                process::exit(1);
+            });
+            print_phase3b_report(&p3b);
         }
         if render_stills {
             render_m8_storyboard_and_viewer(&engine).unwrap_or_else(|e| {

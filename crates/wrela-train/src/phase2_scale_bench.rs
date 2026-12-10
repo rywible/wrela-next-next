@@ -194,17 +194,17 @@ fn encode_u4_motor_tokens(
 // =====================================================================================
 
 #[derive(Clone)]
-struct U1Sample {
-    modality: usize, // 0..6
-    tokens: [f32; U1_SEQ_LEN * U1_TOK_DIM],
-    target: [f32; U1_OUT_DIM],
-    mask: [f32; U1_OUT_DIM],
+pub struct U1Sample {
+    pub modality: usize, // 0..6
+    pub tokens: [f32; U1_SEQ_LEN * U1_TOK_DIM],
+    pub target: [f32; U1_OUT_DIM],
+    pub mask: [f32; U1_OUT_DIM],
     // Auxiliary ground-truth scalars strictly for post-training evaluation metrics:
-    aux_f: [f32; 4],
-    aux_i: [usize; 2],
+    pub aux_f: [f32; 4],
+    pub aux_i: [usize; 2],
 }
 
-fn collect_u1_dataset(
+pub fn collect_u1_dataset(
     engine: &WrelaEngine,
     n_per_mod: usize,
     seed: u64,
@@ -698,14 +698,7 @@ pub struct TaskU1Row {
     pub train_sec: f64,
 }
 
-fn eval_u1_model(net: &UnifiedWrelaNet, test_data: &[U1Sample]) -> ([f32; 6], f32, f64) {
-    let b = test_data.len();
-    let mut flat_x = Vec::with_capacity(b * U1_SEQ_LEN * U1_TOK_DIM);
-    for s in test_data {
-        flat_x.extend_from_slice(&s.tokens);
-    }
-    let preds = net.forward_batch(&flat_x, b);
-
+pub fn score_u1_predictions(preds: &[f32], test_data: &[U1Sample]) -> ([f32; 6], f32) {
     let mut ok = [0.0f32; 6];
     let mut cnt = [0.0f32; 6];
 
@@ -777,6 +770,17 @@ fn eval_u1_model(net: &UnifiedWrelaNet, test_data: &[U1Sample]) -> ([f32; 6], f3
         pcts[m] = 100.0 * ok[m] / cnt[m].max(1.0);
     }
     let composite = pcts.iter().sum::<f32>() / 6.0;
+    (pcts, composite)
+}
+
+fn eval_u1_model(net: &UnifiedWrelaNet, test_data: &[U1Sample]) -> ([f32; 6], f32, f64) {
+    let b = test_data.len();
+    let mut flat_x = Vec::with_capacity(b * U1_SEQ_LEN * U1_TOK_DIM);
+    for s in test_data {
+        flat_x.extend_from_slice(&s.tokens);
+    }
+    let preds = net.forward_batch(&flat_x, b);
+    let (pcts, composite) = score_u1_predictions(&preds, test_data);
 
     // Single-frame inference latency (ms/frame) on Apple M4 AMX (40 timed single-frame calls after warmup)
     let x1 = &test_data[0].tokens;

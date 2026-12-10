@@ -684,19 +684,19 @@ impl WrelaVerseSpec {
             thresh_q16: m_to_q16(0.50),
         };
 
-        // Ensure gate 0 is always satisfiable (no contradictory self-XOR!)
-        let g0_kind = match g[19] % 6 {
-            0 => GateKind::Direct,
-            1 => GateKind::Or,
-            2 => GateKind::And,
-            3 => GateKind::Xor,
-            4 => GateKind::Latch,
-            _ => GateKind::Not,
+        // Ensure gate 0 spans all 4 mutually-exclusive switch lock combinations (S0-only, S1-only, AND, NOT, XOR, Latch)
+        let (g0_kind, g0_in0, g0_in1) = match g[19] % 6 {
+            0 => (GateKind::Direct, 0, 1), // S0=1 unlocks
+            1 => (GateKind::Direct, 1, 0), // S1=1 unlocks (requires active probe to distinguish from S0!)
+            2 => (GateKind::And, 0, 1),    // S0=1 AND S1=1 unlocks
+            3 => (GateKind::Not, 0, 1),    // S0=0 unlocks
+            4 => (GateKind::Xor, 0, 1),    // S0 != S1 unlocks
+            _ => (GateKind::Latch, 0, 1),  // S0 latches open
         };
         gates[0] = GateSpec {
             kind: g0_kind,
-            in0: 0,
-            in1: 1,
+            in0: g0_in0,
+            in1: g0_in1,
         };
         let g1_kind = match g[20] % 5 {
             0 => GateKind::Direct,
