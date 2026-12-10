@@ -565,7 +565,7 @@ pub fn run_milestone6_benchmark(
                     let sp = InnerSimParams {
                         gravity_y: ep.gravity_y,
                         wind_x: 0,
-                        restitution_q16: ep.restitution_q16,
+                        restitution_q16: 44_564, // neutral 0.68 prior (zero oracle ep.restitution_q16)
                         drag_q16: ep.drag_q16,
                         goal_x: (gx_est * 65536.0) as i32,
                         goal_z: (gz_est * 65536.0) as i32,

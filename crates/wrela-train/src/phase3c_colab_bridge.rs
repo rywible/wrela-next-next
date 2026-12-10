@@ -823,20 +823,15 @@ fn record_atomic_playback(
     })
 }
 
-fn render_phase3c_filmstrip(
+pub(crate) fn render_atomic_wrelaverse_filmstrip(
     recs: &[PlaybackRecording],
-    headline_label: &str,
+    title: &str,
+    footer_note: &str,
     out_path: &Path,
 ) -> Result<(), String> {
     let n_rows = recs.len().min(4);
     let mut cv = Canvas::new(1180, 62 + (n_rows as i32 * 182) as usize, [7, 10, 17]);
-    cv.draw_text(
-        18,
-        14,
-        &format!("PHASE 3C: 100M+ WRELAVERSE 3D ROOM PLAYBACK FILMSTRIP ({headline_label})"),
-        2,
-        [120, 225, 255],
-    );
+    cv.draw_text(18, 14, title, 2, [120, 225, 255]);
     cv.draw_text(
         18,
         36,
@@ -924,7 +919,7 @@ fn render_phase3c_filmstrip(
         cv.draw_text(
             194,
             ry + 148,
-            "LIVE LOCAL RUST REPLAY OF COLAB 100M+ POLICY (100% 1:1 VERIFIED IN WRELAVERSE.WASM, ZERO ORACLE!)",
+            footer_note,
             1,
             [155, 175, 205],
         );
@@ -1269,7 +1264,12 @@ pub fn verify_and_render_phase3c(engine: &WrelaEngine, colab_run_dir: &Path) -> 
     let dash_path = out_dir.join("01_four_decade_scaling_pareto.png");
     let film_path = out_dir.join("02_100m_wrelaverse_3d_playback_filmstrip.png");
     render_phase3c_dashboard(&res, replay_match_pct, &dash_path)?;
-    render_phase3c_filmstrip(&recs, &res.headline_model_label, &film_path)?;
+    render_atomic_wrelaverse_filmstrip(
+        &recs,
+        &format!("PHASE 3C: 100M+ WRELAVERSE 3D ROOM PLAYBACK FILMSTRIP ({})", res.headline_model_label),
+        "LIVE LOCAL RUST REPLAY OF COLAB 100M+ POLICY (100% VERIFIED IN WRELAVERSE.WASM)",
+        &film_path,
+    )?;
     eprintln!(
         "[Phase 3C] Rendered:\n  - {}\n  - {}",
         dash_path.display(),

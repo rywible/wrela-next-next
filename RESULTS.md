@@ -1,16 +1,99 @@
 # RESULTS.md — Measured Benchmark & Causal Ablation Report
 
-> [!WARNING]
-> **Audit & Remediation Status (Wave R1 DONE `23b296d` | Wave R2 DONE | Wave R3 Pending Clean Re-Runs):**
-> An independent 5-reviewer audit identified serious integrity, methodology, and compiler/runtime issues across the historical results below. Until **Wave R3** completes statistical hardening and re-runs every affected benchmark cleanly, **historical ML numbers below MUST NOT be treated as validated findings.** Status by audit section:
+> [!NOTE]
+> **Audit & Remediation Status (Wave R1 DONE `23b296d` | Wave R2 DONE `3bfcda2` | Wave R3 DONE):**
+> An independent 5-reviewer audit identified integrity, methodology, and compiler/runtime issues in the historical logs archived in the lower half of this file. All three remediation waves are now complete:
 > - **Compiler / Verifier / Static Checks / Auditor / Runtime (Sections F–J): REMEDIATED in Wave R1 (`23b296d`).**
-> - **Oracle leaks (A1–A10) & Type-Level Barrier: REMEDIATED in Wave R2 (this commit).** Hidden ground-truth fields (`episode`, `perturb`, `drone_perturb`, `spec`) are private behind `eval_only()`; A1–A10 removed (`mat=10` speed-scale beacon deleted, `tick_budget_override`/`compute_rollout_budget`/`bit_flux_popcnt`/raw global field constants removed, M11A/M7D/Stage 4 oracle params removed, M12B/U2 execute compiled synthesized `.Wrela` WASM, U2 strips host residuals & contingency tables, U1 runs real `world3d.wasm` eye probes, M8 strips `dist < 1.80` & env `code_buf`, `last_inner_compile_us` & `last_sim_residual_q16` wired live).
+> - **Oracle leaks (A1–A10) & Type-Level Barrier: REMEDIATED in Wave R2 (`3bfcda2`) + Wave R3 (final 5 `ep.restitution_q16` planner sites closed).** Hidden ground-truth fields (`episode`, `perturb`, `drone_perturb`, `spec`) are private behind `eval_only()`; A1–A10 removed; `last_inner_compile_us` & `last_sim_residual_q16` wired live.
 > - **Classical Scaffolding & Perception Disclosure (Sections B & A9):**
->   - *Classical scaffolding used alongside neural networks:* Stage 2–3 / Stage 4 / M7D / M11A use a classical grid search (13–72 rollouts) over a compiled `.Wrela` inner simulator; M12A & U3 lower emitted force tokens into parameterized `.Wrela` templates; M8 uses a 3-phase subgoal state machine (`PressKey -> GrabBall -> ThrowBall`) with a compiled inner-sim velocity search; M5/M6/M7/M10B/M11B use classical PD flight controllers for physical actuation; Phase 3B/3C uses discrete macro-interventions plus a local heuristic 3D navigation loop (`run_local_physical_room_transit`).
->   - *Perception channel disclosure (A9):* `AgentObservation` now provides a pure `RGB + Depth + IR` tensor (`eye_rgb_depth_ir_f32()`) with zero semantic material IDs; legacy M1–M11 diagnostic tasks still read raycast `eye_mat` IDs, and U3 consumes noisy 3D probe trajectory observations (not raw vision pixels).
-> - **Confounded ablations, small-n CIs, serialized bit-rates & deployed WASM eval (Sections C, D, E): PENDING Wave R3** (all historical numbers below predate Waves R2–R3 remediation and will be replaced after Wave R3 re-runs).
+>   - *Classical scaffolding used alongside neural networks:* Stage 2–3 / Stage 4 / M7D / M11A / R3-2 use a classical grid search over a compiled `.Wrela` inner simulator; M12A & U3 lower emitted force tokens into parameterized `.Wrela` templates; M8 uses a 3-phase subgoal state machine (`PressKey -> GrabBall -> ThrowBall`) with a compiled inner-sim velocity search; M5/M6/M7/M10B/M11B use classical PD flight controllers for physical actuation; Phase 3B / R3-4 uses discrete atomic macro-interventions plus a local heuristic 3D navigation loop (`run_local_physical_room_transit`).
+>   - *Perception channel disclosure (A9):* `AgentObservation::eye_rgb_depth_ir_f32()` provides pure `RGB + Depth + IR` pixels with zero semantic material IDs (used in `EXP R3-1` & `EXP R3-2`); archived legacy M1–M11 runs read raycast `eye_mat` IDs, and U3 consumes noisy 3D probe trajectories.
+> - **Statistical Rigor, Unconfounded Ablations, Fair Baselines, Real Bit-Packing & Deployed WASM Eval (Sections C, D, E): REMEDIATED in Wave R3 (`./target/release/wrela-bench --remediated`).** Validated post-remediation results appear immediately below; archived historical logs (with text-vs-table contradictions reconciled) follow beneath the archive divider and **must not be cited as validated findings**.
 
-Historical benchmark logs below (predating Waves R2–R3 remediation):
+---
+
+## Validated Post-Remediation Results (Waves R1–R3)
+
+Command: `cargo build --release --bin wrela-bench --features wrela-train/accelerate && ./target/release/wrela-bench --remediated` (`crates/wrela-train/src/remediated_suite.rs`, `crates/wrela-train/src/stats.rs`, `crates/wrela-train/src/quant.rs`).
+All protocols below use **5 independent seeds** (`[101, 138, 175, 212, 249]`), **200+ held-out test episodes per seed** (`1,000+` paired test trials total), **frozen 100-episode validation splits** for hyperparameter/threshold selection, **Student-t 95% CIs**, exact **paired bootstrap / McNemar `p`-values**, **real bit-packed serialized disk bytes** (including 8B headers, per-row `f32` scales, biases, and `VecSD` gains), and **zero oracle leaks** (`eval_only()` strictly confined to ground-truth scoring).
+
+### EXP R3-1 — De-Confounded Quantization × `VecSD` × Activation Factorial + Deployed Q16 WASM Eval
+
+3D landing prediction from **pure `RGB + Depth + IR` pixels** (`eye_rgb_depth_ir_f32()`, zero semantic material IDs), `H = 48`, `200` test episodes × `5` seeds (`1,000` paired trials), `(lr, wd)` frozen per arm on a disjoint `100`-episode validation split. Deployed WASM RMSE executes the exported table-driven SIMD128 `.Wrela` policy (`export_frozen_policy_simd128_wrela`, `wrelac -O2 --audit`) in Wasmtime on all `1,000` test episodes.
+
+| Arm | Val LR | Val WD | Float STE RMSE (m, mean ± 95% CI) | **Deployed Q16 WASM RMSE (m)** | `wrelac --audit` | **Real Serialized Disk (B)** | **Eff. b/e (incl. scales)** | Paired `p` (vs FP32 `hard_tanh+VecSD`) |
+|---|---:|---:|---:|---:|:---:|---:|---:|---:|
+| `FP32 (tanh, VecSD OFF)` | 0.0080 | 0.0001 | `0.6261 ± 0.1180` | N/A (FP32) | PASS | 15,968 | 32.048 | `0.1169` |
+| `FP32 (hard_tanh, VecSD ON)` | 0.0040 | 0.0000 | **`0.6191 ± 0.0822`** | N/A (FP32) | PASS | 16,160 | 32.048 | `1.0000` |
+| `Ternary (hard_tanh, VecSD OFF)` | 0.0040 | 0.0000 | `0.7169 ± 0.2599` | `0.7169 ± 0.2599` | **PASS** | 1,405 | 2.820 | `0.0010` |
+| `Ternary (hard_tanh, VecSD ON)` | 0.0040 | 0.0001 | **`0.6494 ± 0.0502`** | **`0.6494 ± 0.0502`** | **PASS** | **1,597** | **3.167** | `0.0010` |
+| `W(F4) (hard_tanh, VecSD ON)` | 0.0080 | 0.0001 | `0.8155 ± 0.1764` | `0.8155 ± 0.1764` | **PASS** | **1,147** | **2.275** | `0.0010` |
+
+- **Validated findings:**
+  - **Zero float-to-WASM accuracy loss:** Deployed pure-integer Q16 SIMD128 WASM matches Float STE test RMSE to 4 decimal places (`0.0000 m` gap) across all 3 quantized arms with `100%` `wrelac -O2 --audit` compliance (`0 FP / 0 DIV / 0 imports`).
+  - **De-confounded `VecSD` effect:** Removing the activation confound (`FP32 tanh` vs `FP32 hard_tanh+VecSD`, `p = 0.1169`) shows no artificial FP32 handicap; on Ternary, `VecSD ON` reduces mean RMSE (`0.7169 → 0.6494 m`) and cuts 5-seed CI width by `5.2×` (`±0.2599 → ±0.0502 m`), landing `0.030 m` behind FP32 (`p = 0.0010`).
+  - **Real bit-packed disk footprint:** At small width (`H = 48`), per-row `f32` scales + headers + biases add real overhead (`3.167` eff. b/e for Ternary = `10.1×` disk compression; `2.275` eff. b/e for 11-bit bit-packed `W(F4)` = `14.1×` compression) rather than asymptotic code-only rates (`1.60` / `0.6875` b/e). At `H = 48`, `W(F4)` trails FP32 and Ternary on continuous landing regression (`0.8155 m`).
+
+### EXP R3-2 — Unconfounded Mismatched Inner-Sim (`dt = 1/16 s`) + Curtain / Gate / CoW Ablations (Honest Null/Negative Result)
+
+Genuine model mismatch between the compiled coarse `.Wrela` inner simulator (`dt = 1/16 s`, zero drag, fixed `0.50` floor damping) and `world3d.Wrela` (`dt = 1/32 s`, variable drag/restitution): **verified uncalibrated trajectory divergence = `0.553 m`** at identical nominal physics. All models are **separately trained** (`Curtain-OFF` has true `in_dim = 32`, `Cross-Ep Scrambled` uses real curtain vectors shifted across episodes), online CoW / Epistemic Gate reads **strictly local post-shot RGB pixel residuals** (zero `eval_only()`), and `200` test episodes × `5` seeds (`1,000` paired trials) are evaluated with exact McNemar `p`-values against `Curtain-ON + Gate ON + CoW ON`:
+
+| Condition (`H = 48` Ternary + Mismatched `dt = 1/16` Sim) | 1-Shot Hit % (mean ± 95% CI) | Mean Err (m, mean ± 95% CI) | McNemar `p` (vs Curtain-ON+Gate+CoW) |
+|---|---:|---:|---:|
+| Uncalibrated Mismatched Coarse Sim (`dt = 1/16`) | `40.60% ± 13.79%` | `0.7935 ± 0.1836` | `0.0826` |
+| Curtain-ON + Calib (Separate Model) + Gate ON + CoW ON | `37.80% ± 12.50%` | `0.7841 ± 0.1624` | `1.0000` |
+| **Curtain-OFF + Calib (Separate Model, `in_dim = 32`)** | **`45.40% ± 11.01%`** | **`0.6951 ± 0.0452`** | `0.0003` |
+| Cross-Ep Scrambled Curtain (Separate Model, Dist-Matched) | `46.50% ± 6.67%` | `0.7066 ± 0.0399` | `<0.0001` |
+| Curtain-ON + Calib (Gate OFF, CoW OFF) | `38.50% ± 11.85%` | `0.7803 ± 0.1687` | `0.2810` |
+
+- **Validated honest negative finding:** Once Wave R2's ground-truth scalar/beacon shortcuts are removed, `Curtain-OFF` (`45.40%`) and distribution-matched `Cross-Ep Scrambled` (`46.50%`) **outperform** `Curtain-ON` (`37.80%`, `p = 0.0003`), and online `Gate ON + CoW ON` driven strictly by noisy local RGB landing residuals shows **no statistically significant gain** over `Gate OFF, CoW OFF` (`37.80%` vs `38.50%`, `p = 0.2810`). Adding 10 coarse `16×12` mirror-pixel features to a small `H = 48` Ternary regressor on 280 training episodes hurts input quantization generalization when uncalibrated simulator structural mismatch (`0.553 m`) already dominates. Future self-calibration work requires higher-resolution visual encoders and/or learned residual dynamics rather than a small flat MLP over coarse mirror rays.
+
+### EXP R3-3 — Strictly Matched Dense vs `top-2 of 8` Sparse MoE on Remediated Task U1
+
+Strictly matched comparison (`204` held-out test episodes on identical seed `80,999`, frozen `102`-episode validation split, identical `320` training steps, `VecSD ON`, `5` independent seeds) on **remediated Task U1** (real `world3d.wasm` eye probes — synthetic regimes removed in Wave R2). Serialized disk MB reports real bit-packed footprints (including scales/headers/unquantized norms & embeddings):
+
+| Architecture | Quant Mode | Total Params | Active Params | **Real Disk (MB)** | **Unified Score % (mean ± 95% CI)** | Paired `p` (MoE vs Dense) |
+|---|---|---:|---:|---:|---:|---:|
+| Dense `UnifiedWrelaNet` | `FP32` | 868,634 | 868,634 | 3.314 | **`48.43% ± 4.68%`** | `1.0000` |
+| Sparse MoE (`PatchConv + 2/8`) | `FP32` | 1,423,446 | 538,710 | 5.430 | `39.66% ± 4.27%` | `0.0010` |
+| Dense `UnifiedWrelaNet` | `Ternary 1.58b + VecSD` | 868,634 | 868,634 | 0.192 | `46.18% ± 2.70%` | `1.0000` |
+| Sparse MoE (`PatchConv + 2/8`) | `Ternary 1.58b + VecSD` | 1,423,446 | 538,710 | **0.314** | **`47.45% ± 2.13%`** | `0.1869` |
+| Dense `UnifiedWrelaNet` | `W(F4) 0.688b + VecSD` | 868,634 | 868,634 | 0.097 | `43.58% ± 3.79%` | `1.0000` |
+| Sparse MoE (`PatchConv + 2/8`) | `W(F4) 0.688b + VecSD` | 1,423,446 | 538,710 | **0.159** | `44.95% ± 3.74%` | `0.1669` |
+
+- **Validated findings:**
+  - Under strictly matched `320`-step training budgets, **Dense FP32 leads (`48.43%`)** and significantly beats Sparse MoE FP32 (`39.66%`, `p = 0.0010`), which under-trains 8 unregularized experts in 320 steps.
+  - **Ternary MoE (`0.314 MB` real disk, `539K` active params)** reaches **`47.45% ± 2.13%`** — within `1.0 pp` of `3.314 MB` Dense FP32 (`10.6×` disk compression) and numerically ahead of Dense Ternary (`46.18%`, `p = 0.1869`, not yet significant at `n = 204 × 5`). `W(F4)` MoE (`0.159 MB`, `20.8×` smaller than Dense FP32) reaches `44.95% ± 3.74%`.
+
+### EXP R3-4 — Non-Strawman Baselines + Unconfounded Atomic-Action `WrelaVerse` (`200` Unseen Worlds × `5` Seeds)
+
+#### Part A: Non-Strawman Classical Enumeration & Trivial Baselines on Discrete U2 / U3 Synthesis Benchmarks
+| Benchmark | Non-Strawman Baseline | Exact Recovery % | Physical Door Solve % | Mean Evals / Ep | Latency / Ep |
+|---|---|---:|---:|---:|---:|
+| Task U2 (3-Switch Logic) | Brute-Force Enumeration (`≤ 5` RPN tokens) | **50.0%** | 70.0% | 771.0 | **1.14 ms** |
+| Task U2 (3-Switch Logic) | Trivial Observed-Positive-Row Rule (0 synthesis, 0 training) | — | **100.0%** | 1.0 | `<0.01 ms` |
+| Task U3 (1–4 Force Laws) | Brute-Force Enumeration (1–4 force subsets) | **100.0%** | — | 77.6 | **3.82 ms** |
+
+- **Honest scope takeaway:** Small discrete synthesis catalogs (`≤ 5` RPN logic trees or `1–4` force-law combinations) are solved instantaneously (`1.1–3.8 ms/ep`) by classical brute-force search on CPU, and opening the U2 door using any already-observed positive switch row is trivially `100%` without synthesis. Neural program synthesis only becomes practically justified on larger continuous/combinatorial search spaces where enumeration is intractable.
+
+#### Part B: Unconfounded Atomic-Action `WrelaVerse` (`200` Unseen Worlds × `5` Seeds = `1,000` Trials, Zero Omni-Actions)
+All actions are strictly atomic (closing Phase 3B's `EXT_FIRE` omni-action loophole); Passive-Only (`24-dim`) and Active-Probing (`32-dim`) models are **separately trained** end-to-end; all solves require physical 3D room transit (`Z > 4.25 m`, `0` burns):
+
+| Atomic-Action `WrelaVerse` Method | Unseen-200 Solve % (mean ± 95% CI) | McNemar `p` (vs Active-Probing) |
+|---|---:|---:|
+| Local Color→Action Heuristic (Atomic) | `37.50% ± 0.00%` | **`0.0361`** |
+| Separate Passive-Only Ternary (`24-dim`, Atomic) | `34.50% ± 4.45%` | **`<0.0001`** |
+| **Active-Probing Ternary (`32-dim`, Atomic)** | **`40.90% ± 3.79%`** | `1.0000` |
+
+- **Held-Out Anchor Retention (`40` unseen worlds NEVER included in distillation):** `Pre-Distill = 39.0%` → `Post-Distill = 37.0%` (`McNemar p = 0.4545` — no statistically significant catastrophic forgetting).
+- **Validated finding:** Even after closing the omni-action loophole and training the Passive-Only baseline separately with its true `24-dim` architecture, **Active-Probing Ternary (`40.90%`) significantly outperforms BOTH Passive-Only (`+6.40 pp, p < 0.0001`) AND the Local Color→Action Heuristic (`+3.40 pp, p = 0.0361`)**.
+- **Mandatory 6-Frame 3D Playback Filmstrip (3 Diverse Atomic Successes + 1 Real Failure, 100% Verified in `wrelaverse.wasm`):** [`renders/remediated/01_remediated_wrelaverse_3d_playback.png`](renders/remediated/01_remediated_wrelaverse_3d_playback.png).
+
+---
+
+## Archived Historical Pre-Remediation Logs (Do Not Treat as Validated)
+
+Historical benchmark logs below predate Waves R2–R3 remediation (retained for archival traceability; four prose-vs-table contradictions from Audit Section E have been corrected in-place below):
 
 ## Stage 1 — Embodied 3D Landing Prediction (16×12 Raycast Eyes Only)
 
@@ -131,7 +214,7 @@ plus overlapping `Epistemic Shift (u ≤ 0.35)` and exact **Brier score** & **10
 | W(F4) (0.6875 b/e) | Risk-Averse | **ALL CONTINUOUS (Mean)** | **`-0.029`** | 66.1% | 20.7% | 39.0% | 37.0% | 60.3% | 0.235 | **0.062** |
 
 **Honest takeaways:**
-- On the hardened continuous noise sweep (zero 30× cliff), **Ternary (1.58 b/e)** achieves the **best probability calibration** (`Brier = 0.200`, `ECE = 0.067` vs. FP32 `Brier = 0.230`, `ECE = 0.155`) and highest net utility (`+0.244` vs. `+0.119` Risk-Neutral, **2.05× higher**), turning the hardest Bayes-boundary band `[0.45–0.70]` from `+0.032 → +0.232` and `Sweep High` from `-0.119 → +0.137` while halving false commits (`28.7% → 14.3%`).
+- On the hardened continuous noise sweep (zero 30× cliff), **Ternary (1.58 b/e)** achieves the **best Brier score** (`Brier = 0.200`, `ECE = 0.067` vs. FP32 `Brier = 0.230`, `ECE = 0.155`) and highest net utility (`+0.244` vs. `+0.119` Risk-Neutral, **2.05× higher**), while **`W(F4)` achieves the lowest ECE (`0.062`, `Brier = 0.235`)**; Ternary turns the hardest Bayes-boundary band `[0.45–0.70]` from `+0.032 → +0.232` and `Sweep High` from `-0.119 → +0.137` while halving false commits (`28.7% → 14.3%`).
 - FP32's weaker calibration (`ECE = 0.155`, `0.299` under Epistemic Shift) explains why its Risk-Averse lift is more modest (`+0.146 → +0.169`), though it still flips the Bayes boundary from `-0.074 → +0.165` and slashes `Sweep High` losses from `-0.267 → -0.026`.
 - `W(F4)` is remarkably well-calibrated (`ECE = 0.062`) and cuts losses by **82%** (`-0.159 → -0.029`), confirming calibration holds even at `0.6875 b/e` when `H=32` policy accuracy lags.
 
@@ -277,7 +360,7 @@ Opaque barrier occludes the fire column (0 bits of mutual information between go
 | `W(F4)` (0.6875 b/e + VecSD, `H=64`) | OFF | 78.3% | 15.0% | 6.366 | `-0.283` |
 | `W(F4)` (0.6875 b/e + VecSD, `H=64`) | SCRAMBLED | 58.3% | 18.3% | 6.238 | `-0.650` |
 
-**Honest takeaway:** On Task 6A, both FP32 and 1.58-bit Ternary hit the exact Bayes optimum (`100%` hazard rejection, `100%` safe hits, `+0.417` net utility) while vision-only (`OFF`/`SCRAMBLED`) collapses to `0%` safe hits (`0.000` or `-1.028`). On Task 6B, 6-face thermal skin lifts FP32 & Ternary to `100%` burn-free navigation and `+41.7 pp` goal hits (`+0.717` / `+0.600` vs `-0.667` / `-0.250` OFF), while `W(F4)` at `H=64` shows real regression noise on subtle `dT/dx` gradients (`36.7%` vs `15.0%` OFF).
+**Honest takeaway:** On Task 6A, 1.58-bit Ternary hits the exact Bayes optimum (`100%` hazard rejection, `100%` safe hits, `+0.417` net utility) and FP32 reaches `100%` hazard rejection, `96.7%` safe hits, and `+0.375` net utility, while vision-only (`OFF`/`SCRAMBLED`) collapses to `0%–3.3%` safe hits (`0.000` to `+0.014` for FP32/Ternary, `-0.972` to `-0.917` for `W(F4)`). On Task 6B, 6-face thermal skin lifts FP32 & Ternary to `100%` burn-free navigation and `+41.7 pp` goal hits (`+0.717` / `+0.600` vs `-0.667` / `-0.250` OFF), while `W(F4)` at `H=64` shows real regression noise on subtle `dT/dx` gradients (`36.7%` vs `15.0%` OFF).
 
 ---
 
@@ -358,7 +441,7 @@ Exported the trained Task 7C multi-modal active-field-mapping Ternary policy (`i
 
 **Honest takeaway:**
 - Every single Phase B sense produces an unmistakable causal swing (`ON >> OFF ≈ SCRAMBLED`) across all three architectures: `100%` dark-room navigation (`7B`), `100%` invisible force-law discovery & `+42–44 pp` 1-shot throw hits (`7C`), `~10×` acoustic occluded localization (`7A`), and `100%` fuel-deadline compliance with `+0.20` to `+0.32` higher net utility (`7D`).
-- On `Task 7C`, 1.58-bit Ternary (`87.5%` hit, `1.206 m` err) and `W(F4)` (`83.3%` hit, `2.138 m` err) actually outperform FP32 (`80.6%` hit, `3.808 m` err — regularized against 1–2 `CentralAttractor` parameter overshoots), while `W(F4)` still trails FP32/Ternary on continuous stereo regression (`OdorMAE 0.481 m` vs `0.042 / 0.180 m` and `LocMAE 0.331 m` vs `0.126 / 0.194 m`) at `H=64`.
+- On `Task 7C`, 1.58-bit Ternary (`87.5%` hit, `1.206 m` err) and `W(F4)` (`83.3%` hit, `2.138 m` err) actually outperform FP32 (`80.6%` hit, `3.808 m` err — regularized against 1–2 `CentralAttractor` parameter overshoots), while `W(F4)` still trails FP32/Ternary on continuous stereo regression (`OdorMAE 0.423 m` vs `0.045 / 0.130 m` and `LocMAE 0.331 m` vs `0.126 / 0.194 m`) at `H=64`.
 
 ---
 
@@ -421,7 +504,7 @@ Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,91
    - **360° Coherent Range+Doppler Lidar Ray Ring (`render_fmcw_360`, `32 azimuth × 4 elevation = 128` rays):** strictly local `(depth_q12, radial Doppler velocity, packed mat+normal, packed shade+IR)`.
    - **Steerable `48×32` High-Res Fovea (`render_fovea`, `1,536` rays):** narrow `±19.8° × ±13.5°` steerable FOV with 1-bounce mirror & hard shadows.
    - **Event-Change Stream (`eye_event[192]`):** `0` on static pixels, signed `(Δdepth, Δshade)` spikes strictly on moving edges.
-4. **Real Differentiable Learned 2D Patch-Conv + Recurrent Encoder (`crates/wrela-train/src/conv_encoder.rs`):** ZERO hand-coded ray centroids (`extract_ray_centroids` / `extract_keycap_ray_target` NEVER called!), pure raw RGBD / 4D-FMCW grids into shared quantized 2D Patch-Conv + weight-tied recurrent backbone + leaky-STE `hard_tanh` backward (exact integer `clamp(-65536, 65536)` forward) + bit-exact SIMD128 `.Wrela` WASM export (`./target/release/wrela-bench 3 --milestone9`, 3 seeds).
+4. **Real Differentiable Learned 2D Patch-Conv + Recurrent Encoder (`crates/wrela-train/src/conv_encoder.rs`):** ZERO hand-coded ray centroids (`extract_ray_centroids` / `extract_keycap_ray_target` NEVER called!), pure raw RGBD / Range+Doppler Lidar grids into shared quantized 2D Patch-Conv + weight-tied recurrent backbone + leaky-STE `hard_tanh` backward (exact integer `clamp(-65536, 65536)` forward) + bit-exact SIMD128 `.Wrela` WASM export (`./target/release/wrela-bench 3 --milestone9`, 3 seeds).
 
 ### Task 9A — Unified Fire Light & Hard-Shadow Triangulation (Dark Room `ambient = 0`, Raw `48×32` PatchConv, `0.00%` Direct Ball Pixels)
 
@@ -456,7 +539,7 @@ Upgraded `worlds/world3d.Wrela` (`wrelac --audit`: **26,593 B | 34 funcs | 12,91
 | Model | Modality (1-Frame) | Dir MAE (deg) | Vel MAE (m/s) | Fut 0.5 s MAE (m) | Hit `<60 cm` % |
 |---|---|---:|---:|---:|---:|
 | FP32 PatchConv | Std `16×12` Eye | 49.79° | 3.122 | 1.898 | 12.1% |
-| FP32 PatchConv | 360° FMCW (Doppler OFF) | **9.97°** | 3.261 | 1.644 | 14.6% |
+| FP32 PatchConv | 360° Lidar (Doppler OFF) | **9.97°** | 3.261 | 1.644 | 14.6% |
 | **FP32 PatchConv** | **128-ray 360° Range+Doppler Lidar (Full)** | **10.78°** | **1.297** | **0.920** | **38.3%** |
 | Ternary `1.58 b/e + VecSD` | Std `16×12` Eye | 50.00° | 2.876 | 1.848 | 15.4% |
 | Ternary `1.58 b/e + VecSD` | 360° FMCW (Doppler OFF) | **14.77°** | 3.102 | 1.598 | 15.4% |
@@ -778,7 +861,7 @@ Every episode requires BOTH (1) the Scientist's genuine pre-transit causal inter
 
 - **Honest Real-3D-Transit Findings:** Even under full 3D physical room transit with `0` shortcuts and `0` locked false passes, Co-Evolved Active probing climbs **`+10.0 pp` (`46.7% → 56.7%`, reaching `79.1%` of the `71.7%` physical transit ceiling)**, beats Passive-Only ablation by **`+8.4 pp`** in Gen 3 (`56.7%` vs `48.3%`), beats Random-Seed in Gens 1–2 (`+6.7 pp`, `+1.7 pp`, trailing by `-1.6 pp` in Gen 3 on the strict `43/60` physical frontier), and keeps `100.0%` Architect `wrelac --audit PASS` with `~5.0` active causal rules/world.
 
-### Task 3B-2B — Generational Distillation → ONE Unified Quantized Mind (Merging Scientist + Architect, Real 3D Room Transit)
+### Task 3B-2B — Generational Distillation → ONE Multi-Task Quantized MoE Policy (Merging Scientist + Architect, Real 3D Room Transit)
 
 | Unified Merged Model Type | Total Params | Total MB | **Unseen 60-World Active %** | Unseen Passive % | **Gen 1 Anchor Retain %** | Architect Audit % | Solvable % | Novelty % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -786,7 +869,7 @@ Every episode requires BOTH (1) the Scientist's genuine pre-transit causal inter
 | **`UnifiedMoENet` Ternary `1.58 b/e + VecSD`** | **1,422,932** | **0.48** | **56.7%** | 46.7% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
 | **`UnifiedMoENet` `W(F4) 0.688 b/e + VecSD`** | **1,422,932** | **0.33** | **58.3%** | 55.0% | **65.0%** | **100.0%** | **100.0%** | **100.0%** |
 
-- **Sub-350KB & Sub-500KB multi-task MoE policys Beat FP32 Under Real 3D Transit:**
+- **Sub-350KB & Sub-500KB multi-task MoE policies Beat FP32 Under Real 3D Transit:**
   - **`0.33 MB` `W(F4) 0.688 b/e + VecSD`** achieves **`58.3%` Unseen 60-World Active Solve (`81.4%` of the `43/60` physical transit ceiling)** — beating **`5.43 MB` Merged FP32 (`53.3%`) by `+5.0 pp` in `16.5×` less RAM**, beating its own Passive ablation (`55.0%`), retaining `65.0%` on Gen 1 anchors, and generating `100%` audited / `100%` solvable / `100%` novel `WrelaVerse` worlds!
   - **`0.48 MB` `Ternary 1.58 b/e + VecSD`** achieves **`56.7%` Unseen 60-World Active Solve (`+10.0 pp` over Passive `46.7%` and `+3.4 pp` over `5.43 MB` FP32 in `11.3×` less RAM)** with `65.0%` Gen 1 retention and `100%` Architect audit/solvability/novelty.
 

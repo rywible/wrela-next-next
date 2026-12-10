@@ -259,3 +259,226 @@ pub fn quantize_matrix(
         dequant,
     )
 }
+
+/// Real on-disk 11-bit bit-packed binary serialization for `QuantMode::WF4` (`11` bits per `16`-weight block
+/// + `8`-byte header + per-row `f32` scales).
+/// Format:
+///   - `rows: u32 LE` (4 B)
+///   - `cols: u32 LE` (4 B)
+///   - `row_scales: [f32 LE; rows]` (`4 * rows` B)
+///   - Packed 11-bit indices (`0..2048`) LSB-first across `rows * ceil(cols / 16)` blocks (`ceil(n_blk * 11 / 8)` B).
+pub fn pack_wf4_11bit(qm: &QuantizedMatrix) -> Result<Vec<u8>, String> {
+    let blocks_per_row = (qm.cols + 15) / 16;
+    let n_blocks = qm.rows * blocks_per_row;
+    if qm.wf4_indices.len() != n_blocks {
+        return Err(format!(
+            "pack_wf4_11bit: expected {n_blocks} block indices for {}x{}, got {}",
+            qm.rows,
+            qm.cols,
+            qm.wf4_indices.len()
+        ));
+    }
+    if qm.row_scales.len() != qm.rows {
+        return Err("pack_wf4_11bit: row_scales length mismatch".into());
+    }
+    let payload_bytes = (n_blocks * 11 + 7) / 8;
+    let mut out = Vec::with_capacity(8 + qm.rows * 4 + payload_bytes);
+    out.extend_from_slice(&(qm.rows as u32).to_le_bytes());
+    out.extend_from_slice(&(qm.cols as u32).to_le_bytes());
+    for &s in &qm.row_scales {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut bit_buf: u64 = 0;
+    let mut bit_cnt: u32 = 0;
+    for &idx in &qm.wf4_indices {
+        if idx >= 2048 {
+            return Err(format!("pack_wf4_11bit: index {idx} out of 11-bit range 0..2048"));
+        }
+        bit_buf |= (idx as u64) << bit_cnt;
+        bit_cnt += 11;
+        while bit_cnt >= 8 {
+            out.push((bit_buf & 0xFF) as u8);
+            bit_buf >>= 8;
+            bit_cnt -= 8;
+        }
+    }
+    if bit_cnt > 0 {
+        out.push((bit_buf & 0xFF) as u8);
+    }
+    Ok(out)
+}
+
+/// Bit-exact deserializer for `pack_wf4_11bit`: reconstructs `wf4_indices`, `row_scales`, and ternary `codes`.
+pub fn unpack_wf4_11bit(bytes: &[u8]) -> Result<QuantizedMatrix, String> {
+    if bytes.len() < 8 {
+        return Err("unpack_wf4_11bit: truncated header".into());
+    }
+    let rows = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let cols = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let scales_end = 8 + rows * 4;
+    let blocks_per_row = (cols + 15) / 16;
+    let n_blocks = rows * blocks_per_row;
+    let payload_bytes = (n_blocks * 11 + 7) / 8;
+    if bytes.len() != scales_end + payload_bytes {
+        return Err(format!(
+            "unpack_wf4_11bit: byte length mismatch (got {}, expected {})",
+            bytes.len(),
+            scales_end + payload_bytes
+        ));
+    }
+    let mut row_scales = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let off = 8 + r * 4;
+        row_scales.push(f32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]));
+    }
+    let mut wf4_indices = Vec::with_capacity(n_blocks);
+    let mut bit_buf: u64 = 0;
+    let mut bit_cnt: u32 = 0;
+    let mut pos = scales_end;
+    for _ in 0..n_blocks {
+        while bit_cnt < 11 {
+            bit_buf |= (bytes[pos] as u64) << bit_cnt;
+            bit_cnt += 8;
+            pos += 1;
+        }
+        wf4_indices.push((bit_buf & 0x7FF) as u16);
+        bit_buf >>= 11;
+        bit_cnt -= 11;
+    }
+    let cb = wf4_codebook();
+    let mut codes = vec![0i8; rows * cols];
+    for r in 0..rows {
+        for b in 0..blocks_per_row {
+            let idx = wf4_indices[r * blocks_per_row + b];
+            let sign: i8 = if (idx & 1024) != 0 { -1 } else { 1 };
+            let atom = &cb.atoms[(idx & 1023) as usize];
+            let c0 = b * 16;
+            let len = (cols - c0).min(16);
+            for j in 0..len {
+                codes[r * cols + c0 + j] = atom[j] * sign;
+            }
+        }
+    }
+    Ok(QuantizedMatrix {
+        rows,
+        cols,
+        codes,
+        row_scales,
+        wf4_indices,
+    })
+}
+
+/// Real on-disk base-3 trit-packed binary serialization for `QuantMode::Ternary` (`5` trits per byte = `1.60 b/e`
+/// codes + `8`-byte header + per-row `f32` scales).
+pub fn pack_ternary_base3(qm: &QuantizedMatrix) -> Result<Vec<u8>, String> {
+    let n = qm.rows * qm.cols;
+    if qm.codes.len() != n {
+        return Err(format!("pack_ternary_base3: expected {n} codes, got {}", qm.codes.len()));
+    }
+    if qm.row_scales.len() != qm.rows {
+        return Err("pack_ternary_base3: row_scales length mismatch".into());
+    }
+    let payload_bytes = (n + 4) / 5;
+    let mut out = Vec::with_capacity(8 + qm.rows * 4 + payload_bytes);
+    out.extend_from_slice(&(qm.rows as u32).to_le_bytes());
+    out.extend_from_slice(&(qm.cols as u32).to_le_bytes());
+    for &s in &qm.row_scales {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    for chunk in qm.codes.chunks(5) {
+        let mut acc: u8 = 0;
+        let mut p: u8 = 1;
+        for &c in chunk {
+            let trit: u8 = match c {
+                -1 => 0,
+                0 => 1,
+                1 => 2,
+                other => return Err(format!("pack_ternary_base3: non-ternary code {other}")),
+            };
+            acc += trit * p;
+            p = p.wrapping_mul(3);
+        }
+        out.push(acc);
+    }
+    Ok(out)
+}
+
+/// Bit-exact deserializer for `pack_ternary_base3`.
+pub fn unpack_ternary_base3(bytes: &[u8]) -> Result<QuantizedMatrix, String> {
+    if bytes.len() < 8 {
+        return Err("unpack_ternary_base3: truncated header".into());
+    }
+    let rows = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let cols = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let n = rows * cols;
+    let scales_end = 8 + rows * 4;
+    let payload_bytes = (n + 4) / 5;
+    if bytes.len() != scales_end + payload_bytes {
+        return Err(format!(
+            "unpack_ternary_base3: byte length mismatch (got {}, expected {})",
+            bytes.len(),
+            scales_end + payload_bytes
+        ));
+    }
+    let mut row_scales = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let off = 8 + r * 4;
+        row_scales.push(f32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]));
+    }
+    let mut codes = Vec::with_capacity(n);
+    for &b in &bytes[scales_end..] {
+        let mut rem = b;
+        for _ in 0..5 {
+            if codes.len() == n {
+                break;
+            }
+            let trit = rem % 3;
+            rem /= 3;
+            codes.push((trit as i8) - 1);
+        }
+    }
+    Ok(QuantizedMatrix {
+        rows,
+        cols,
+        codes,
+        row_scales,
+        wf4_indices: Vec::new(),
+    })
+}
+
+/// Exact serialized byte count and effective bits/element (INCLUDING header, per-row FP32 scales,
+/// and any unquantized FP32 biases/norms/gates) for honest disk-footprint reporting!
+pub fn measure_serialized_footprint(
+    matrices: &[&QuantizedMatrix],
+    unquantized_f32_params: usize,
+    mode: QuantMode,
+) -> Result<(usize, f64), String> {
+    let mut total_bytes = unquantized_f32_params * 4;
+    let mut total_params = unquantized_f32_params;
+    for qm in matrices {
+        let n = qm.rows * qm.cols;
+        total_params += n;
+        let mat_bytes = match mode {
+            QuantMode::Fp32 => 8 + n * 4,
+            QuantMode::Ternary => pack_ternary_base3(qm)?.len(),
+            QuantMode::WF4 => pack_wf4_11bit(qm)?.len(),
+        };
+        total_bytes += mat_bytes;
+    }
+    let eff_bpe = if total_params > 0 {
+        (total_bytes as f64 * 8.0) / (total_params as f64)
+    } else {
+        0.0
+    };
+    Ok((total_bytes, eff_bpe))
+}

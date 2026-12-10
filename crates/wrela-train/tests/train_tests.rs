@@ -775,3 +775,62 @@ fn section_r2_m12b_executes_synthesized_wrela_formula_physically() {
         .expect("invalid RPN must return Ok(false)");
     assert!(!ok_bad);
 }
+
+#[test]
+fn section_r3_bitpacking_roundtrip_stats_and_genuine_model_mismatch() {
+    use wrela_train::quant::{
+        measure_serialized_footprint, pack_ternary_base3, pack_wf4_11bit, quantize_matrix,
+        unpack_ternary_base3, unpack_wf4_11bit,
+    };
+    use wrela_train::remediated_suite::verify_genuine_model_mismatch;
+    use wrela_train::stats::{mcnemar_p_value, mean_ci95, paired_bootstrap_ci_p};
+
+    // 1. Real 11-bit W(F4) bit-packing + base-3 Ternary bit-packing exact round-trip!
+    let mut rng = Rng::new(7777);
+    let rows = 37usize;
+    let cols = 64usize;
+    let w: Vec<f32> = (0..rows * cols).map(|_| rng.uniform(-1.0, 1.0)).collect();
+
+    let (qm_wf4, _) = quantize_matrix(&w, rows, cols, QuantMode::WF4);
+    let packed_wf4 = pack_wf4_11bit(&qm_wf4).expect("pack wf4");
+    let unpacked_wf4 = unpack_wf4_11bit(&packed_wf4).expect("unpack wf4");
+    assert_eq!(qm_wf4.wf4_indices, unpacked_wf4.wf4_indices);
+    assert_eq!(qm_wf4.codes, unpacked_wf4.codes);
+    assert_eq!(qm_wf4.row_scales, unpacked_wf4.row_scales);
+    // Exact byte length: 8B header + 37*4B scales + ceil(37*4*11/8) = 8 + 148 + 204 = 360 B!
+    assert_eq!(packed_wf4.len(), 8 + rows * 4 + (rows * 4 * 11 + 7) / 8);
+
+    let (qm_tern, _) = quantize_matrix(&w, rows, cols, QuantMode::Ternary);
+    let packed_tern = pack_ternary_base3(&qm_tern).expect("pack ternary");
+    let unpacked_tern = unpack_ternary_base3(&packed_tern).expect("unpack ternary");
+    assert_eq!(qm_tern.codes, unpacked_tern.codes);
+    assert_eq!(qm_tern.row_scales, unpacked_tern.row_scales);
+    assert_eq!(packed_tern.len(), 8 + rows * 4 + (rows * cols + 4) / 5);
+
+    let (bytes_wf4, bpe_wf4) = measure_serialized_footprint(&[&qm_wf4], 0, QuantMode::WF4).unwrap();
+    let (bytes_tern, bpe_tern) = measure_serialized_footprint(&[&qm_tern], 0, QuantMode::Ternary).unwrap();
+    assert!(bytes_wf4 < bytes_tern && bpe_wf4 < bpe_tern && bpe_wf4 > 0.6875);
+
+    // 2. Statistical harness sanity checks
+    let (m, ci) = mean_ci95(&[10.0, 12.0, 14.0, 11.0, 13.0]);
+    assert!((m - 12.0).abs() < 1e-9);
+    assert!(ci > 1.5 && ci < 2.5, "unexpected CI95 half-width: {ci}");
+    assert!((mcnemar_p_value(0, 0) - 1.0).abs() < 1e-9);
+    assert!(mcnemar_p_value(20, 2) < 0.001, "expected significant McNemar p");
+    assert!(mcnemar_p_value(5, 5) > 0.99, "expected symmetric null McNemar p");
+    let (diff, lo, hi, p) = paired_bootstrap_ci_p(
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        &[2.0, 3.1, 4.2, 5.1, 6.0, 7.2, 8.1, 9.0],
+        2000,
+        42,
+    );
+    assert!(diff > 1.0 && lo > 0.9 && hi < 1.3 && p < 0.01);
+
+    // 3. Genuine model mismatch check (`MismatchedInnerSim` dt=1/16 vs `world3d.Wrela` dt=1/32)
+    let engine = WrelaEngine::new().expect("engine");
+    let mismatch_m = verify_genuine_model_mismatch(&engine).expect("verify mismatch");
+    assert!(
+        mismatch_m > 0.15,
+        "coarse mismatched inner sim must genuinely diverge from world3d.Wrela at identical params (got {mismatch_m:.4} m)"
+    );
+}

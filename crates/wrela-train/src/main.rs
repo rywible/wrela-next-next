@@ -18,6 +18,7 @@ use wrela_train::phase3c_colab_bridge::{
     export_phase3c_c1_dataset, export_phase3c_codebook, run_wrelaverse_daemon,
     verify_and_render_phase3c,
 };
+use wrela_train::remediated_suite::{run_remediated_suite, RemediatedSuiteReport};
 use wrela_train::risk_bench::run_asymmetric_risk_benchmark;
 use wrela_train::scaling_bench::run_width_scaling_benchmark;
 use wrela_train::sensory_a_bench::run_milestone6_benchmark;
@@ -735,8 +736,118 @@ fn print_phase3b_report(rep: &wrela_train::phase3b_coevolution_bench::Phase3BRep
     println!("  Phase 3B 3D room playback filmstrip saved to: {}", rep.filmstrip_png);
 }
 
+fn print_remediated_report(rep: &RemediatedSuiteReport) {
+    println!("\n=== EXP R3-1: De-Confounded Quantization x VecSD x Activation Factorial + Deployed Q16 WASM (200 test eps x 5 seeds, pure RGB+Depth+IR) ===");
+    println!(
+        "{:<34} | {:>6} | {:>6} | {:>15} | {:>15} | {:>5} | {:>7} | {:>7} | {:>7}",
+        "Arm", "ValLR", "ValWD", "Float RMSE (m)", "WASM RMSE (m)", "Audit", "Disk B", "Eff b/e", "p(vsF+)"
+    );
+    println!("{}", "-".repeat(126));
+    for r in &rep.exp1 {
+        let wasm_s = match (r.wasm_rmse_mean, r.wasm_rmse_ci95) {
+            (Some(m), Some(c)) => format!("{m:.4} +/- {c:.4}"),
+            _ => "N/A (FP32)".to_string(),
+        };
+        println!(
+            "{:<34} | {:>6.4} | {:>6.4} | {:>6.4} +/- {:<6.4} | {:>15} | {:>5} | {:>7} | {:>7.3} | {:>7.4}",
+            r.arm_name,
+            r.val_lr,
+            r.val_wd,
+            r.float_rmse_mean,
+            r.float_rmse_ci95,
+            wasm_s,
+            if r.wasm_audit_ok { "PASS" } else { "FAIL" },
+            r.serialized_bytes,
+            r.eff_bpe_incl_scales,
+            r.p_vs_fp32_matched
+        );
+    }
+
+    println!(
+        "\n=== EXP R3-2: Unconfounded Mismatched Inner-Sim (dt=1/16, uncalibrated mismatch={:.3}m) + Curtain/Gate/CoW Ablations (200 test eps x 5 seeds) ===",
+        rep.model_mismatch_m
+    );
+    println!(
+        "{:<56} | {:>16} | {:>16} | {:>10}",
+        "Condition", "1-Shot Hit %", "Mean Err (m)", "McNemar p"
+    );
+    println!("{}", "-".repeat(108));
+    for r in &rep.exp2 {
+        println!(
+            "{:<56} | {:>6.2}% +/- {:<5.2}% | {:>6.4} +/- {:<6.4} | {:>10.4}",
+            r.condition, r.hit_pct_mean, r.hit_pct_ci95, r.err_m_mean, r.err_m_ci95, r.p_mcnemar_vs_ref
+        );
+    }
+
+    println!("\n=== EXP R3-3: Strictly Matched Dense vs top-2/8 Sparse MoE on Remediated Task U1 (204 test eps seed 80999, 320 steps, 5 seeds) ===");
+    println!(
+        "{:<28} | {:<20} | {:>8} | {:>8} | {:>7} | {:>16} | {:>9}",
+        "Architecture", "Quant Mode", "TotParam", "ActParam", "Disk MB", "Unified Score %", "p(MoE/Dn)"
+    );
+    println!("{}", "-".repeat(112));
+    for r in &rep.exp3 {
+        println!(
+            "{:<28} | {:<20} | {:>8} | {:>8} | {:>7.3} | {:>6.2}% +/- {:<5.2}% | {:>9.4}",
+            r.arch,
+            r.quant_name,
+            r.total_params,
+            r.active_params,
+            r.serialized_mb_incl_scales,
+            r.unif_mean_pct,
+            r.unif_ci95_pct,
+            r.p_moe_vs_dense
+        );
+    }
+
+    let b = &rep.exp4.baselines;
+    println!("\n=== EXP R3-4: Non-Strawman Baselines + Unconfounded Atomic WrelaVerse (200 unseen worlds x 5 seeds) ===");
+    println!(
+        "  U2 Brute-Force (<=5 RPN): Exact8={:.1}% | PhysDoor={:.1}% | {:.1} evals/ep | {:.2} ms/ep",
+        b.u2_bf_tt8_pct, b.u2_bf_door_pct, b.u2_bf_evals_per_ep, b.u2_bf_ms_per_ep
+    );
+    println!(
+        "  U2 Trivial Observed-Positive-Row Rule: PhysDoor={:.1}% (0 synthesis, 0 training)",
+        b.u2_trivial_obs_door_pct
+    );
+    println!(
+        "  U3 Brute-Force (1-4 Force Combos): Exact={:.1}% | {:.1} evals/ep | {:.2} ms/ep",
+        b.u3_bf_exact_pct, b.u3_bf_evals_per_ep, b.u3_bf_ms_per_ep
+    );
+    println!(
+        "\n{:<48} | {:>16} | {:>12}",
+        "Atomic-Action WrelaVerse Method", "Unseen200 Solve%", "McNemar p"
+    );
+    println!("{}", "-".repeat(84));
+    for r in &rep.exp4.wrelaverse_rows {
+        println!(
+            "{:<48} | {:>6.2}% +/- {:<5.2}% | {:>12.4}",
+            r.method, r.unseen200_mean_pct, r.unseen200_ci95_pct, r.p_mcnemar_vs_active
+        );
+    }
+    println!(
+        "  Held-Out Anchor Retention (40 unseen worlds NEVER in distillation): Pre={:.1}% -> Post={:.1}% (McNemar p={:.4})",
+        rep.exp4.heldout_anchor_pre_pct, rep.exp4.heldout_anchor_post_pct, rep.exp4.heldout_anchor_p
+    );
+    println!("  3D Playback Filmstrip: {}", rep.exp4.filmstrip_path);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--remediated") {
+        let engine = WrelaEngine::new().unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        let t0 = Instant::now();
+        let rep = run_remediated_suite(&engine).unwrap_or_else(|e| {
+            eprintln!("[wrela-bench ERROR] {e}");
+            process::exit(1);
+        });
+        print_remediated_report(&rep);
+        println!("\nWave R3 remediated suite total wall time: {:.2} s", t0.elapsed().as_secs_f64());
+        return;
+    }
 
     // Phase 3C Colab GPU Bridge subcommands (fast direct dispatch!)
     if let Some(pos) = args.iter().position(|a| a == "--export-phase3c-codebook") {

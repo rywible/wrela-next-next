@@ -309,7 +309,7 @@ pub fn run_asymmetric_risk_benchmark(
         let p_true = InnerSimParams {
             gravity_y: ep.gravity_y,
             wind_x: ep.wind_x,
-            restitution_q16: ep.restitution_q16,
+            restitution_q16: 44_564, // neutral 0.68 prior (zero oracle ep.restitution_q16)
             drag_q16: ep.drag_q16,
             goal_x: ep.goal_x,
             goal_z: ep.goal_z,
